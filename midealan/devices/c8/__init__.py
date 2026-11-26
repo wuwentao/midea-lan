@@ -1,0 +1,349 @@
+"""Midea lan c8 (beverage cooler) device."""
+
+import logging
+import time
+from enum import StrEnum
+from threading import RLock
+from typing import Any, Unpack
+
+from midealan.const import DeviceType
+from midealan.device import MideaDevice, MideaDeviceInitKwargs
+from midealan.exceptions import ValueOutOfRange, ValueWrongType
+from midealan.message import MessageType
+
+from .message import (
+    C8_PROTOCOL_VERSION,
+    MODE_BYTE,
+    MODE_NONE,
+    MODES,
+    SETPOINT_CELSIUS_BYTE,
+    SETPOINT_FAHRENHEIT_BYTE,
+    STATUS_BODY_LENGTH,
+    TURBO_BYTE,
+    TURBO_ON,
+    MessageC8Response,
+    MessageQueryBase,
+    MessageQueryCounters,
+    MessageQueryRawSensors,
+    MessageQueryStatus,
+    MessageQueryTemperature,
+    MessageSet,
+    celsius_to_fahrenheit_byte,
+    decode_setpoint,
+    encode_setpoint,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+# Setpoint range from the user manual; -4 to 16 °C were tested live.
+MIN_TEMPERATURE = -4
+MAX_TEMPERATURE = 18
+# The energy counter covers the compressor only. These are the powers of the two
+# other loads, measured with a power meter on an MDRX150FGGGL03 at 127 V; with
+# them the estimated total stayed within about 1 % of the meter per day.
+AUX_LOAD_POWER_W = 16.7
+DEFROST_HEATER_POWER_W = 10.8
+SECONDS_PER_HOUR = 3600
+# Minimum time between two counter reports to decide whether a load is running.
+MIN_COUNTER_INTERVAL_S = 20
+# The compressor level can lag a loads push by about 40 s. After this long
+# without a push the level decides again, which recovers from a lost push.
+LOADS_PUSH_GRACE_S = 120
+# The appliance replies to a control within a second. A control without a reply
+# stops being the base of the next one after this long.
+PENDING_CONTROL_TIMEOUT_S = 5
+
+
+class DeviceAttributes(StrEnum):
+    """Midea c8 device attributes."""
+
+    mode = "mode"
+    target_temperature = "target_temperature"
+    turbo = "turbo"
+    current_temperature = "current_temperature"
+    ambient_temperature = "ambient_temperature"
+    compressor = "compressor"
+    compressor_level = "compressor_level"
+    fan = "fan"
+    defrost = "defrost"
+    aux_load = "aux_load"
+    light = "light"
+    compressor_energy = "compressor_energy"
+    estimated_total_energy = "estimated_total_energy"
+    uptime = "uptime"
+    defrost_time = "defrost_time"
+    aux_load_time = "aux_load_time"
+    fan_time = "fan_time"
+    light_time = "light_time"
+    cabinet_sensor_raw = "cabinet_sensor_raw"
+    defrost_sensor_raw = "defrost_sensor_raw"
+    ambient_sensor_raw = "ambient_sensor_raw"
+
+
+_WRITABLE_ATTRIBUTES = (
+    DeviceAttributes.mode,
+    DeviceAttributes.target_temperature,
+    DeviceAttributes.turbo,
+)
+
+
+class MideaC8Device(MideaDevice):
+    """Midea c8 device."""
+
+    def __init__(
+        self,
+        *,
+        customize: str,  # noqa: ARG002
+        **kwargs: Unpack[MideaDeviceInitKwargs],
+    ) -> None:
+        """Initialize Midea c8 device."""
+        super().__init__(
+            device_type=DeviceType.C8,
+            **kwargs,
+            attributes=dict.fromkeys(DeviceAttributes),
+        )
+        # Reports run on the asyncio stream loop, while setters may run in an
+        # executor thread. The lock covers state and frame construction only.
+        self._lock = RLock()
+        # Last reported status body.
+        self._status_body: bytes | None = None
+        # A control carries the whole status. Until the appliance replies, the
+        # next control is built from the one already sent, so that it does not
+        # undo it with the older reported state.
+        self._pending_body: bytes | None = None
+        self._pending_count = 0
+        self._pending_since = 0.0
+        # Setpoint and mode bytes from before turbo, restored when it ends.
+        self._before_turbo: tuple[int, int] | None = None
+        # Counter report used as the base to see which counters are growing.
+        self._counters_base: tuple[float, dict[str, int]] | None = None
+        self._loads_pushed_at: float | None = None
+        self._clock = time.monotonic
+
+    @property
+    def preset_modes(self) -> list[str]:
+        """Return the available modes."""
+        return list(MODES.values())
+
+    def build_query(self) -> list[MessageQueryBase]:
+        """Midea c8 device build query."""
+        return [
+            MessageQueryStatus(C8_PROTOCOL_VERSION),
+            MessageQueryTemperature(C8_PROTOCOL_VERSION),
+            MessageQueryCounters(C8_PROTOCOL_VERSION),
+            MessageQueryRawSensors(C8_PROTOCOL_VERSION),
+        ]
+
+    def reset_init_query(self) -> None:
+        """Discard the state that belonged to the closed connection."""
+        super().reset_init_query()
+        with self._lock:
+            self._status_body = None
+            self._clear_pending()
+            self._counters_base = None
+            self._loads_pushed_at = None
+
+    def process_message(self, msg: bytes) -> dict[str, Any]:
+        """Midea c8 device process message."""
+        message = MessageC8Response(msg)
+        _LOGGER.debug("[%s] Received: %s", self.device_id, message)
+        new_status: dict[str, Any] = {}
+        with self._lock:
+            if message.status_body is not None:
+                self._process_status(message.status_body, message.message_type)
+            for name, value in message.attributes.items():
+                self._attributes[name] = value
+                new_status[name] = value
+            if DeviceAttributes.fan in message.attributes:
+                self._loads_pushed_at = self._clock()
+            if DeviceAttributes.compressor_energy in message.attributes:
+                self._process_counters(new_status)
+            if DeviceAttributes.compressor_level in message.attributes:
+                self._process_compressor_level(new_status)
+        return new_status
+
+    def set_attribute(self, attr: str, value: bool | float | str) -> None:
+        """Midea c8 device set attribute.
+
+        The appliance applies the preset temperature when a mode is set, and
+        forces -4 °C with no mode when turbo is on. A manual setpoint therefore
+        clears both.
+        """
+        if attr not in _WRITABLE_ATTRIBUTES:
+            return
+        new_value = self._validate(attr, value)
+        with self._lock:
+            base = self._control_base()
+            if base is None or len(base) != STATUS_BODY_LENGTH:
+                _LOGGER.warning(
+                    "[%s] Cannot set %s: no status of the expected length yet",
+                    self.device_id,
+                    attr,
+                )
+                return
+            body = bytearray(base)
+            before_turbo = self._before_turbo
+            if attr == DeviceAttributes.target_temperature:
+                self._write_setpoint(body, int(new_value))
+                body[TURBO_BYTE] = 0
+                body[MODE_BYTE] = MODE_NONE
+            elif attr == DeviceAttributes.mode:
+                body[TURBO_BYTE] = 0
+                body[MODE_BYTE] = int(new_value)
+            elif new_value:
+                if not body[TURBO_BYTE] & TURBO_ON:
+                    before_turbo = self._setpoint_and_mode(body)
+                body[TURBO_BYTE] = TURBO_ON
+            else:
+                # Restore only when turbo is actually being turned off.
+                if body[TURBO_BYTE] & TURBO_ON and before_turbo is not None:
+                    self._write_setpoint(body, before_turbo[0])
+                    body[MODE_BYTE] = before_turbo[1]
+                    before_turbo = None
+                body[TURBO_BYTE] = 0
+            self.build_send(MessageSet(C8_PROTOCOL_VERSION, bytes(body)))
+            # Recorded only once the send was accepted.
+            self._before_turbo = before_turbo
+            self._pending_body = bytes(body)
+            self._pending_count += 1
+            self._pending_since = self._clock()
+
+    @staticmethod
+    def _validate(attr: str, value: bool | float | str) -> int:
+        """Convert a requested value to the integer written in the status body.
+
+        Returns
+        -------
+            Degrees Celsius, the mode byte, or 0/1 for turbo.
+
+        Raises
+        ------
+            ValueWrongType: the value has the wrong type for the attribute.
+            ValueOutOfRange: the setpoint or the mode is not supported.
+
+        """
+        if attr == DeviceAttributes.turbo:
+            if not isinstance(value, bool):
+                raise ValueWrongType("[c8] turbo expects a bool")
+            return int(value)
+        if attr == DeviceAttributes.mode:
+            if not isinstance(value, str):
+                raise ValueWrongType("[c8] mode expects a string")
+            for code, name in MODES.items():
+                if name == value:
+                    return code
+            raise ValueOutOfRange(f"[c8] unknown mode: {value}")
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValueWrongType("[c8] target_temperature expects a number")
+        # Rounded, not rejected: a Fahrenheit setpoint converted to Celsius by
+        # the caller is rarely a whole number.
+        celsius = round(value)
+        if not MIN_TEMPERATURE <= celsius <= MAX_TEMPERATURE:
+            raise ValueOutOfRange(
+                f"[c8] target_temperature must be in "
+                f"[{MIN_TEMPERATURE}, {MAX_TEMPERATURE}]",
+            )
+        return celsius
+
+    @staticmethod
+    def _write_setpoint(body: bytearray, celsius: int) -> None:
+        body[SETPOINT_CELSIUS_BYTE] = encode_setpoint(celsius)
+        body[SETPOINT_FAHRENHEIT_BYTE] = celsius_to_fahrenheit_byte(celsius)
+
+    @staticmethod
+    def _setpoint_and_mode(body: bytes | bytearray) -> tuple[int, int]:
+        return decode_setpoint(body[SETPOINT_CELSIUS_BYTE]), body[MODE_BYTE]
+
+    def _control_base(self) -> bytes | None:
+        """Return the status body the next control must be built from.
+
+        Returns
+        -------
+            The control still awaiting a reply, or the last reported status.
+
+        """
+        if self._pending_body is not None:
+            if self._clock() - self._pending_since < PENDING_CONTROL_TIMEOUT_S:
+                return self._pending_body
+            self._clear_pending()
+        return self._status_body
+
+    def _clear_pending(self) -> None:
+        self._pending_body = None
+        self._pending_count = 0
+
+    def _process_status(self, status_body: bytes, message_type: MessageType) -> None:
+        """Track turbo, store the status and match control replies."""
+        previous = self._status_body
+        is_on = bool(status_body[TURBO_BYTE] & TURBO_ON)
+        was_on = previous is not None and bool(previous[TURBO_BYTE] & TURBO_ON)
+        # Turbo may also be started from the panel or the app.
+        if previous is not None and is_on and not was_on:
+            if self._before_turbo is None:
+                self._before_turbo = self._setpoint_and_mode(previous)
+        # Ended now, or while the connection was down.
+        elif not is_on and (previous is None or was_on):
+            self._before_turbo = None
+        self._status_body = status_body
+        # The appliance enforces its own rules (presets, turbo), so a control is
+        # confirmed by its reply and not by comparing values.
+        if message_type == MessageType.set and self._pending_count:
+            self._pending_count -= 1
+            if not self._pending_count:
+                self._pending_body = None
+
+    def _process_counters(self, new_status: dict[str, Any]) -> None:
+        """Estimate the total energy and find which counted loads are running."""
+        attributes = self._attributes
+        total = round(
+            attributes[DeviceAttributes.compressor_energy]
+            + AUX_LOAD_POWER_W
+            * attributes[DeviceAttributes.aux_load_time]
+            / SECONDS_PER_HOUR
+            + DEFROST_HEATER_POWER_W
+            * attributes[DeviceAttributes.defrost_time]
+            / SECONDS_PER_HOUR,
+        )
+        attributes[DeviceAttributes.estimated_total_energy] = total
+        new_status[DeviceAttributes.estimated_total_energy] = total
+
+        now = self._clock()
+        counters: dict[str, int] = {
+            DeviceAttributes.defrost: attributes[DeviceAttributes.defrost_time],
+            DeviceAttributes.aux_load: attributes[DeviceAttributes.aux_load_time],
+            DeviceAttributes.fan: attributes[DeviceAttributes.fan_time],
+            DeviceAttributes.uptime: attributes[DeviceAttributes.uptime],
+        }
+        if self._counters_base is None:
+            self._counters_base = (now, counters)
+            return
+        base_time, base = self._counters_base
+        if counters[DeviceAttributes.uptime] < base[DeviceAttributes.uptime]:
+            # Power was lost and the counters restarted from zero.
+            self._counters_base = (now, counters)
+            return
+        if now - base_time < MIN_COUNTER_INTERVAL_S:
+            return
+        running = [DeviceAttributes.defrost, DeviceAttributes.aux_load]
+        pushed_at = self._loads_pushed_at
+        # The fan also has a push. The counter only decides it when the whole
+        # interval is later than the last push, which recovers from a lost one.
+        if pushed_at is None or base_time > pushed_at:
+            running.append(DeviceAttributes.fan)
+        for attr in running:
+            attributes[attr] = counters[attr] > base[attr]
+            new_status[attr] = attributes[attr]
+        self._counters_base = (now, counters)
+
+    def _process_compressor_level(self, new_status: dict[str, Any]) -> None:
+        """Derive the compressor state from its level when no push is recent."""
+        pushed_at = self._loads_pushed_at
+        if pushed_at is not None and self._clock() - pushed_at < LOADS_PUSH_GRACE_S:
+            return
+        running = self._attributes[DeviceAttributes.compressor_level] > 0
+        self._attributes[DeviceAttributes.compressor] = running
+        new_status[DeviceAttributes.compressor] = running
+
+
+class MideaAppliance(MideaC8Device):
+    """Midea c8 appliance."""

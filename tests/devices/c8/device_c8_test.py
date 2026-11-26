@@ -43,6 +43,235 @@ def _live_command(head: str, setpoint: str, tail: str, checksum: str) -> bytes:
     )
 
 
+def _zeros(count: int) -> str:
+    return "00 " * count
+
+
+# Status before and control sent, each one accepted by the appliance.
+VERIFIED_CONTROLS = (
+    # manual to red wine
+    (
+        frame(
+            "aa 64 c8 ac 00 00 00 00 00 02 20 "
+            + _zeros(6)
+            + "02 24 "
+            + _zeros(14)
+            + "03 02 17 41 09 0f 0b 0f "
+            + _zeros(59)
+            + "51 ",
+        ),
+        DeviceAttributes.mode,
+        "red_wine",
+        frame(
+            "aa 64 c8 00 00 00 00 00 01 02 20 "
+            + _zeros(6)
+            + "02 24 "
+            + _zeros(14)
+            + "03 02 17 41 09 0f 0b 0f 01 "
+            + _zeros(58)
+            + "fb ",
+        ),
+    ),
+    # red wine to white wine
+    (
+        frame(
+            "aa 64 c8 ac 00 00 bb 00 00 04 22 "
+            + _zeros(6)
+            + "10 3d "
+            + _zeros(14)
+            + "03 02 17 41 09 0f 11 0f 01 "
+            + _zeros(58)
+            + "64 ",
+        ),
+        DeviceAttributes.mode,
+        "white_wine",
+        frame(
+            "aa 64 c8 00 00 00 00 00 01 02 20 "
+            + _zeros(6)
+            + "10 3d "
+            + _zeros(14)
+            + "03 02 17 41 09 0f 11 0f 03 "
+            + _zeros(58)
+            + "cc ",
+        ),
+    ),
+    # white wine to sparkling
+    (
+        frame(
+            "aa 64 c8 ac 00 00 bc 00 00 04 22 "
+            + _zeros(6)
+            + "09 30 "
+            + _zeros(14)
+            + "03 02 17 41 09 0f 17 0f 02 "
+            + _zeros(58)
+            + "70 ",
+        ),
+        DeviceAttributes.mode,
+        "sparkling",
+        frame(
+            "aa 64 c8 00 00 00 00 00 01 02 20 "
+            + _zeros(6)
+            + "09 30 "
+            + _zeros(14)
+            + "03 02 17 41 09 0f 17 0f 06 "
+            + _zeros(58)
+            + "d7 ",
+        ),
+    ),
+    # sparkling to beer
+    (
+        frame(
+            "aa 64 c8 ac 00 00 bd 00 00 04 22 "
+            + _zeros(6)
+            + "06 2b "
+            + _zeros(14)
+            + "03 02 17 41 09 0f 1d 0f 04 "
+            + _zeros(58)
+            + "6f ",
+        ),
+        DeviceAttributes.mode,
+        "beer",
+        frame(
+            "aa 64 c8 00 00 00 00 00 01 02 20 "
+            + _zeros(6)
+            + "06 2b "
+            + _zeros(14)
+            + "03 02 17 41 09 0f 1d 0f 0c "
+            + _zeros(58)
+            + "d3 ",
+        ),
+    ),
+    # beer to red wine
+    (
+        frame(
+            "aa 64 c8 ac 00 00 be 00 00 04 22 "
+            + _zeros(6)
+            + "84 19 "
+            + _zeros(14)
+            + "03 02 17 41 09 0f 23 0f 08 "
+            + _zeros(58)
+            + "f8 ",
+        ),
+        DeviceAttributes.mode,
+        "red_wine",
+        frame(
+            "aa 64 c8 00 00 00 00 00 01 02 20 "
+            + _zeros(6)
+            + "84 19 "
+            + _zeros(14)
+            + "03 02 17 41 09 0f 23 0f 09 "
+            + _zeros(58)
+            + "64 ",
+        ),
+    ),
+    # red wine to beer
+    (
+        frame(
+            "aa 64 c8 ac 00 00 bf 00 00 04 22 "
+            + _zeros(6)
+            + "10 3d "
+            + _zeros(14)
+            + "03 02 17 41 09 0f 2a 0f 01 "
+            + _zeros(58)
+            + "47 ",
+        ),
+        DeviceAttributes.mode,
+        "beer",
+        frame(
+            "aa 64 c8 00 00 00 00 00 01 02 20 "
+            + _zeros(6)
+            + "10 3d "
+            + _zeros(14)
+            + "03 02 17 41 09 0f 2a 0f 09 "
+            + _zeros(58)
+            + "ad ",
+        ),
+    ),
+    # setpoint while in a preset
+    (
+        frame(
+            "aa 64 c8 ac 00 00 c2 00 00 04 22 "
+            + _zeros(6)
+            + "10 3d "
+            + _zeros(14)
+            + "03 02 17 41 09 0f 3b 0f 01 "
+            + _zeros(58)
+            + "33 ",
+        ),
+        DeviceAttributes.target_temperature,
+        12,
+        frame(
+            "aa 64 c8 00 00 00 00 00 01 02 20 "
+            + _zeros(6)
+            + "0c 36 "
+            + _zeros(14)
+            + "03 02 17 41 09 0f 3b 0f 01 "
+            + _zeros(58)
+            + "af ",
+        ),
+    ),
+    # preset while in turbo
+    (
+        frame(
+            "aa 64 c8 ac 00 00 c5 00 00 04 22 01 00 00 00 00 00 84 19 "
+            + _zeros(14)
+            + "03 02 17 41 09 10 11 0f "
+            + _zeros(59)
+            + "09 ",
+        ),
+        DeviceAttributes.mode,
+        "beer",
+        frame(
+            "aa 64 c8 00 00 00 00 00 01 02 20 01 00 00 00 00 00 84 19 "
+            + _zeros(14)
+            + "03 02 17 41 09 10 11 0f 08 "
+            + _zeros(58)
+            + "75 ",
+        ),
+    ),
+    # setpoint while in turbo
+    (
+        frame(
+            "aa 64 c8 ac 00 00 c8 00 00 04 22 01 00 00 00 00 00 84 19 "
+            + _zeros(14)
+            + "03 02 17 41 09 10 23 0f "
+            + _zeros(59)
+            + "f4 ",
+        ),
+        DeviceAttributes.target_temperature,
+        10,
+        frame(
+            "aa 64 c8 00 00 00 00 00 01 02 20 01 00 00 00 00 00 0a 32 "
+            + _zeros(14)
+            + "03 02 17 41 09 10 23 0f "
+            + _zeros(59)
+            + "cc ",
+        ),
+    ),
+    # turbo off
+    (
+        frame(
+            "aa 64 c8 ac 00 00 cb 00 00 04 22 01 00 00 00 00 00 84 19 "
+            + _zeros(14)
+            + "03 02 17 41 09 10 35 0f "
+            + _zeros(59)
+            + "df ",
+        ),
+        DeviceAttributes.turbo,
+        False,
+        frame(
+            "aa 64 c8 00 00 00 00 00 01 02 20 "
+            + _zeros(6)
+            + "84 19 "
+            + _zeros(14)
+            + "03 02 17 41 09 10 35 0f "
+            + _zeros(59)
+            + "5a ",
+        ),
+    ),
+)
+
+
 class _Clock:
     def __init__(self) -> None:
         self.now = 0.0
@@ -173,12 +402,6 @@ def test_process_message() -> None:
             -2,
             _live_command("00 ", "82 1c ", "12 1a 1a 0f 00 ", "61"),
         ),
-        (
-            STATUS_MANUAL_LATER,
-            DeviceAttributes.mode,
-            "none",
-            _live_command("00 ", "05 29 ", "12 1a 1a 0f 00 ", "d1"),
-        ),
     ],
 )
 def test_commands_verified_on_the_appliance(
@@ -195,13 +418,55 @@ def test_commands_verified_on_the_appliance(
     assert _sent(device) == expected
 
 
-def test_manual_setpoint_clears_mode_and_turbo() -> None:
-    """A preset or turbo would make the appliance ignore the setpoint."""
-    device = _make_device(STATUS_TURBO)
+@pytest.mark.parametrize(("status", "attr", "value", "expected"), VERIFIED_CONTROLS)
+def test_one_field_controls_accepted_by_the_appliance(
+    status: bytes,
+    attr: str,
+    value: bool | float | str,
+    expected: bytes,
+) -> None:
+    """Changing only the requested field is what the appliance follows."""
+    device = _make_device(status)
 
-    device.set_attribute(DeviceAttributes.target_temperature, 3)
+    device.set_attribute(attr, value)
 
-    assert _control(device) == (0, 3, 0)
+    assert _sent(device) == expected
+
+
+@pytest.mark.parametrize(
+    ("status", "attr", "value"),
+    [
+        (STATUS_MANUAL, DeviceAttributes.target_temperature, 5),
+        (STATUS_MANUAL, DeviceAttributes.mode, "none"),
+        (STATUS_MANUAL, DeviceAttributes.turbo, False),
+        (STATUS_BEER, DeviceAttributes.mode, "beer"),
+        (STATUS_BEER, DeviceAttributes.turbo, False),
+        (STATUS_TURBO, DeviceAttributes.turbo, True),
+    ],
+)
+def test_nothing_to_change_sends_nothing(
+    status: bytes,
+    attr: str,
+    value: bool | float | str,
+) -> None:
+    """A request already met is not sent."""
+    device = _make_device(status)
+
+    device.set_attribute(attr, value)
+
+    assert _sent_count(device) == 0
+    assert device._pending_body is None
+
+
+@pytest.mark.parametrize("status", [STATUS_BEER, STATUS_TURBO])
+def test_mode_none_leaves_preset_and_turbo(status: bytes) -> None:
+    """Mode none clears the mode and turbo."""
+    device = _make_device(status)
+
+    device.set_attribute(DeviceAttributes.mode, "none")
+
+    turbo, _, mode = _control(device)
+    assert (turbo, mode) == (0, 0)
 
 
 def test_fractional_setpoint_is_rounded() -> None:
@@ -263,83 +528,71 @@ def test_invalid_values(
     assert _sent_count(device) == 0
 
 
-def test_turbo_off_restores_setpoint_and_mode() -> None:
-    """The values from before turbo are sent back."""
-    device = _make_device(STATUS_BEER)
+def test_second_control_builds_on_the_expected_state() -> None:
+    """Before the reply, the next control follows what the first one does."""
+    device = _make_device(STATUS_MANUAL)
 
-    device.set_attribute(DeviceAttributes.turbo, True)
-    device.process_message(STATUS_TURBO)
-    device.set_attribute(DeviceAttributes.turbo, True)
-    device.set_attribute(DeviceAttributes.turbo, False)
+    device.set_attribute(DeviceAttributes.mode, "red_wine")
+    device.set_attribute(DeviceAttributes.mode, "white_wine")
+    # Red wine is expected to be on, so white wine is added to it.
+    assert _control(device) == (0, 16, 0x03)
 
-    assert _control(device) == (0, 0x84, 0x08)
+    device.set_attribute(DeviceAttributes.mode, "beer")
+    assert _control(device) == (0, 9, 0x0A)
 
 
-def test_turbo_started_on_the_panel_is_remembered() -> None:
-    """Turbo started outside the library is restored too."""
+@pytest.mark.parametrize(
+    ("attr", "value", "expected"),
+    [
+        (DeviceAttributes.target_temperature, 8, (0, 8, 0)),
+        (DeviceAttributes.turbo, True, (1, 0x84, 0)),
+        (DeviceAttributes.mode, "sparkling", (0, 6, 0x04)),
+    ],
+)
+def test_expected_state_after_a_control(
+    attr: str,
+    value: bool | float | str,
+    expected: tuple[int, int, int],
+) -> None:
+    """The pending state is what the appliance takes, not the bytes sent."""
+    device = _make_device(STATUS_MANUAL)
+
+    device.set_attribute(attr, value)
+
+    body = device._pending_body
+    assert body is not None
+    assert (body[1], body[7], body[31]) == expected
+
+
+@pytest.mark.parametrize(
+    ("attr", "value"),
+    [(DeviceAttributes.turbo, False), (DeviceAttributes.mode, "none")],
+)
+def test_leaving_returns_to_the_manual_setpoint(
+    attr: str,
+    value: bool | float | str,
+) -> None:
+    """After turbo or a preset ends, the last manual setpoint is expected."""
     device = _make_device(STATUS_MANUAL, STATUS_TURBO)
 
-    device.set_attribute(DeviceAttributes.turbo, False)
+    device.set_attribute(attr, value)
+    # Asking again changes nothing while the reply is pending.
+    device.set_attribute(attr, value)
 
-    assert _control(device) == (0, 5, 0)
-
-
-def test_turbo_stopped_on_the_panel_forgets_the_previous_values() -> None:
-    """After turbo ends elsewhere, turning it off changes nothing else."""
-    device = _make_device(STATUS_MANUAL, STATUS_TURBO, STATUS_BEER)
-
-    device.set_attribute(DeviceAttributes.turbo, False)
-
-    assert _control(device) == (0, 0x84, 0x08)
-    assert device._before_turbo is None
+    assert _sent_count(device) == 1
+    assert device._pending_body is not None
+    assert device._pending_body[7] == 5
 
 
-def test_turbo_off_without_previous_values() -> None:
-    """With nothing remembered only the turbo flag is cleared."""
+def test_leaving_without_a_known_manual_setpoint() -> None:
+    """Connected while in turbo, the manual setpoint is not known yet."""
     device = _make_device(STATUS_TURBO)
 
     device.set_attribute(DeviceAttributes.turbo, False)
 
     assert _control(device) == (0, 0x84, 0)
-
-
-def test_turbo_ended_while_disconnected_is_forgotten() -> None:
-    """The first status of a connection without turbo drops the old values."""
-    device = _make_device(STATUS_MANUAL, STATUS_TURBO)
-
-    device.close_socket()
-    device.process_message(STATUS_BEER)
-
-    assert device._before_turbo is None
-
-
-def test_turbo_off_when_already_off_restores_nothing() -> None:
-    """An unconfirmed turbo does not bring back old values later."""
-    device = _make_device(STATUS_MANUAL)
-    device.set_attribute(DeviceAttributes.turbo, True)
-    device.process_message(STATUS_BEER)
-    _advance(device, 5)
-
-    device.set_attribute(DeviceAttributes.turbo, False)
-
-    assert _control(device) == (0, 0x84, 0x08)
-
-
-def test_quick_controls_build_on_each_other() -> None:
-    """A second control must not undo one that has no reply yet."""
-    device = _make_device(STATUS_MANUAL)
-
-    device.set_attribute(DeviceAttributes.target_temperature, 8)
-    device.set_attribute(DeviceAttributes.turbo, True)
-    first = _sent(device, 0)
-    assert _control(device) == (1, 8, 0)
-
-    # A report from before the controls does not replace them.
-    device.process_message(STATUS_MANUAL)
-    # The reply to the first control still leaves the second one pending.
-    device.process_message(first)
-    device.set_attribute(DeviceAttributes.turbo, True)
-    assert _control(device) == (1, 8, 0)
+    assert device._pending_body is not None
+    assert device._pending_body[7] == 0x84
 
 
 def test_replies_end_the_pending_control() -> None:
@@ -347,11 +600,14 @@ def test_replies_end_the_pending_control() -> None:
     device = _make_device(STATUS_MANUAL)
 
     device.set_attribute(DeviceAttributes.target_temperature, 8)
-    device.process_message(_sent(device))
-    device.process_message(STATUS_BEER)
-    device.set_attribute(DeviceAttributes.turbo, True)
+    device.set_attribute(DeviceAttributes.target_temperature, 9)
+    # A report from before the controls does not replace them.
+    device.process_message(STATUS_MANUAL)
+    device.process_message(_sent(device, 0))
+    assert device._pending_body is not None
+    device.process_message(_sent(device, 1))
 
-    assert _control(device) == (1, 0x84, 0x08)
+    assert device._pending_body is None
 
 
 def test_control_without_reply_expires() -> None:
@@ -376,7 +632,6 @@ def test_failed_send_records_nothing() -> None:
 
     assert device._pending_body is None
     assert device._pending_count == 0
-    assert device._before_turbo is None
 
 
 def test_disconnect_discards_connection_state() -> None:

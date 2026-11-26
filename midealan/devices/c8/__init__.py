@@ -15,12 +15,14 @@ from .message import (
     C8_PROTOCOL_VERSION,
     MODE_BYTE,
     MODE_NONE,
+    MODE_SETPOINTS,
     MODES,
     SETPOINT_CELSIUS_BYTE,
     SETPOINT_FAHRENHEIT_BYTE,
     STATUS_BODY_LENGTH,
     TURBO_BYTE,
     TURBO_ON,
+    TURBO_SETPOINT,
     MessageC8Response,
     MessageQueryBase,
     MessageQueryCounters,
@@ -108,13 +110,13 @@ class MideaC8Device(MideaDevice):
         # Last reported status body.
         self._status_body: bytes | None = None
         # A control carries the whole status. Until the appliance replies, the
-        # next control is built from the one already sent, so that it does not
-        # undo it with the older reported state.
+        # next control is built from the state the previous one leads to, and
+        # not from the older reported state.
         self._pending_body: bytes | None = None
         self._pending_count = 0
         self._pending_since = 0.0
-        # Setpoint and mode bytes from before turbo, restored when it ends.
-        self._before_turbo: tuple[int, int] | None = None
+        # The appliance goes back to this setpoint when a preset or turbo ends.
+        self._manual_setpoint: int | None = None
         # Counter report used as the base to see which counters are growing.
         self._counters_base: tuple[float, dict[str, int]] | None = None
         self._loads_pushed_at: float | None = None
@@ -165,9 +167,10 @@ class MideaC8Device(MideaDevice):
     def set_attribute(self, attr: str, value: bool | float | str) -> None:
         """Midea c8 device set attribute.
 
-        The appliance applies the preset temperature when a mode is set, and
-        forces -4 °C with no mode when turbo is on. A manual setpoint therefore
-        clears both.
+        The appliance compares a control with its own state and applies the
+        first difference it finds: turbo, then the mode bits, then the
+        setpoint. So a control is the current status with only the requested
+        field changed, and the appliance updates the rest by itself.
         """
         if attr not in _WRITABLE_ATTRIBUTES:
             return
@@ -181,32 +184,56 @@ class MideaC8Device(MideaDevice):
                     attr,
                 )
                 return
-            body = bytearray(base)
-            before_turbo = self._before_turbo
-            if attr == DeviceAttributes.target_temperature:
-                self._write_setpoint(body, int(new_value))
-                body[TURBO_BYTE] = 0
-                body[MODE_BYTE] = MODE_NONE
-            elif attr == DeviceAttributes.mode:
-                body[TURBO_BYTE] = 0
-                body[MODE_BYTE] = int(new_value)
-            elif new_value:
-                if not body[TURBO_BYTE] & TURBO_ON:
-                    before_turbo = self._setpoint_and_mode(body)
-                body[TURBO_BYTE] = TURBO_ON
-            else:
-                # Restore only when turbo is actually being turned off.
-                if body[TURBO_BYTE] & TURBO_ON and before_turbo is not None:
-                    self._write_setpoint(body, before_turbo[0])
-                    body[MODE_BYTE] = before_turbo[1]
-                    before_turbo = None
-                body[TURBO_BYTE] = 0
-            self.build_send(MessageSet(C8_PROTOCOL_VERSION, bytes(body)))
+            command, expected = self._build_control(bytes(base), attr, new_value)
+            if command == base:
+                return
+            self.build_send(MessageSet(C8_PROTOCOL_VERSION, command))
             # Recorded only once the send was accepted.
-            self._before_turbo = before_turbo
-            self._pending_body = bytes(body)
+            self._pending_body = expected
             self._pending_count += 1
             self._pending_since = self._clock()
+
+    def _build_control(
+        self,
+        base: bytes,
+        attr: str,
+        value: int,
+    ) -> tuple[bytes, bytes]:
+        """Build a control and the state the appliance takes after it.
+
+        Returns
+        -------
+            The status body to send and the expected status body.
+
+        """
+        command = bytearray(base)
+        # Turbo and mode of the expected state; the setpoint is set per case.
+        expected = bytearray(base)
+        expected[TURBO_BYTE] = 0
+        expected[MODE_BYTE] = MODE_NONE
+        setpoint: int | None = self._manual_setpoint
+        if attr == DeviceAttributes.target_temperature:
+            self._write_setpoint(command, value)
+            setpoint = value
+        elif attr == DeviceAttributes.mode and value != MODE_NONE:
+            # The new bit is added to the current one: clearing the current bit
+            # first would only leave the preset.
+            if value != base[MODE_BYTE]:
+                command[MODE_BYTE] |= value
+            expected[MODE_BYTE] = value
+            setpoint = MODE_SETPOINTS[value]
+        elif attr == DeviceAttributes.turbo and value:
+            command[TURBO_BYTE] = TURBO_ON
+            expected[TURBO_BYTE] = TURBO_ON
+            setpoint = TURBO_SETPOINT
+        else:
+            # Leave turbo, or leave the preset and turbo.
+            command[TURBO_BYTE] = 0
+            if attr == DeviceAttributes.mode:
+                command[MODE_BYTE] = MODE_NONE
+        if setpoint is not None:
+            self._write_setpoint(expected, setpoint)
+        return bytes(command), bytes(expected)
 
     @staticmethod
     def _validate(attr: str, value: bool | float | str) -> int:
@@ -250,10 +277,6 @@ class MideaC8Device(MideaDevice):
         body[SETPOINT_CELSIUS_BYTE] = encode_setpoint(celsius)
         body[SETPOINT_FAHRENHEIT_BYTE] = celsius_to_fahrenheit_byte(celsius)
 
-    @staticmethod
-    def _setpoint_and_mode(body: bytes | bytearray) -> tuple[int, int]:
-        return decode_setpoint(body[SETPOINT_CELSIUS_BYTE]), body[MODE_BYTE]
-
     def _control_base(self) -> bytes | None:
         """Return the status body the next control must be built from.
 
@@ -273,18 +296,11 @@ class MideaC8Device(MideaDevice):
         self._pending_count = 0
 
     def _process_status(self, status_body: bytes, message_type: MessageType) -> None:
-        """Track turbo, store the status and match control replies."""
-        previous = self._status_body
-        is_on = bool(status_body[TURBO_BYTE] & TURBO_ON)
-        was_on = previous is not None and bool(previous[TURBO_BYTE] & TURBO_ON)
-        # Turbo may also be started from the panel or the app.
-        if previous is not None and is_on and not was_on:
-            if self._before_turbo is None:
-                self._before_turbo = self._setpoint_and_mode(previous)
-        # Ended now, or while the connection was down.
-        elif not is_on and (previous is None or was_on):
-            self._before_turbo = None
+        """Store the status and match control replies."""
         self._status_body = status_body
+        manual = not status_body[TURBO_BYTE] & TURBO_ON
+        if manual and status_body[MODE_BYTE] == MODE_NONE:
+            self._manual_setpoint = decode_setpoint(status_body[SETPOINT_CELSIUS_BYTE])
         # The appliance enforces its own rules (presets, turbo), so a control is
         # confirmed by its reply and not by comparing values.
         if message_type == MessageType.set and self._pending_count:

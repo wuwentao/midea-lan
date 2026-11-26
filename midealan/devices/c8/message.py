@@ -48,6 +48,9 @@ MODES: dict[int, str] = {
     0x04: "sparkling",  # +6 °C
     0x08: "beer",  # -4 °C
 }
+# Setpoint the appliance takes by itself in each preset and in turbo.
+MODE_SETPOINTS: dict[int, int] = {0x01: 16, 0x02: 9, 0x04: 6, 0x08: -4}
+TURBO_SETPOINT = -4
 
 # Temperature body (0x21).
 COMPRESSOR_LEVEL_BYTE = 18

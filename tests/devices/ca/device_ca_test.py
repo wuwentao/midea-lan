@@ -448,14 +448,16 @@ class TestMideaCADevice:
         mask: int,
     ) -> None:
         """Setting a diagnostic attribute leaves its parsed value unchanged."""
-        body = _general_body(25)
+        body = _general_body(31)
         body[offset] = mask
         self.device.process_message(_build_message(MessageType.query, body))
         previous = self.device.attributes[attribute]
 
-        self.device.set_attribute(attribute.value, False)
+        with patch.object(self.device, "build_send") as send:
+            self.device.set_attribute(attribute.value, False)
 
         assert self.device.attributes[attribute] == previous
+        send.assert_not_called()
 
     def test_process_message_notify00(self) -> None:
         """Test process message with a notify00 body."""

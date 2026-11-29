@@ -1,5 +1,6 @@
 """Midea lan CA device."""
 
+import asyncio
 import logging
 import threading
 import time
@@ -21,6 +22,7 @@ from midealan.message import (
 from .message import (
     CA_MODE_BODY_LENGTHS,
     CA_MODE_BYTE_OFFSET,
+    CA_MODE_CONFIRMATION_DELAY_SECONDS,
     CA_MODE_MASKS,
     CA_MODE_MAX_AGE_SECONDS,
     CA_MODE_MIN_BODY_LENGTH,
@@ -91,19 +93,27 @@ class _CAModeStatus:
     event_order: int
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _PendingCAModeWrite:
-    """Mode bit that must be confirmed by a later real status."""
+    """Mode request that must be confirmed by a later real status."""
 
     mask: int
     enabled: bool
-    body_length: int
+    requested_at: float
     sent_order: int | None = None
     sent_at: float | None = None
+    connection_generation: int | None = None
+    writer: asyncio.StreamWriter | None = None
+    template_query_order: int | None = None
+    confirmation_order: int | None = None
 
 
 class CAModeWritePendingError(RuntimeError):
     """A CA mode write is waiting for a newer real device status."""
+
+
+class CAModeStatusUnavailableError(RuntimeError):
+    """A CA mode write needs a fresh complete device status first."""
 
 
 class MideaCADevice(MideaDevice):
@@ -184,6 +194,8 @@ class MideaCADevice(MideaDevice):
         self._ca_mode_event_order = 0
         self._ca_mode_received_event_order: int | None = None
         self._ca_mode_received_at: float | None = None
+        self._ca_mode_received_generation: int | None = None
+        self._ca_mode_connection_generation = 0
         self._ca_mode_status: _CAModeStatus | None = None
         self._ca_mode_pending: _PendingCAModeWrite | None = None
 
@@ -195,52 +207,87 @@ class MideaCADevice(MideaDevice):
 
     def process_message(self, msg: bytes) -> dict[str, Any]:
         """Midea CA device process message."""
+        with self._ca_mode_lock:
+            received_generation = self._ca_mode_received_generation
+            current_generation = self._ca_mode_connection_generation
+        if (
+            received_generation is not None
+            and received_generation != current_generation
+        ):
+            _LOGGER.debug(
+                "[%s] Ignoring CA report from a closed connection",
+                self.device_id,
+            )
+            return {}
         status = self.process_toshiba_message(msg)
         if status is not None:
             return status
         with self._ca_mode_lock:
             event_order = self._ca_mode_received_event_order
             received_at = self._ca_mode_received_at
+            received_generation = self._ca_mode_received_generation
         if event_order is None:
             event_order = self._next_ca_mode_event_order()
         if received_at is None:
             received_at = time.monotonic()
+        if received_generation is None:
+            received_generation = current_generation
         message = MessageCAResponse(msg)
         _LOGGER.debug("[%s] Received: %s", self.device_id, message)
-        self._remember_ca_mode_status(message, event_order, received_at)
-        new_status = {}
-        for attr in self._attributes:
-            if hasattr(message, str(attr)):
-                value = getattr(message, str(attr))
-                # variable_mode
-                if attr == DeviceAttributes.variable_mode:
-                    self._attributes[attr] = MideaCADevice._variable_mode.get(value)
-                # humidity
-                elif attr == DeviceAttributes.humidity:
-                    self._attributes[attr] = MideaCADevice._humidity.get(value)
-                else:
-                    self._attributes[attr] = value
-                new_status[str(attr)] = self._attributes[attr]
+        accepted = self._remember_ca_mode_status(
+            message,
+            event_order,
+            received_at,
+            received_generation,
+        )
+        if not accepted:
+            return {}
         if (
-            self.model == "310A2111"
-            and self.subtype == SUBTYPE_310A2111
-            and (
-                DeviceAttributes.flex_zone_setting_temp in new_status
-                or DeviceAttributes.variable_mode in new_status
-            )
+            getattr(message, "message_type", None),
+            getattr(message, "body_type", None),
+        ) == (
+            MessageType.set,
+            ListTypes.X00,
         ):
-            # This model reports its preset through the setting temperature,
-            # not the generic variable-mode byte. Emit the derived attribute
-            # as well so consumers refresh on temperature-only updates.
-            temperature = self._attributes[DeviceAttributes.flex_zone_setting_temp]
-            mode = (
-                FLEX_ZONE_MODE_BY_TEMPERATURE.get(temperature)
-                if isinstance(temperature, (int, float))
-                and not isinstance(temperature, bool)
-                else None
-            )
-            self._attributes[DeviceAttributes.variable_mode] = mode
-            new_status[DeviceAttributes.variable_mode] = mode
+            # A SET response may echo the requested payload even when the
+            # appliance delays or rejects it. Publish only query/X02 truth.
+            return {}
+        with self._ca_mode_lock:
+            if received_generation != self._ca_mode_connection_generation:
+                return {}
+            new_status = {}
+            for attr in self._attributes:
+                if hasattr(message, str(attr)):
+                    value = getattr(message, str(attr))
+                    # variable_mode
+                    if attr == DeviceAttributes.variable_mode:
+                        self._attributes[attr] = MideaCADevice._variable_mode.get(value)
+                    # humidity
+                    elif attr == DeviceAttributes.humidity:
+                        self._attributes[attr] = MideaCADevice._humidity.get(value)
+                    else:
+                        self._attributes[attr] = value
+                    new_status[str(attr)] = self._attributes[attr]
+            if (
+                self.model == "310A2111"
+                and self.subtype == SUBTYPE_310A2111
+                and (
+                    DeviceAttributes.flex_zone_setting_temp in new_status
+                    or DeviceAttributes.variable_mode in new_status
+                )
+            ):
+                # This model reports its preset through the setting temperature,
+                # not the generic variable-mode byte. Emit the derived attribute
+                # as well so consumers refresh on temperature-only updates.
+                temperature = self._attributes[DeviceAttributes.flex_zone_setting_temp]
+                mode = (
+                    FLEX_ZONE_MODE_BY_TEMPERATURE.get(temperature)
+                    if isinstance(temperature, (int, float))
+                    and not isinstance(temperature, bool)
+                    else None
+                )
+                self._attributes[DeviceAttributes.variable_mode] = mode
+                new_status[DeviceAttributes.variable_mode] = mode
         return new_status
 
     def parse_message(self, msg: bytes) -> MessageResult:
@@ -251,27 +298,33 @@ class MideaCADevice(MideaDevice):
             self._message_dispatch_complete()
 
     def _message_received(self) -> None:
-        """Record when a socket frame arrives, before dispatch."""
+        """Record when the stream read resumes, before decoded dispatch."""
         received_at = time.monotonic()
         event_order = self._next_ca_mode_event_order()
         with self._ca_mode_lock:
             self._ca_mode_received_event_order = event_order
             self._ca_mode_received_at = received_at
+            self._ca_mode_received_generation = self._ca_mode_connection_generation
 
     def _message_dispatch_complete(self) -> None:
         """Clear the receive marker after the decoded batch is dispatched."""
         with self._ca_mode_lock:
             self._ca_mode_received_event_order = None
             self._ca_mode_received_at = None
+            self._ca_mode_received_generation = None
 
     def close_socket(self) -> None:
         """Clear cached mode state when the transport is disconnected."""
-        super().close_socket()
-        with self._ca_mode_lock:
-            self._ca_mode_received_event_order = None
-            self._ca_mode_received_at = None
-            self._ca_mode_status = None
-            self._ca_mode_pending = None
+        try:
+            super().close_socket()
+        finally:
+            with self._ca_mode_lock:
+                # Keep the active batch marker until parse_message() finishes.
+                # Its old generation makes any remaining report in that batch
+                # ineligible after a callback closes this connection.
+                self._ca_mode_connection_generation += 1
+                self._ca_mode_status = None
+                self._ca_mode_pending = None
 
     def process_toshiba_frame(self, frame: ToshibaFrame) -> dict[str, Any] | None:
         """Decode and publish a Toshiba CA base status."""
@@ -296,24 +349,134 @@ class MideaCADevice(MideaDevice):
         if not isinstance(value, bool):
             raise ValueWrongType("[ca] Expected bool")
 
+        now = time.monotonic()
         with self._ca_mode_lock:
             pending = self._ca_mode_pending
             if pending is not None:
                 pending_expired = (
-                    pending.sent_at is not None
-                    and time.monotonic() - pending.sent_at
-                    > CA_MODE_PENDING_TIMEOUT_SECONDS
+                    now - pending.requested_at > CA_MODE_PENDING_TIMEOUT_SECONDS
                 )
                 if pending_expired:
                     self._ca_mode_pending = None
-                else:
-                    raise CAModeWritePendingError(
-                        "[ca] mode write refused: waiting for device status",
+                    self._ca_mode_status = None
+                    self.queue_refresh()
+                    raise CAModeStatusUnavailableError(
+                        "[ca] mode write confirmation timed out; refreshing status",
                     )
+                raise CAModeWritePendingError(
+                    "[ca] mode write refused: waiting for device status",
+                )
             status = self._fresh_ca_mode_status()
             if status is None:
-                return
+                self.queue_refresh()
+                raise CAModeStatusUnavailableError(
+                    "[ca] mode write refused: waiting for fresh device status",
+                )
             if bool(status.body[CA_MODE_BYTE_OFFSET] & mask) == value:
+                return
+            pending = _PendingCAModeWrite(
+                mask=mask,
+                enabled=value,
+                requested_at=now,
+            )
+            self._ca_mode_pending = pending
+
+        try:
+            writer, loop = self._require_stream_connection(b"CA mode request")
+            loop.call_soon_threadsafe(
+                self._start_ca_mode_write,
+                pending,
+                writer,
+                loop,
+            )
+        except Exception:
+            with self._ca_mode_lock:
+                if self._ca_mode_pending is pending:
+                    self._ca_mode_pending = None
+            raise
+
+    def _start_ca_mode_write(
+        self,
+        pending: _PendingCAModeWrite,
+        expected_writer: asyncio.StreamWriter,
+        loop: asyncio.AbstractEventLoop,
+    ) -> None:
+        """Start one deferred CA mode write on the stream event loop."""
+        if self._writer is not expected_writer:
+            self._release_ca_mode_write(pending)
+            return
+        loop.create_task(self._deferred_ca_mode_write(pending, expected_writer))
+
+    async def _deferred_ca_mode_write(
+        self,
+        pending: _PendingCAModeWrite,
+        expected_writer: asyncio.StreamWriter,
+    ) -> None:
+        """Request a fresh SET template after earlier refresh work completes."""
+        try:
+            # A periodic query may have been sent immediately before this
+            # executor-originated request. Waiting for its refresh lock and
+            # yielding once lets an already-runnable response update the cache.
+            # The explicit X00 query then provides the authoritative template
+            # from which the SET is built in _remember_ca_mode_status().
+            async with self._refresh_lock:
+                await asyncio.sleep(0)
+                self._request_ca_mode_template(pending, expected_writer)
+        except Exception:
+            self._release_ca_mode_write(pending)
+            _LOGGER.debug(
+                "[%s] Deferred CA mode write failed",
+                self.device_id,
+                exc_info=True,
+            )
+            self.close_socket()
+
+    def _request_ca_mode_template(
+        self,
+        pending: _PendingCAModeWrite,
+        expected_writer: asyncio.StreamWriter,
+    ) -> None:
+        """Query one fresh complete body before serializing the mode SET."""
+        with self._ca_mode_lock:
+            if (
+                self._ca_mode_pending is not pending
+                or self._writer is not expected_writer
+            ):
+                return
+            pending.writer = expected_writer
+            pending.connection_generation = self._ca_mode_connection_generation
+            self.build_send(
+                MessageQuery(self._message_protocol_version),
+                query=True,
+                on_sent=lambda: self._ca_mode_template_query_sent(pending),
+            )
+
+    def _ca_mode_template_query_sent(self, pending: _PendingCAModeWrite) -> None:
+        """Record the ordering point for the pre-SET template query."""
+        template_query_order = self._next_ca_mode_event_order()
+        with self._ca_mode_lock:
+            if self._ca_mode_pending is pending:
+                pending.template_query_order = template_query_order
+
+    def _send_ca_mode_write(
+        self,
+        pending: _PendingCAModeWrite,
+        expected_writer: asyncio.StreamWriter | None,
+    ) -> None:
+        """Build and write one CA SET from the newest eligible template."""
+        with self._ca_mode_lock:
+            if self._ca_mode_pending is not pending:
+                return
+            if expected_writer is not None and self._writer is not expected_writer:
+                self._ca_mode_pending = None
+                return
+            status = self._fresh_ca_mode_status()
+            if status is None:
+                self._ca_mode_pending = None
+                self.queue_refresh()
+                return
+            if bool(status.body[CA_MODE_BYTE_OFFSET] & pending.mask) == pending.enabled:
+                self._ca_mode_pending = None
                 return
             target_length = None
             if (
@@ -323,8 +486,8 @@ class MideaCADevice(MideaDevice):
                 target_length = CA_MODE_BODY_LENGTHS.get(self.protocol_code)
             body = build_ca_mode_body(
                 status.body,
-                mask,
-                value,
+                pending.mask,
+                pending.enabled,
                 target_length,
             )
             command = MessageQuestCustom(
@@ -333,45 +496,52 @@ class MideaCADevice(MideaDevice):
                 MessageType.set,
                 bytearray(body),
             )
-            pending = _PendingCAModeWrite(
-                mask=mask,
-                enabled=value,
-                body_length=len(body),
+            self.build_send(
+                command,
+                on_sent=lambda: self._ca_mode_write_sent(
+                    pending,
+                    expected_writer,
+                ),
             )
-            self._ca_mode_pending = pending
-            try:
-                self.build_send(
-                    command,
-                    on_sent=lambda: self._ca_mode_write_sent(pending),
-                )
-            except Exception:
-                if self._ca_mode_pending is pending:
-                    self._ca_mode_pending = None
-                raise
 
-    def _ca_mode_write_sent(self, pending: _PendingCAModeWrite) -> None:
+    def _ca_mode_write_sent(
+        self,
+        pending: _PendingCAModeWrite,
+        expected_writer: asyncio.StreamWriter | None = None,
+    ) -> None:
         """Record the mode SET only after its stream write runs on the device loop."""
         sent_at = time.monotonic()
         sent_order = self._next_ca_mode_event_order()
         with self._ca_mode_lock:
             if self._ca_mode_pending is pending:
-                self._ca_mode_pending = _PendingCAModeWrite(
-                    mask=pending.mask,
-                    enabled=pending.enabled,
-                    body_length=pending.body_length,
-                    sent_order=sent_order,
-                    sent_at=sent_at,
-                )
+                pending.sent_order = sent_order
+                pending.sent_at = sent_at
+                pending.connection_generation = self._ca_mode_connection_generation
+                pending.writer = expected_writer
+                loop = self._stream_loop
+                if loop is not None and expected_writer is not None:
+                    loop.call_later(
+                        CA_MODE_CONFIRMATION_DELAY_SECONDS,
+                        self._request_ca_mode_confirmation,
+                        pending,
+                        expected_writer,
+                    )
 
     def _remember_ca_mode_status(
         self,
         message: MessageCAResponse,
         event_order: int,
         received_at: float,
-    ) -> None:
-        """Store real status bodies and acknowledge completed mode SETs."""
+        connection_generation: int | None = None,
+    ) -> bool:
+        """Store real status bodies and return whether the report may publish."""
         if self.toshiba_protocol:
-            return
+            return True
+        with self._ca_mode_lock:
+            if connection_generation is None:
+                connection_generation = self._ca_mode_connection_generation
+            if connection_generation != self._ca_mode_connection_generation:
+                return False
         message_type = getattr(message, "message_type", None)
         body_type = getattr(message, "body_type", None)
         if (message_type, body_type) == (MessageType.set, ListTypes.X00):
@@ -379,35 +549,63 @@ class MideaCADevice(MideaDevice):
                 event_order,
                 received_at,
                 bytes(getattr(message, "body", bytearray())),
+                connection_generation,
             )
-            return
-        if (message_type, body_type) not in (
+            return True
+        if (message_type, body_type) in (
             (MessageType.query, ListTypes.X00),
             (MessageType.notify1, ListTypes.X02),
         ):
-            return
-        body = getattr(message, "body", bytearray())
-        if len(body) < CA_MODE_MIN_BODY_LENGTH:
-            return
-        # Vendor CA Lua revisions use different complete X00 SET lengths:
-        # 31 bytes (v5), 40 (v16), 61 (v21), or the reported status length
-        # (newer model-specific files). Preserve this appliance's full body.
-        raw_body = bytes(body)
+            body = getattr(message, "body", bytearray())
+            if len(body) >= CA_MODE_MIN_BODY_LENGTH:
+                # Vendor CA Lua revisions use different complete X00 SET lengths:
+                # 31 bytes (v5), 40 (v16), 61 (v21), or the reported status length
+                # (newer model-specific files). Preserve this appliance's full body.
+                return self._store_ca_mode_status(
+                    bytes(body),
+                    event_order,
+                    received_at,
+                    connection_generation,
+                )
+        return True
+
+    def _store_ca_mode_status(
+        self,
+        raw_body: bytes,
+        event_order: int,
+        received_at: float,
+        connection_generation: int,
+    ) -> bool:
+        """Store one complete status and start a waiting mode write."""
+        pending_to_send: _PendingCAModeWrite | None = None
+        pending_writer: asyncio.StreamWriter | None = None
         with self._ca_mode_lock:
+            if connection_generation != self._ca_mode_connection_generation:
+                return False
             current = self._ca_mode_status
             if current is not None and event_order < current.event_order:
-                return
+                return False
             self._ca_mode_status = _CAModeStatus(
                 body=raw_body,
                 received_at=received_at,
                 event_order=event_order,
             )
             pending = self._ca_mode_pending
+            if (
+                pending is not None
+                and pending.sent_order is None
+                and pending.template_query_order is not None
+                and pending.connection_generation == connection_generation
+                and event_order > pending.template_query_order
+            ):
+                pending_to_send = pending
+                pending_writer = pending.writer
             # Require both receipt time and dispatch order to follow the wire write.
             if (
                 pending is not None
                 and pending.sent_order is not None
                 and pending.sent_at is not None
+                and pending.connection_generation == connection_generation
                 and received_at >= pending.sent_at
                 and event_order > pending.sent_order
             ):
@@ -415,48 +613,50 @@ class MideaCADevice(MideaDevice):
                     bool(raw_body[CA_MODE_BYTE_OFFSET] & pending.mask)
                     == pending.enabled
                 )
-                if not confirmed:
+                if confirmed:
+                    self._ca_mode_pending = None
+                elif (
+                    pending.confirmation_order is not None
+                    and event_order > pending.confirmation_order
+                ):
                     _LOGGER.debug(
                         "[%s] CA mode write was not confirmed by device status",
                         self.device_id,
                     )
-                else:
                     self._ca_mode_pending = None
+        if pending_to_send is not None and pending_writer is not None:
+            try:
+                self._send_ca_mode_write(pending_to_send, pending_writer)
+            except Exception:
+                self._release_ca_mode_write(pending_to_send)
+                _LOGGER.debug(
+                    "[%s] CA mode SET failed after template query",
+                    self.device_id,
+                    exc_info=True,
+                )
+                self.close_socket()
+                return False
+        return True
 
     def _acknowledge_ca_mode_write(
         self,
         event_order: int,
         received_at: float,
         response_body: bytes,
+        connection_generation: int,
     ) -> None:
-        """Release a pending write after its post-send X00 SET response."""
+        """Use a SET response only to request authoritative confirmation."""
         with self._ca_mode_lock:
             pending = self._ca_mode_pending
             if (
                 pending is None
                 or pending.sent_order is None
                 or pending.sent_at is None
+                or pending.connection_generation != connection_generation
                 or received_at < pending.sent_at
                 or event_order <= pending.sent_order
             ):
                 return
-            # CA Lua decoders treat a complete X00 SET response as the latest
-            # general status. Reuse the device's actual result immediately so
-            # a rejected bit does not block the next write until a later query.
-            current = self._ca_mode_status
-            if current is not None and current.event_order > event_order:
-                # A newer query/notification is already the best device truth.
-                pass
-            elif len(response_body) >= pending.body_length:
-                self._ca_mode_status = _CAModeStatus(
-                    body=response_body,
-                    received_at=received_at,
-                    event_order=event_order,
-                )
-            else:
-                # The pre-write cache may no longer describe device state.
-                self._ca_mode_status = None
-            self._ca_mode_pending = None
             if (
                 len(response_body) > CA_MODE_BYTE_OFFSET
                 and bool(response_body[CA_MODE_BYTE_OFFSET] & pending.mask)
@@ -464,14 +664,62 @@ class MideaCADevice(MideaDevice):
             ):
                 _LOGGER.debug(
                     "[%s] CA mode write processed but requested value was not "
-                    "confirmed by SET response",
+                    "confirmed by SET response; querying device status",
                     self.device_id,
                 )
             else:
                 _LOGGER.debug(
-                    "[%s] CA mode write acknowledged by SET response",
+                    "[%s] CA mode SET response received; querying device status",
                     self.device_id,
                 )
+            writer = pending.writer
+        if writer is not None:
+            self._request_ca_mode_confirmation(pending, writer)
+
+    def _request_ca_mode_confirmation(
+        self,
+        pending: _PendingCAModeWrite,
+        expected_writer: asyncio.StreamWriter,
+    ) -> None:
+        """Send one X00 query after SET so device truth releases the guard."""
+        with self._ca_mode_lock:
+            if (
+                self._ca_mode_pending is not pending
+                or self._writer is not expected_writer
+                or pending.confirmation_order is not None
+            ):
+                return
+            try:
+                self.build_send(
+                    MessageQuery(self._message_protocol_version),
+                    query=True,
+                    on_sent=lambda: self._ca_mode_confirmation_query_sent(pending),
+                )
+            except Exception:
+                if self._ca_mode_pending is pending:
+                    self._ca_mode_pending = None
+                _LOGGER.debug(
+                    "[%s] CA mode confirmation query failed",
+                    self.device_id,
+                    exc_info=True,
+                )
+                self.close_socket()
+
+    def _ca_mode_confirmation_query_sent(
+        self,
+        pending: _PendingCAModeWrite,
+    ) -> None:
+        """Record the ordering point for the post-SET confirmation query."""
+        confirmation_order = self._next_ca_mode_event_order()
+        with self._ca_mode_lock:
+            if self._ca_mode_pending is pending:
+                pending.confirmation_order = confirmation_order
+
+    def _release_ca_mode_write(self, pending: _PendingCAModeWrite) -> None:
+        """Release only the specified mode request."""
+        with self._ca_mode_lock:
+            if self._ca_mode_pending is pending:
+                self._ca_mode_pending = None
 
     def _next_ca_mode_event_order(self) -> int:
         """Return an ordering point assigned at actual receipt or completed SET."""

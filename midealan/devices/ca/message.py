@@ -50,7 +50,12 @@ CA_MODE_BODY_LENGTHS = {
     21: 61,
 }
 CA_MODE_MAX_AGE_SECONDS = 120.0
-CA_MODE_PENDING_TIMEOUT_SECONDS = 240.0
+# A mode write normally produces a SET response and an X02 notification in
+# under one second. One normal 30-second polling interval is a sufficient
+# fallback; retaining a reservation for minutes only makes a rejected control
+# look like a transport delay.
+CA_MODE_PENDING_TIMEOUT_SECONDS = 30.0
+CA_MODE_CONFIRMATION_DELAY_SECONDS = 0.5
 CA_MODE_MASKS = {
     "storage_mode": 0x01,
     "freezing_mode": 0x02,

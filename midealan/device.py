@@ -1908,7 +1908,12 @@ class MideaDevice:
         raise NotImplementedError
 
     def _message_received(self) -> None:
-        """Record a socket receipt for devices that need ordering."""
+        """Record that a stream read resumed before decoded dispatch.
+
+        The hook runs immediately after ``StreamReader.read()`` returns. Device
+        implementations that compare reads with deferred writes must still let
+        already-runnable reads execute before constructing a control payload.
+        """
 
     def send_command(self, cmd_type: MessageType, cmd_body: bytearray) -> None:
         """Send command."""

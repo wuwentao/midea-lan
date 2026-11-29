@@ -1,5 +1,6 @@
 """Test Midea CA refrigerator mode control."""
 
+import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -8,6 +9,7 @@ import pytest
 from midealan.const import DeviceType, ProtocolVersion
 from midealan.device import MessageResult, MideaDevice
 from midealan.devices.ca import (
+    CAModeStatusUnavailableError,
     CAModeWritePendingError,
     DeviceAttributes,
     MideaCADevice,
@@ -31,7 +33,7 @@ def _device(
     protocol_code: int | None = None,
 ) -> MideaCADevice:
     """Build a standard Midea CA refrigerator fixture."""
-    return MideaCADevice(
+    device = MideaCADevice(
         name="CA refrigerator",
         device_id=1,
         ip_address="192.0.2.1",
@@ -45,6 +47,20 @@ def _device(
         manufacturer_code=manufacturer_code,
         protocol_code=protocol_code,
     )
+    writer = MagicMock()
+    loop = MagicMock()
+    device._writer = writer
+    device._stream_loop = loop
+    loop.call_soon_threadsafe.side_effect = lambda callback, *args: callback(*args)
+    # Most protocol tests need deterministic synchronous dispatch. Dedicated
+    # asyncio ordering tests remove this instance override and exercise the
+    # production deferred coroutine below.
+    object.__setattr__(
+        device,
+        "_start_ca_mode_write",
+        lambda pending, _writer, _loop: device._send_ca_mode_write(pending, None),
+    )
+    return device
 
 
 def _status(
@@ -94,6 +110,37 @@ def test_mode_set_changes_only_requested_bit(
     assert attribute.value in {"storage_mode", "freezing_mode", "holiday_mode"}
 
 
+@pytest.mark.parametrize(
+    ("attribute", "mask"),
+    [
+        (DeviceAttributes.storage_mode, 0x01),
+        (DeviceAttributes.freezing_mode, 0x02),
+        (DeviceAttributes.holiday_mode, 0x10),
+    ],
+)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_production_setter_serializes_exact_mode_frame(
+    attribute: DeviceAttributes,
+    mask: int,
+    enabled: bool,
+) -> None:
+    """Every writable mode and direction emits the exact CA SET frame."""
+    initial_mode = 0xA0 if enabled else 0xA0 | mask
+    expected_mode = initial_mode | mask if enabled else initial_mode & ~mask
+    device = _device()
+    device.process_message(_status(initial_mode))
+
+    with patch.object(device, "build_send", side_effect=_complete_send) as send:
+        device.set_attribute(attribute.value, enabled)
+
+    command = send.call_args.args[0]
+    expected_body = bytes([0x00, expected_mode, *range(2, 61)])
+    expected_frame = bytearray.fromhex("aa47ca00000000000002") + expected_body
+    expected_frame.append(MessageBase.checksum(expected_frame[1:]))
+    assert command._message_type == MessageType.set
+    assert bytes(command.serialize()) == bytes(expected_frame)
+
+
 @pytest.mark.parametrize("body_length", LUA_CA_MODE_BODY_LENGTHS)
 def test_mode_body_preserves_lua_revision_length(body_length: int) -> None:
     """Keep the complete SET length used by each standard Midea CA Lua family."""
@@ -128,17 +175,19 @@ def test_body_rejects_incomplete_lua_status(body_length: int) -> None:
 
 
 def test_missing_or_stale_status_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Absent and older-than-two-minutes status bodies cannot be written."""
+    """Absent and older-than-two-minutes status bodies request a fresh read."""
     device = _device()
     with patch.object(device, "build_send", side_effect=_complete_send) as send:
-        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+        with pytest.raises(CAModeStatusUnavailableError, match="fresh device status"):
+            device.set_attribute(DeviceAttributes.storage_mode.value, True)
         send.assert_not_called()
 
         clock = [100.0]
         monkeypatch.setattr("midealan.devices.ca.time.monotonic", lambda: clock[0])
         device.process_message(_status(0x00))
         clock[0] += 121.0
-        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+        with pytest.raises(CAModeStatusUnavailableError, match="fresh device status"):
+            device.set_attribute(DeviceAttributes.storage_mode.value, True)
         send.assert_not_called()
 
 
@@ -150,7 +199,8 @@ def test_invalid_status_body_is_not_cached() -> None:
     )
     device.process_message(short_body)
     with patch.object(device, "build_send", side_effect=_complete_send) as send:
-        device.set_attribute(DeviceAttributes.holiday_mode.value, True)
+        with pytest.raises(CAModeStatusUnavailableError, match="fresh device status"):
+            device.set_attribute(DeviceAttributes.holiday_mode.value, True)
         send.assert_not_called()
 
 
@@ -186,6 +236,30 @@ def test_parse_message_clears_receive_marker_when_dispatch_fails() -> None:
     assert device._ca_mode_received_at is None
 
 
+def test_closed_connection_invalidates_remaining_batch_reports() -> None:
+    """A report decoded after its connection closes cannot repopulate state."""
+    device = _device()
+    device._message_received()
+    device.process_message(_status(0x01))
+
+    device.close_socket()
+    assert device.process_message(_status(0x02)) == {}
+    assert device._ca_mode_status is None
+    device._message_dispatch_complete()
+
+
+def test_same_connection_batch_reports_remain_eligible() -> None:
+    """Later reports in an active decoded batch can replace earlier state."""
+    device = _device()
+    device._message_received()
+    device.process_message(_status(0x01))
+    device.process_message(_status(0x02))
+    device._message_dispatch_complete()
+
+    assert device._ca_mode_status is not None
+    assert device._ca_mode_status.body[1] == 0x02
+
+
 def test_unsupported_and_invalid_mode_writes_are_rejected() -> None:
     """Only boolean writes to verified mode attributes reach the transport."""
     device = _device()
@@ -200,7 +274,7 @@ def test_toshiba_write_return_path_remains_a_no_op() -> None:
     device._toshiba_protocol = True
     with patch.object(device, "reject_toshiba_write"):
         device.set_attribute(DeviceAttributes.storage_mode.value, True)
-    assert device._ca_mode_pending is None
+    assert vars(device)["_ca_mode_pending"] is None
 
 
 def test_toshiba_query_path_is_preserved() -> None:
@@ -268,14 +342,14 @@ def test_flex_zone_status_derives_variable_mode() -> None:
     device._model = "310A2111"
     device._subtype = 56
     status = bytearray(_status())
-    status[10 + 35] = 0x00
+    status[10 + 3] = 25
     with patch.object(
         device,
         "process_toshiba_message",
         return_value=None,
     ):
         result = device.process_message(bytes(status))
-    assert DeviceAttributes.variable_mode in result
+    assert result[DeviceAttributes.variable_mode] == "baby"
 
 
 def test_toshiba_status_dispatch_returns_before_midea_parser() -> None:
@@ -298,7 +372,8 @@ def test_set_requires_status_and_waits_for_next_status() -> None:
     """Writes require a fresh status and a later status releases the guard."""
     device = _device()
     with patch.object(device, "build_send", side_effect=_complete_send) as send:
-        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+        with pytest.raises(CAModeStatusUnavailableError, match="fresh device status"):
+            device.set_attribute(DeviceAttributes.storage_mode.value, True)
         send.assert_not_called()
 
         device.process_message(_status(0x00))
@@ -332,7 +407,10 @@ def test_mismatched_status_notification_is_not_a_set_template() -> None:
     """Only query/X00 and notify1/X02 general statuses are writable templates."""
     device = _device()
     device.process_message(_status(0x01, MessageType.query, ListTypes.X02))
-    with patch.object(device, "build_send", side_effect=_complete_send) as send:
+    with (
+        patch.object(device, "build_send", side_effect=_complete_send) as send,
+        pytest.raises(CAModeStatusUnavailableError, match="fresh device status"),
+    ):
         device.set_attribute(DeviceAttributes.freezing_mode.value, True)
     send.assert_not_called()
 
@@ -341,58 +419,93 @@ def test_non_status_message_type_is_not_a_set_template() -> None:
     """SET responses never become a read-modify-write status template."""
     device = _device()
     device.process_message(_status(0x01, MessageType.set, ListTypes.X00))
-    with patch.object(device, "build_send", side_effect=_complete_send) as send:
+    with (
+        patch.object(device, "build_send", side_effect=_complete_send) as send,
+        pytest.raises(CAModeStatusUnavailableError, match="fresh device status"),
+    ):
         device.set_attribute(DeviceAttributes.freezing_mode.value, True)
     send.assert_not_called()
 
 
-def test_post_write_set_response_becomes_latest_status_template() -> None:
-    """A complete post-write SET response can drive the next mode write."""
+def test_set_response_does_not_publish_optimistic_state() -> None:
+    """A SET echo cannot change public state before authoritative confirmation."""
+    device = _device()
+    device.process_message(_status(0x00))
+    attributes = dict(device.attributes)
+
+    status = device.process_message(_status(0x01, MessageType.set, ListTypes.X00))
+
+    assert status == {}
+    assert device.attributes == attributes
+
+
+def test_set_response_waits_for_authoritative_query_before_next_write() -> None:
+    """A SET response neither releases the guard nor becomes a template."""
     device = _device()
     device.process_message(_status(0x00))
     with patch.object(device, "build_send", side_effect=_complete_send) as send:
         device.set_attribute(DeviceAttributes.storage_mode.value, True)
-        assert device._ca_mode_pending is not None
+        pending = device._ca_mode_pending
+        assert pending is not None
+        assert pending.sent_order is not None
+        assert pending.sent_at is not None
 
         device.process_message(_status(0x01, MessageType.set, ListTypes.X00))
+        assert device._ca_mode_pending is pending
+        assert device._ca_mode_status is not None
+        assert device._ca_mode_status.body[1] == 0x00
 
-        device_state = vars(device)
-        assert device_state["_ca_mode_pending"] is None
-        assert device_state["_ca_mode_status"].body[1] == 0x01
+        pending.confirmation_order = pending.sent_order + 1
+        device._remember_ca_mode_status(
+            MessageCAResponse(_status(0x01)),
+            event_order=pending.confirmation_order + 1,
+            received_at=pending.sent_at + 1,
+        )
+        assert vars(device)["_ca_mode_pending"] is None
         device.set_attribute(DeviceAttributes.freezing_mode.value, True)
         assert send.call_count == 2
         assert send.call_args.args[0].body[1] == 0x03
 
 
-def test_set_response_replaces_unconfirmed_post_write_status() -> None:
-    """The later SET result replaces an older post-write status."""
+def test_set_response_does_not_replace_newer_device_status() -> None:
+    """A SET echo cannot overwrite an authoritative post-write query."""
     device = _device()
     device.process_message(_status(0x00))
-    with patch.object(device, "build_send", side_effect=_complete_send) as send:
+    with patch.object(device, "build_send", side_effect=_complete_send):
         device.set_attribute(DeviceAttributes.storage_mode.value, True)
+        pending = device._ca_mode_pending
+        assert pending is not None
+        assert pending.sent_order is not None
+        assert pending.sent_at is not None
         device.process_message(_status(0x00))
         assert device._ca_mode_status is not None
 
         device.process_message(_status(0x01, MessageType.set, ListTypes.X00))
-
-        device_state = vars(device)
-        assert device_state["_ca_mode_pending"] is None
-        assert device_state["_ca_mode_status"].body[1] == 0x01
-        device.set_attribute(DeviceAttributes.freezing_mode.value, True)
-        assert send.call_count == 2
-        assert send.call_args.args[0].body[1] == 0x03
+        assert device._ca_mode_pending is pending
+        assert device._ca_mode_status.body[1] == 0x00
 
 
 def test_rejected_set_response_releases_guard_and_reports_mismatch(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A rejection becomes current state and does not delay the next write."""
+    """A fresh post-SET query releases a rejected mode without a long delay."""
     caplog.set_level(logging.DEBUG, logger="midealan.devices.ca")
     device = _device()
     device.process_message(_status(0x00))
     with patch.object(device, "build_send", side_effect=_complete_send) as send:
         device.set_attribute(DeviceAttributes.holiday_mode.value, True)
+        pending = device._ca_mode_pending
+        assert pending is not None
+        assert pending.sent_order is not None
+        assert pending.sent_at is not None
         device.process_message(_status(0x00, MessageType.set, ListTypes.X00))
+        assert device._ca_mode_pending is pending
+        pending.confirmation_order = pending.sent_order + 1
+        device._remember_ca_mode_status(
+            MessageCAResponse(_status(0x00)),
+            event_order=pending.confirmation_order + 1,
+            received_at=pending.sent_at + 1,
+        )
         device.set_attribute(DeviceAttributes.freezing_mode.value, True)
 
     device_state = vars(device)
@@ -402,12 +515,46 @@ def test_rejected_set_response_releases_guard_and_reports_mismatch(
     assert "requested value was not confirmed" in caplog.text
 
 
-def test_incomplete_set_response_releases_guard_without_becoming_template() -> None:
-    """An incomplete SET result cannot be reused for a full-body write."""
+def test_rejected_set_response_sends_immediate_confirmation_query() -> None:
+    """A rejected SET is resolved by one immediate authoritative X00 query."""
+    device = _device()
+    device.process_message(_status(0x00))
+    with patch.object(device, "build_send", side_effect=_complete_send) as send:
+        device.set_attribute(DeviceAttributes.holiday_mode.value, True)
+        pending = device._ca_mode_pending
+        assert pending is not None
+        assert pending.sent_order is not None
+        assert pending.sent_at is not None
+        pending.writer = device._writer
+
+        device._remember_ca_mode_status(
+            MessageCAResponse(_status(0x00, MessageType.set, ListTypes.X00)),
+            event_order=pending.sent_order + 1,
+            received_at=pending.sent_at + 0.1,
+        )
+
+        assert send.call_count == 2
+        assert isinstance(send.call_args.args[0], MessageQuery)
+        assert pending.confirmation_order is not None
+        device._remember_ca_mode_status(
+            MessageCAResponse(_status(0x00)),
+            event_order=pending.confirmation_order + 1,
+            received_at=pending.sent_at + 0.2,
+        )
+
+    assert vars(device)["_ca_mode_pending"] is None
+
+
+def test_incomplete_set_response_waits_for_confirmation_query() -> None:
+    """An incomplete SET result cannot release or replace device status."""
     device = _device()
     device.process_message(_status(0x00))
     with patch.object(device, "build_send", side_effect=_complete_send) as send:
         device.set_attribute(DeviceAttributes.storage_mode.value, True)
+        pending = device._ca_mode_pending
+        assert pending is not None
+        assert pending.sent_order is not None
+        assert pending.sent_at is not None
         device.process_message(
             _status(
                 0x01,
@@ -416,10 +563,17 @@ def test_incomplete_set_response_releases_guard_without_becoming_template() -> N
                 body_length=30,
             ),
         )
-        device.set_attribute(DeviceAttributes.freezing_mode.value, True)
+        assert device._ca_mode_pending is pending
+        assert device._ca_mode_status is not None
+        assert device._ca_mode_status.body[1] == 0x00
+        pending.confirmation_order = pending.sent_order + 1
+        device._remember_ca_mode_status(
+            MessageCAResponse(_status(0x00)),
+            event_order=pending.confirmation_order + 1,
+            received_at=pending.sent_at + 1,
+        )
 
-    assert device._ca_mode_pending is None
-    assert device._ca_mode_status is None
+    assert vars(device)["_ca_mode_pending"] is None
     send.assert_called_once()
 
 
@@ -430,16 +584,20 @@ def test_incomplete_set_response_releases_guard_without_becoming_template() -> N
         ("310A1586", None, 120),
     ],
 )
-def test_set_response_must_cover_the_sent_body_length(
+def test_set_response_length_never_makes_it_a_write_template(
     model: str,
     protocol_code: int | None,
     body_length: int,
 ) -> None:
-    """A shorter SET result cannot become the next full-body template."""
+    """SET results of any length wait for a later query or notification."""
     device = _device(model=model, protocol_code=protocol_code)
     device.process_message(_status(0x00, body_length=body_length))
     with patch.object(device, "build_send", side_effect=_complete_send) as send:
         device.set_attribute(DeviceAttributes.storage_mode.value, True)
+        pending = device._ca_mode_pending
+        assert pending is not None
+        assert pending.sent_order is not None
+        assert pending.sent_at is not None
         assert len(send.call_args.args[0].body) == body_length
 
         device.process_message(
@@ -450,10 +608,15 @@ def test_set_response_must_cover_the_sent_body_length(
                 body_length=31,
             ),
         )
-        device.set_attribute(DeviceAttributes.freezing_mode.value, True)
+        assert device._ca_mode_pending is pending
+        pending.confirmation_order = pending.sent_order + 1
+        device._remember_ca_mode_status(
+            MessageCAResponse(_status(0x01, body_length=body_length)),
+            event_order=pending.confirmation_order + 1,
+            received_at=pending.sent_at + 1,
+        )
 
-    assert device._ca_mode_pending is None
-    assert device._ca_mode_status is None
+    assert vars(device)["_ca_mode_pending"] is None
     send.assert_called_once()
 
 
@@ -480,14 +643,20 @@ def test_older_set_response_cannot_replace_newer_cached_status() -> None:
             event_order=pending.sent_order + 1,
             received_at=pending.sent_at + 1,
         )
-        device_state = vars(device)
-        assert device_state["_ca_mode_pending"] is None
-        assert device_state["_ca_mode_status"].body[1] == 0x10
+        assert device._ca_mode_pending is pending
+        assert device._ca_mode_status is not None
+        assert device._ca_mode_status.body[1] == 0x10
 
+        pending.confirmation_order = pending.sent_order + 3
+        device._remember_ca_mode_status(
+            MessageCAResponse(_status(0x11)),
+            event_order=pending.confirmation_order + 1,
+            received_at=pending.sent_at + 3,
+        )
         device.set_attribute(DeviceAttributes.freezing_mode.value, True)
 
     assert send.call_count == 2
-    assert send.call_args.args[0].body[1] == 0x12
+    assert send.call_args.args[0].body[1] == 0x13
 
 
 def test_pre_write_set_receipt_cannot_release_pending_guard(
@@ -510,12 +679,14 @@ def test_pre_write_set_receipt_cannot_release_pending_guard(
     assert device._ca_mode_pending is not None
 
 
-def test_set_response_before_deferred_stream_write_cannot_release_guard() -> None:
-    """Only a SET response received after the scheduled stream write is an ACK."""
+@pytest.mark.asyncio
+async def test_set_response_before_deferred_stream_write_cannot_release_guard() -> None:
+    """A SET response cannot release either an unsent or sent request."""
     device = _device()
+    del device._start_ca_mode_write
     device.process_message(_status(0x00))
     writer = MagicMock()
-    loop = MagicMock()
+    loop = asyncio.get_running_loop()
     device._device_protocol_version = ProtocolVersion.V2
     device._writer = writer
     device._stream_loop = loop
@@ -525,12 +696,25 @@ def test_set_response_before_deferred_stream_write_cannot_release_guard() -> Non
     assert device._ca_mode_pending is not None
     assert device._ca_mode_pending.sent_order is None
 
-    callback, *args = loop.call_soon_threadsafe.call_args.args
-    callback(*args)
+    for _ in range(4):
+        await asyncio.sleep(0)
+    writer.write.assert_called_once()
+    pending = device._ca_mode_pending
+    assert pending is not None
+    assert pending.sent_order is None
+    assert pending.template_query_order is not None
+
+    device.process_message(_status(0x00))
+    assert writer.write.call_count == 2
+    pending = device._ca_mode_pending
+    assert pending is not None
+    assert pending.sent_order is not None
+
     device.process_message(_status(0x01, MessageType.set, ListTypes.X00))
-    device_state = vars(device)
-    assert device_state["_ca_mode_pending"] is None
-    assert device_state["_ca_mode_status"].body[1] == 0x01
+    assert device._ca_mode_pending is pending
+
+    device.process_message(_status(0x01))
+    assert device._ca_mode_pending is None
 
 
 def test_unchanged_mode_does_not_send() -> None:
@@ -560,40 +744,240 @@ def test_post_set_unconfirmed_status_keeps_pending_guard(
         assert send.call_count == 1
 
 
-def test_deferred_async_send_cannot_be_confirmed_before_stream_write() -> None:
-    """A status handled before the queued write cannot release the SET guard."""
+@pytest.mark.asyncio
+async def test_deferred_write_uses_latest_status_template() -> None:
+    """A ready report is incorporated before the queued SET is serialized."""
     device = _device()
+    del device._start_ca_mode_write
     device.process_message(_status(0x00))
     writer = MagicMock()
-    loop = MagicMock()
+    loop = asyncio.get_running_loop()
     device._device_protocol_version = ProtocolVersion.V2
     device._writer = writer
     device._stream_loop = loop
 
-    device.set_attribute(DeviceAttributes.storage_mode.value, True)
+    with patch.object(device, "build_send", side_effect=_complete_send) as send:
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+        assert device._ca_mode_pending is not None
+        assert device._ca_mode_pending.sent_order is None
 
-    loop.call_soon_threadsafe.assert_called_once()
-    writer.write.assert_not_called()
-    assert device._ca_mode_pending is not None
-    assert device._ca_mode_pending.sent_order is None
+        for _ in range(4):
+            await asyncio.sleep(0)
+        assert isinstance(send.call_args.args[0], MessageQuery)
 
-    device._message_received()
+        # The fresh template query reports Fast Freeze enabled. The subsequent
+        # Fast Cool SET must preserve that bit.
+        device.process_message(_status(0x02))
+
+    assert send.call_count == 2
+    assert send.call_args.args[0].body[1] == 0x03
+
+
+def test_deferred_start_drops_request_from_replaced_connection() -> None:
+    """A callback queued for an old writer cannot send on its replacement."""
+    device = _device()
     device.process_message(_status(0x00))
-    device._message_dispatch_complete()
-    assert device._ca_mode_pending is not None
-    assert device._ca_mode_pending.sent_order is None
+    with patch.object(device, "build_send", side_effect=_complete_send):
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+    pending = device._ca_mode_pending
+    assert pending is not None
+    del device._start_ca_mode_write
+    old_writer = MagicMock()
+    device._writer = MagicMock()
 
-    callback, *args = loop.call_soon_threadsafe.call_args.args
-    callback(*args)
-    writer.write.assert_called_once()
-    pending_after_write = device._ca_mode_pending
-    assert pending_after_write is not None
-    assert pending_after_write.sent_order is not None
+    device._start_ca_mode_write(pending, old_writer, MagicMock())
 
-    device._message_received()
-    device.process_message(_status(0x01))
-    device._message_dispatch_complete()
     assert device._ca_mode_pending is None
+
+
+@pytest.mark.asyncio
+async def test_deferred_send_failure_releases_request_and_disconnects() -> None:
+    """An asynchronous serialization failure cannot leave a stuck guard."""
+    device = _device()
+    device.process_message(_status(0x00))
+    with patch.object(device, "build_send", side_effect=_complete_send):
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+    pending = device._ca_mode_pending
+    assert pending is not None
+
+    with (
+        patch.object(
+            device,
+            "_request_ca_mode_template",
+            side_effect=ValueError("bad"),
+        ),
+        patch.object(device, "close_socket") as close,
+    ):
+        await device._deferred_ca_mode_write(pending, MagicMock())
+
+    assert device._ca_mode_pending is None
+    close.assert_called_once_with()
+
+
+def test_template_response_send_failure_releases_request_and_disconnects() -> None:
+    """A SET failure after the template response cannot leave a stuck guard."""
+    device = _device()
+    device.process_message(_status(0x00))
+    with patch.object(device, "build_send", side_effect=_complete_send):
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+    pending = device._ca_mode_pending
+    assert pending is not None
+    pending.sent_order = None
+    pending.sent_at = None
+    pending.template_query_order = 1
+    pending.connection_generation = device._ca_mode_connection_generation
+    pending.writer = device._writer
+    generation = device._ca_mode_connection_generation
+    status = device._ca_mode_status
+    assert status is not None
+
+    with patch.object(device, "build_send", side_effect=OSError("offline")):
+        accepted = device._remember_ca_mode_status(
+            MessageCAResponse(_status(0x00)),
+            event_order=2,
+            received_at=status.received_at,
+            connection_generation=generation,
+        )
+
+    assert accepted is False
+    assert device._ca_mode_pending is None
+    assert device._ca_mode_status is None
+    assert device._ca_mode_connection_generation == generation + 1
+    assert device._writer is None
+
+
+def test_send_rechecks_request_connection_status_and_latest_value() -> None:
+    """Every deferred write precondition is revalidated on the stream loop."""
+    stale_request_device = _device()
+    stale_request_device.process_message(_status(0x00))
+    with patch.object(
+        stale_request_device,
+        "build_send",
+        side_effect=_complete_send,
+    ):
+        stale_request_device.set_attribute(DeviceAttributes.storage_mode.value, True)
+    stale_request = stale_request_device._ca_mode_pending
+    assert stale_request is not None
+    stale_request_device._ca_mode_pending = None
+    stale_request_device._send_ca_mode_write(stale_request, None)
+
+    replaced_device = _device()
+    replaced_device.process_message(_status(0x00))
+    with patch.object(replaced_device, "build_send", side_effect=_complete_send):
+        replaced_device.set_attribute(DeviceAttributes.storage_mode.value, True)
+    replaced_request = replaced_device._ca_mode_pending
+    assert replaced_request is not None
+    replaced_device._send_ca_mode_write(replaced_request, MagicMock())
+    assert replaced_device._ca_mode_pending is None
+
+    stale_status_device = _device()
+    stale_status_device.process_message(_status(0x00))
+    with patch.object(stale_status_device, "build_send", side_effect=_complete_send):
+        stale_status_device.set_attribute(DeviceAttributes.storage_mode.value, True)
+    stale_status_request = stale_status_device._ca_mode_pending
+    assert stale_status_request is not None
+    stale_status_device._ca_mode_status = None
+    with patch.object(stale_status_device, "queue_refresh") as refresh:
+        stale_status_device._send_ca_mode_write(stale_status_request, None)
+    refresh.assert_called_once_with()
+    assert stale_status_device._ca_mode_pending is None
+
+    current_device = _device()
+    current_device.process_message(_status(0x00))
+    with patch.object(current_device, "build_send", side_effect=_complete_send):
+        current_device.set_attribute(DeviceAttributes.storage_mode.value, True)
+    current_request = current_device._ca_mode_pending
+    current_status = current_device._ca_mode_status
+    assert current_request is not None
+    assert current_status is not None
+    current_device._ca_mode_status = current_status.__class__(
+        body=bytes([0x00, 0x01, *current_status.body[2:]]),
+        received_at=current_status.received_at,
+        event_order=current_status.event_order,
+    )
+    current_device._send_ca_mode_write(current_request, None)
+    assert current_device._ca_mode_pending is None
+
+
+def test_old_connection_status_is_not_cached() -> None:
+    """Connection generation rejects delayed reports before parsing state."""
+    device = _device()
+    device._remember_ca_mode_status(
+        MessageCAResponse(_status(0x01)),
+        event_order=1,
+        received_at=1.0,
+        connection_generation=device._ca_mode_connection_generation - 1,
+    )
+    assert device._ca_mode_status is None
+
+
+def test_confirmation_query_failure_clears_request_and_disconnects() -> None:
+    """A failed post-SET query cannot leave the mode reservation stuck."""
+    device = _device()
+    device.process_message(_status(0x00))
+    with patch.object(device, "build_send", side_effect=_complete_send):
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+    pending = device._ca_mode_pending
+    assert pending is not None
+    writer = device._writer
+    assert writer is not None
+
+    with (
+        patch.object(device, "build_send", side_effect=OSError("offline")),
+        patch.object(device, "close_socket") as close,
+    ):
+        device._request_ca_mode_confirmation(pending, writer)
+
+    assert device._ca_mode_pending is None
+    close.assert_called_once_with()
+    device._ca_mode_confirmation_query_sent(pending)
+    device._release_ca_mode_write(pending)
+
+    replacement_device = _device()
+    replacement_device.process_message(_status(0x00))
+    with patch.object(replacement_device, "build_send", side_effect=_complete_send):
+        replacement_device.set_attribute(DeviceAttributes.storage_mode.value, True)
+    old_pending = replacement_device._ca_mode_pending
+    assert old_pending is not None
+    replacement_writer = replacement_device._writer
+    assert replacement_writer is not None
+    replacement = MagicMock()
+
+    def replace_then_fail(*_args: object, **_kwargs: object) -> None:
+        replacement_device._ca_mode_pending = replacement
+        raise OSError("offline")
+
+    with (
+        patch.object(replacement_device, "build_send", side_effect=replace_then_fail),
+        patch.object(replacement_device, "close_socket"),
+    ):
+        replacement_device._request_ca_mode_confirmation(
+            old_pending,
+            replacement_writer,
+        )
+    assert replacement_device._ca_mode_pending is replacement
+
+
+def test_confirmation_query_is_not_duplicated_or_sent_for_stale_request() -> None:
+    """Only the current unconfirmed request may schedule one follow-up query."""
+    device = _device()
+    device.process_message(_status(0x00))
+    with patch.object(device, "build_send", side_effect=_complete_send):
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+    pending = device._ca_mode_pending
+    assert pending is not None
+    writer = device._writer
+    assert writer is not None
+
+    pending.confirmation_order = 1
+    with patch.object(device, "build_send") as send:
+        device._request_ca_mode_confirmation(pending, writer)
+        device._request_ca_mode_template(pending, MagicMock())
+        pending.confirmation_order = None
+        device._ca_mode_pending = None
+        device._request_ca_mode_confirmation(pending, writer)
+        device._ca_mode_template_query_sent(pending)
+    send.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -739,9 +1123,78 @@ def test_status_freshness_uses_receive_time_when_dispatch_is_delayed(
     clock[0] += 121.0
     device.process_message(_status(0x00))
 
-    with patch.object(device, "build_send", side_effect=_complete_send) as send:
+    with (
+        patch.object(device, "build_send", side_effect=_complete_send) as send,
+        pytest.raises(CAModeStatusUnavailableError, match="fresh device status"),
+    ):
         device.set_attribute(DeviceAttributes.storage_mode.value, True)
     send.assert_not_called()
+
+
+def test_disconnect_during_status_decode_cannot_cache_or_publish() -> None:
+    """A report invalidated before the cache lock cannot repopulate old state."""
+    device = _device()
+    attributes = dict(device.attributes)
+    generation = device._ca_mode_connection_generation
+
+    class DisconnectingBody:
+        """Invalidate the connection while the response body is copied."""
+
+        def __len__(self) -> int:
+            return DEFAULT_CA_MODE_BODY_LENGTH
+
+        def __bytes__(self) -> bytes:
+            device.close_socket()
+            return bytes(DEFAULT_CA_MODE_BODY_LENGTH)
+
+    message = MagicMock(
+        message_type=MessageType.query,
+        body_type=ListTypes.X00,
+        body=DisconnectingBody(),
+    )
+
+    with patch("midealan.devices.ca.MessageCAResponse", return_value=message):
+        status = device.process_message(b"")
+
+    assert status == {}
+    assert device.attributes == attributes
+    assert device._ca_mode_status is None
+    assert device._ca_mode_connection_generation == generation + 1
+
+
+def test_disconnect_after_status_cache_cannot_publish_attributes() -> None:
+    """A disconnect between cache and public update rejects the old report."""
+    device = _device()
+    attributes = dict(device.attributes)
+    generation = device._ca_mode_connection_generation
+    remember = device._remember_ca_mode_status
+
+    def remember_then_disconnect(
+        message: MessageCAResponse,
+        event_order: int,
+        received_at: float,
+        connection_generation: int | None = None,
+    ) -> bool:
+        accepted = remember(
+            message,
+            event_order,
+            received_at,
+            connection_generation,
+        )
+        device.close_socket()
+        return accepted
+
+    with patch.object(
+        device,
+        "_remember_ca_mode_status",
+        side_effect=remember_then_disconnect,
+    ):
+        status = device.process_message(_status(0x01))
+
+    assert status == {}
+    assert device.attributes == attributes
+    assert device._ca_mode_status is None
+    assert device._ca_mode_connection_generation == generation + 1
 
 
 def test_older_status_cannot_replace_newer_cached_status() -> None:
@@ -759,17 +1212,17 @@ def test_older_status_cannot_replace_newer_cached_status() -> None:
     assert send.call_args.args[0].body[1] == 0x12
 
 
-def test_pending_write_is_reported_after_status_expires(
+def test_pending_write_is_reported_before_confirmation_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An expired cache does not turn a pending write into a silent no-op."""
+    """A recent unresolved write rejects a second overlapping control."""
     device = _device()
     clock = [100.0]
     monkeypatch.setattr("midealan.devices.ca.time.monotonic", lambda: clock[0])
     device.process_message(_status(0x00))
     with patch.object(device, "build_send", side_effect=_complete_send):
         device.set_attribute(DeviceAttributes.storage_mode.value, True)
-        clock[0] += 121.0
+        clock[0] += 20.0
         with pytest.raises(CAModeWritePendingError, match="waiting for device"):
             device.set_attribute(DeviceAttributes.freezing_mode.value, True)
 
@@ -784,8 +1237,9 @@ def test_pending_write_recovers_after_timeout(
     device.process_message(_status(0x00))
     with patch.object(device, "build_send", side_effect=_complete_send) as send:
         device.set_attribute(DeviceAttributes.storage_mode.value, True)
-        clock[0] += 241.0
-        device.set_attribute(DeviceAttributes.freezing_mode.value, True)
+        clock[0] += 31.0
+        with pytest.raises(CAModeStatusUnavailableError, match="timed out"):
+            device.set_attribute(DeviceAttributes.freezing_mode.value, True)
         assert send.call_count == 1
 
         device.process_message(_status(0x00))
@@ -800,12 +1254,37 @@ def test_disconnect_clears_pending_write_and_cached_status() -> None:
     with patch.object(device, "build_send", side_effect=_complete_send) as send:
         device.set_attribute(DeviceAttributes.storage_mode.value, True)
         device.close_socket()
-        device.set_attribute(DeviceAttributes.freezing_mode.value, True)
+        with pytest.raises(CAModeStatusUnavailableError, match="fresh device status"):
+            device.set_attribute(DeviceAttributes.freezing_mode.value, True)
         assert send.call_count == 1
 
+        writer = MagicMock()
+        loop = MagicMock()
+        loop.call_soon_threadsafe.side_effect = lambda callback, *args: callback(*args)
+        device._writer = writer
+        device._stream_loop = loop
         device.process_message(_status(0x00))
         device.set_attribute(DeviceAttributes.freezing_mode.value, True)
         assert send.call_count == 2
+
+
+def test_disconnect_cleanup_runs_when_update_callback_raises() -> None:
+    """Subscriber failures propagate after CA write state is invalidated."""
+    device = _device()
+    device.process_message(_status(0x00))
+    with patch.object(device, "build_send", side_effect=_complete_send):
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+    generation = device._ca_mode_connection_generation
+    device._is_run = True
+    device._available = True
+    device.register_update(MagicMock(side_effect=RuntimeError("subscriber")))
+
+    with pytest.raises(RuntimeError, match="subscriber"):
+        device.close_socket()
+
+    assert device._ca_mode_pending is None
+    assert device._ca_mode_status is None
+    assert device._ca_mode_connection_generation == generation + 1
 
 
 def test_failed_send_does_not_publish_state_or_leave_pending() -> None:

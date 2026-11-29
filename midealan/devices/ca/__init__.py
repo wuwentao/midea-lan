@@ -363,14 +363,18 @@ class MideaCADevice(MideaDevice):
         event_order: int,
         received_at: float,
     ) -> None:
-        """Store only a complete Midea general status body for later SETs."""
-        if self.toshiba_protocol or getattr(message, "message_type", None) not in (
-            MessageType.query,
-            MessageType.notify1,
-        ):
+        """Store real status bodies and acknowledge completed mode SETs."""
+        if self.toshiba_protocol:
             return
         message_type = getattr(message, "message_type", None)
         body_type = getattr(message, "body_type", None)
+        if (message_type, body_type) == (MessageType.set, ListTypes.X00):
+            self._acknowledge_ca_mode_write(
+                event_order,
+                received_at,
+                bytes(getattr(message, "body", bytearray())),
+            )
+            return
         if (message_type, body_type) not in (
             (MessageType.query, ListTypes.X00),
             (MessageType.notify1, ListTypes.X02),
@@ -412,6 +416,44 @@ class MideaCADevice(MideaDevice):
                     )
                 else:
                     self._ca_mode_pending = None
+
+    def _acknowledge_ca_mode_write(
+        self,
+        event_order: int,
+        received_at: float,
+        response_body: bytes,
+    ) -> None:
+        """Release a pending write after its post-send X00 SET response."""
+        with self._ca_mode_lock:
+            pending = self._ca_mode_pending
+            if (
+                pending is None
+                or pending.sent_order is None
+                or pending.sent_at is None
+                or received_at < pending.sent_at
+                or event_order <= pending.sent_order
+            ):
+                return
+            # A SET response confirms command processing but is not a reliable
+            # status template. Any cached status still present here did not
+            # confirm this write, so using it could undo the acknowledged bit.
+            self._ca_mode_status = None
+            self._ca_mode_pending = None
+            if (
+                len(response_body) > CA_MODE_BYTE_OFFSET
+                and bool(response_body[CA_MODE_BYTE_OFFSET] & pending.mask)
+                != pending.enabled
+            ):
+                _LOGGER.debug(
+                    "[%s] CA mode write processed but requested value was not "
+                    "confirmed by SET response",
+                    self.device_id,
+                )
+            else:
+                _LOGGER.debug(
+                    "[%s] CA mode write acknowledged by SET response",
+                    self.device_id,
+                )
 
     def _next_ca_mode_event_order(self) -> int:
         """Return an ordering point assigned at actual receipt or completed SET."""

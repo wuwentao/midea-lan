@@ -1,5 +1,6 @@
 """Test Midea CA refrigerator mode control."""
 
+import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -343,6 +344,112 @@ def test_non_status_message_type_is_not_a_set_template() -> None:
     with patch.object(device, "build_send", side_effect=_complete_send) as send:
         device.set_attribute(DeviceAttributes.freezing_mode.value, True)
     send.assert_not_called()
+
+
+def test_post_write_set_response_releases_guard_without_becoming_template() -> None:
+    """A post-write SET response acknowledges the write but is not cached."""
+    device = _device()
+    device.process_message(_status(0x00))
+    with patch.object(device, "build_send", side_effect=_complete_send) as send:
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+        assert device._ca_mode_pending is not None
+
+        device.process_message(_status(0x01, MessageType.set, ListTypes.X00))
+
+        device_state = vars(device)
+        assert device_state["_ca_mode_pending"] is None
+        assert device_state["_ca_mode_status"] is None
+        device.set_attribute(DeviceAttributes.freezing_mode.value, True)
+        send.assert_called_once()
+
+        device.process_message(_status(0x01))
+        device.set_attribute(DeviceAttributes.freezing_mode.value, True)
+        assert send.call_count == 2
+        assert send.call_args.args[0].body[1] == 0x03
+
+
+def test_set_response_discards_unconfirmed_post_write_status() -> None:
+    """An old-valued status cannot survive a later SET acknowledgement."""
+    device = _device()
+    device.process_message(_status(0x00))
+    with patch.object(device, "build_send", side_effect=_complete_send) as send:
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+        device.process_message(_status(0x00))
+        assert device._ca_mode_status is not None
+
+        device.process_message(_status(0x01, MessageType.set, ListTypes.X00))
+
+        device_state = vars(device)
+        assert device_state["_ca_mode_pending"] is None
+        assert device_state["_ca_mode_status"] is None
+        device.set_attribute(DeviceAttributes.freezing_mode.value, True)
+        send.assert_called_once()
+
+        device.process_message(_status(0x01))
+        device.set_attribute(DeviceAttributes.freezing_mode.value, True)
+        assert send.call_count == 2
+        assert send.call_args.args[0].body[1] == 0x03
+
+
+def test_rejected_set_response_releases_guard_and_reports_mismatch(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A device rejection ends the transaction without caching its SET body."""
+    caplog.set_level(logging.DEBUG, logger="midealan.devices.ca")
+    device = _device()
+    device.process_message(_status(0x00))
+    with patch.object(device, "build_send", side_effect=_complete_send):
+        device.set_attribute(DeviceAttributes.holiday_mode.value, True)
+
+    device.process_message(_status(0x00, MessageType.set, ListTypes.X00))
+
+    device_state = vars(device)
+    assert device_state["_ca_mode_pending"] is None
+    assert device_state["_ca_mode_status"] is None
+    assert "requested value was not confirmed" in caplog.text
+
+
+def test_pre_write_set_receipt_cannot_release_pending_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A SET frame received before the wire write is not its acknowledgement."""
+    device = _device()
+    clock = [90.0]
+    monkeypatch.setattr("midealan.devices.ca.time.monotonic", lambda: clock[0])
+    device.process_message(_status(0x00))
+    clock[0] = 100.0
+    device._message_received()
+    with patch.object(device, "build_send", side_effect=_complete_send):
+        clock[0] = 101.0
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+        clock[0] = 102.0
+        device.process_message(_status(0x01, MessageType.set, ListTypes.X00))
+        device._message_dispatch_complete()
+
+    assert device._ca_mode_pending is not None
+
+
+def test_set_response_before_deferred_stream_write_cannot_release_guard() -> None:
+    """Only a SET response received after the scheduled stream write is an ACK."""
+    device = _device()
+    device.process_message(_status(0x00))
+    writer = MagicMock()
+    loop = MagicMock()
+    device._device_protocol_version = ProtocolVersion.V2
+    device._writer = writer
+    device._stream_loop = loop
+
+    device.set_attribute(DeviceAttributes.storage_mode.value, True)
+    device.process_message(_status(0x01, MessageType.set, ListTypes.X00))
+    assert device._ca_mode_pending is not None
+    assert device._ca_mode_pending.sent_order is None
+
+    callback, *args = loop.call_soon_threadsafe.call_args.args
+    callback(*args)
+    device.process_message(_status(0x01, MessageType.set, ListTypes.X00))
+    device_state = vars(device)
+    assert device_state["_ca_mode_pending"] is None
+    assert device_state["_ca_mode_status"] is None
 
 
 def test_unchanged_mode_does_not_send() -> None:

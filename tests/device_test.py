@@ -3600,6 +3600,7 @@ class TestMideaDevice:
         sn8: str | None = None,
         manufacturer_code: str | None = None,
         cloud_name: str | None = None,
+        protocol_code: int | str | None = None,
     ) -> MideaDevice:
         return MideaDevice(
             name="Test Device",
@@ -3618,6 +3619,7 @@ class TestMideaDevice:
             sn8=sn8,
             manufacturer_code=manufacturer_code,
             cloud_name=cloud_name,
+            protocol_code=protocol_code,
         )
 
     def test_serial_number_normalization(self) -> None:
@@ -3662,6 +3664,13 @@ class TestMideaDevice:
         # Empty or None cloud names normalize to None.
         assert self._make_device(None, cloud_name="").cloud_name is None
         assert self._make_device(None, cloud_name=None).cloud_name is None
+
+    def test_protocol_code_normalization(self) -> None:
+        """Normalize discovered and persisted Lua revision identifiers."""
+        assert self._make_device(None, protocol_code=16).protocol_code == 16
+        assert self._make_device(None, protocol_code="21").protocol_code == 21
+        assert self._make_device(None, protocol_code="invalid").protocol_code is None
+        assert self._make_device(None, protocol_code=None).protocol_code is None
 
 
 class _FakeTLSStream:

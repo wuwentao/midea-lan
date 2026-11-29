@@ -70,7 +70,6 @@ def device_selector(
         # refresh). Only meaningful together with cloud_send_factory; defaults
         # off so LAN devices are unaffected.
         device.set_cloud_only(cloud_only)
-        device.set_protocol_code(protocol_code)
     except ModuleNotFoundError:
         device = None
     return cast("MideaDevice", device)

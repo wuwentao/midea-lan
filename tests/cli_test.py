@@ -297,6 +297,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         cert_bundle = object()
         mock_device_instance = MagicMock()
         mock_device_instance.connect = AsyncMock(return_value=True)
+        mock_device_instance.complete_pending_write = AsyncMock()
         mock_device_instance.refresh_status = AsyncMock()
         with (
             patch("midealan.cli.discover", return_value={3: tls_device}),
@@ -335,6 +336,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         cert_bundle = object()
         mock_device_instance = MagicMock()
         mock_device_instance.connect = AsyncMock(return_value=True)
+        mock_device_instance.complete_pending_write = AsyncMock()
         mock_device_instance.refresh_status = AsyncMock()
         with (
             patch("midealan.cli.discover", return_value=devices),
@@ -1127,6 +1129,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         """Test set attribute."""
         mock_device_instance = MagicMock()
         mock_device_instance.connect = AsyncMock(return_value=True)
+        mock_device_instance.complete_pending_write = AsyncMock()
         mock_device_instance.refresh_status = AsyncMock()
         # A LAN device: set_attribute derives the run mode from device.cloud_only
         # (not the raw flag), so it must be a real bool here, else the truthy
@@ -1150,6 +1153,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
 
             await self.cli.set_attribute()
             mock_device_instance.set_attribute.assert_called_once_with("power", False)
+            mock_device_instance.complete_pending_write.assert_awaited_once_with()
             mock_device_instance.reset_mock()
 
             self.namespace.attribute = "mode"
@@ -1158,6 +1162,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
 
             await self.cli.set_attribute()
             mock_device_instance.set_attribute.assert_called_once_with("mode", 2)
+            mock_device_instance.complete_pending_write.assert_awaited_once_with()
             mock_device_instance.reset_mock()
 
             self.namespace.attribute = "attr"
@@ -1166,6 +1171,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
 
             await self.cli.set_attribute()
             mock_device_instance.set_attribute.assert_called_once_with("attr", "string")
+            mock_device_instance.complete_pending_write.assert_awaited_once_with()
 
     async def test_set_attribute_cloud_only_opens_and_closes(self) -> None:
         """Cloud-only set_attribute brackets the set with open()/close()."""

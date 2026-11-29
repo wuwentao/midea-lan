@@ -111,17 +111,18 @@ def test_mode_set_changes_only_requested_bit(
 
 
 @pytest.mark.parametrize(
-    ("attribute", "mask"),
+    ("attribute", "mask", "enabled_checksum"),
     [
-        (DeviceAttributes.storage_mode, 0x01),
-        (DeviceAttributes.freezing_mode, 0x02),
-        (DeviceAttributes.holiday_mode, 0x10),
+        (DeviceAttributes.storage_mode, 0x01, 0x27),
+        (DeviceAttributes.freezing_mode, 0x02, 0x26),
+        (DeviceAttributes.holiday_mode, 0x10, 0x18),
     ],
 )
 @pytest.mark.parametrize("enabled", [False, True])
 def test_production_setter_serializes_exact_mode_frame(
     attribute: DeviceAttributes,
     mask: int,
+    enabled_checksum: int,
     enabled: bool,
 ) -> None:
     """Every writable mode and direction emits the exact CA SET frame."""
@@ -136,7 +137,7 @@ def test_production_setter_serializes_exact_mode_frame(
     command = send.call_args.args[0]
     expected_body = bytes([0x00, expected_mode, *range(2, 61)])
     expected_frame = bytearray.fromhex("aa47ca00000000000002") + expected_body
-    expected_frame.append(MessageBase.checksum(expected_frame[1:]))
+    expected_frame.append(enabled_checksum if enabled else 0x28)
     assert command._message_type == MessageType.set
     assert bytes(command.serialize()) == bytes(expected_frame)
 
@@ -232,6 +233,36 @@ def test_parse_message_clears_receive_marker_when_dispatch_fails() -> None:
     ):
         device.parse_message(b"frame")
 
+    assert device._ca_mode_received_event_order is None
+    assert device._ca_mode_received_at is None
+
+
+def test_partial_frame_retains_its_first_read_marker() -> None:
+    """A split frame keeps the order of the read that supplied its first byte."""
+    device = _device()
+    device._message_received()
+    first_order = device._ca_mode_received_event_order
+    first_received_at = device._ca_mode_received_at
+    device._buffer = b"partial transport frame"
+
+    with patch.object(
+        MideaDevice,
+        "parse_message",
+        return_value=MessageResult.PADDING,
+    ):
+        assert device.parse_message(b"first") == MessageResult.PADDING
+
+    device._message_received()
+    assert device._ca_mode_received_event_order == first_order
+    assert device._ca_mode_received_at == first_received_at
+
+    device._buffer = b""
+    with patch.object(
+        MideaDevice,
+        "parse_message",
+        return_value=MessageResult.SUCCESS,
+    ):
+        assert device.parse_message(b"last") == MessageResult.SUCCESS
     assert device._ca_mode_received_event_order is None
     assert device._ca_mode_received_at is None
 
@@ -717,6 +748,121 @@ async def test_set_response_before_deferred_stream_write_cannot_release_guard() 
     assert device._ca_mode_pending is None
 
 
+@pytest.mark.asyncio
+async def test_one_shot_mode_write_reads_until_authoritative_confirmation() -> None:
+    """A caller without the supervisor completes the full query/SET exchange."""
+    device = _device()
+    del device._start_ca_mode_write
+    device.process_message(_status(0x00))
+    device._device_protocol_version = ProtocolVersion.V2
+    device._writer = MagicMock()
+    device._stream_loop = asyncio.get_running_loop()
+    device._reader = AsyncMock()
+    device._reader.read.side_effect = [b"template", b"set", b"confirmation"]
+    responses = [
+        _status(0x00),
+        _status(0x01, MessageType.set, ListTypes.X00),
+        _status(0x01),
+    ]
+
+    def parse_response(_msg: bytes) -> MessageResult:
+        try:
+            device.process_message(responses.pop(0))
+            return MessageResult.SUCCESS
+        finally:
+            device._message_dispatch_complete()
+
+    with patch.object(device, "parse_message", side_effect=parse_response):
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+        for _ in range(4):
+            await asyncio.sleep(0)
+        await device.complete_pending_write()
+
+    assert responses == []
+    assert device._ca_mode_pending is None
+    assert device.attributes[DeviceAttributes.storage_mode] is True
+    assert device._writer.write.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_one_shot_mode_write_reports_rejected_confirmation() -> None:
+    """A one-shot caller does not report success for an unchanged device bit."""
+    device = _device()
+    del device._start_ca_mode_write
+    device.process_message(_status(0x00))
+    device._device_protocol_version = ProtocolVersion.V2
+    device._writer = MagicMock()
+    device._stream_loop = asyncio.get_running_loop()
+    device._reader = AsyncMock()
+    device._reader.read.side_effect = [b"template", b"set", b"confirmation"]
+    responses = [
+        _status(0x00),
+        _status(0x00, MessageType.set, ListTypes.X00),
+        _status(0x00),
+    ]
+
+    def parse_response(_msg: bytes) -> MessageResult:
+        try:
+            device.process_message(responses.pop(0))
+            return MessageResult.SUCCESS
+        finally:
+            device._message_dispatch_complete()
+
+    with patch.object(device, "parse_message", side_effect=parse_response):
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+        for _ in range(4):
+            await asyncio.sleep(0)
+        with pytest.raises(CAModeWritePendingError, match="not confirmed"):
+            await device.complete_pending_write()
+
+    assert responses == []
+    assert device._ca_mode_pending is None
+
+
+@pytest.mark.asyncio
+async def test_one_shot_mode_write_releases_failed_exchange() -> None:
+    """A read failure cannot leave a one-shot mode reservation behind."""
+    device = _device()
+    device.process_message(_status(0x00))
+    with patch.object(device, "build_send", side_effect=_complete_send):
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+
+    with (
+        patch.object(
+            device,
+            "_await_query_reply",
+            new_callable=AsyncMock,
+            side_effect=TimeoutError,
+        ),
+        pytest.raises(CAModeWritePendingError, match="did not complete"),
+    ):
+        await device.complete_pending_write()
+
+    assert device._ca_mode_pending is None
+
+
+@pytest.mark.asyncio
+async def test_supervisor_remains_the_only_mode_reply_reader() -> None:
+    """Completion leaves reads to an active supervisor service task."""
+    device = _device()
+    device.process_message(_status(0x00))
+    with patch.object(device, "build_send", side_effect=_complete_send):
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+    pending = device._ca_mode_pending
+    device._is_run = True
+
+    await device.complete_pending_write()
+
+    assert device._ca_mode_pending is pending
+
+
+@pytest.mark.asyncio
+async def test_one_shot_completion_without_pending_write_is_noop() -> None:
+    """A no-op setter needs no reader exchange."""
+    device = _device()
+    await device.complete_pending_write()
+
+
 def test_unchanged_mode_does_not_send() -> None:
     """A requested mode value already reported by the device is a no-op."""
     device = _device()
@@ -771,6 +917,114 @@ async def test_deferred_write_uses_latest_status_template() -> None:
 
     assert send.call_count == 2
     assert send.call_args.args[0].body[1] == 0x03
+
+
+@pytest.mark.asyncio
+async def test_older_in_flight_query_cannot_become_set_template() -> None:
+    """A periodic X00 reply must finish before the dedicated template query."""
+    device = _device()
+    del device._start_ca_mode_write
+    device.process_message(_status(0x00))
+    device._device_protocol_version = ProtocolVersion.V2
+    device._writer = MagicMock()
+    device._stream_loop = asyncio.get_running_loop()
+    device._ca_x00_query_sent()
+
+    with patch.object(device, "build_send", side_effect=_complete_send) as send:
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+        for _ in range(3):
+            await asyncio.sleep(0)
+        send.assert_not_called()
+
+        # This response belongs to the older periodic query. It can refresh the
+        # cache, but it cannot trigger the pending control's SET construction.
+        device.process_message(_status(0x02))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert send.call_count == 1
+        assert isinstance(send.call_args.args[0], MessageQuery)
+
+        # Only the response to the serialized template query may build the SET.
+        device.process_message(_status(0x02))
+
+    assert send.call_count == 2
+    assert isinstance(send.call_args.args[0], MessageQuestCustom)
+    assert send.call_args.args[0].body[1] == 0x03
+
+
+def test_ca_x00_timeout_resets_only_the_matching_connection() -> None:
+    """An uncorrelatable late reply is discarded by resetting its stream."""
+    device = _device()
+    device._ca_x00_query_sent()
+    query = device._ca_x00_queries[0]
+    with patch.object(device, "close_socket") as close:
+        device._ca_x00_query_timed_out(query)
+    close.assert_called_once_with()
+
+    device._ca_x00_queries.clear()
+    with patch.object(device, "close_socket") as close:
+        device._ca_x00_query_timed_out(query)
+    close.assert_not_called()
+
+
+def test_periodic_ca_query_is_paused_during_mode_exchange() -> None:
+    """No unrelated X00 response can interleave with template confirmation."""
+    device = _device()
+    device.process_message(_status(0x00))
+    with patch.object(device, "build_send", side_effect=_complete_send):
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+    with patch.object(MideaDevice, "build_send") as send:
+        device.build_send(MessageQuery(ProtocolVersion.V3), query=True)
+    send.assert_not_called()
+
+
+def test_periodic_ca_query_tracks_its_ordered_response() -> None:
+    """A normal refresh registers its X00 response before the next exchange."""
+    device = _device()
+    with patch.object(MideaDevice, "build_send", side_effect=_complete_send) as send:
+        device.build_send(MessageQuery(ProtocolVersion.V3), query=True)
+
+    send.assert_called_once()
+    assert len(device._ca_x00_queries) == 1
+    assert not device._ca_x00_idle.is_set()
+
+
+def test_ca_query_tracker_drains_in_order_and_cancels_on_close() -> None:
+    """Only an empty response queue is idle, and shutdown cancels timers."""
+    device = _device()
+    device._ca_x00_query_sent()
+    device._ca_x00_query_sent()
+
+    device._ca_x00_query_received()
+    assert len(device._ca_x00_queries) == 1
+    assert not device._ca_x00_idle.is_set()
+
+    device._ca_x00_query_received()
+    assert not device._ca_x00_queries
+    assert device._ca_x00_idle.is_set()
+
+    pending = MagicMock()
+    device._ca_x00_query_sent()
+    device._ca_x00_query_sent(pending)
+    timeout = device._ca_x00_queries[1].timeout
+    assert isinstance(timeout, MagicMock)
+    with patch.object(MideaDevice, "close_socket"):
+        device.close_socket()
+    timeout.cancel.assert_called_once_with()
+    assert not device._ca_x00_queries
+
+
+def test_ca_x00_timeout_from_old_connection_is_ignored() -> None:
+    """A timer retained by an old connection cannot close its replacement."""
+    device = _device()
+    device._ca_x00_query_sent()
+    query = device._ca_x00_queries[0]
+    device._ca_mode_connection_generation += 1
+
+    with patch.object(device, "close_socket") as close:
+        device._ca_x00_query_timed_out(query)
+
+    close.assert_not_called()
 
 
 def test_deferred_start_drops_request_from_replaced_connection() -> None:

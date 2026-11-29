@@ -821,9 +821,9 @@ class MideaCLI:
                 self.namespace.attribute,
                 self._cast_attr_value(),
             )
-            await asyncio.sleep(2)
-            await device.refresh_status(True)
-            _LOGGER.info("New device status:\n%s", device.attributes)
+            await device_list[0].complete_pending_write()
+            await device_list[0].refresh_status(True)
+            _LOGGER.info("New device status:\n%s", device_list[0].attributes)
         finally:
             for dev in device_list:
                 if dev.cloud_only:

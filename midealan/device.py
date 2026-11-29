@@ -2028,14 +2028,31 @@ class MideaDevice:
         keeps its sends from interleaving with a periodic refresh. A refresh
         already in flight is left to finish rather than stacking a second one.
         """
-        # Gate on _is_run too: close() clears it, then awaits _cancel_refresh().
-        # A reply parsed during that await must not queue a task close() no
-        # longer tracks, which could send on a connection being dropped.
-        if self._loop is None or not self._is_run:
+        loop = self._loop
+        if loop is None:
+            return
+        if _running_loop() is not loop:
+            try:
+                loop.call_soon_threadsafe(self._queue_refresh_on_loop, loop)
+            except RuntimeError:
+                # The loop may close between reading _loop and dispatching.
+                return
+            return
+        self._queue_refresh_on_loop(loop)
+
+    def _queue_refresh_on_loop(
+        self,
+        expected_loop: asyncio.AbstractEventLoop,
+    ) -> None:
+        """Create one refresh task on the device loop."""
+        # Keep the lifecycle and duplicate-task checks on the owning loop.
+        # close() clears _is_run, then awaits _cancel_refresh(); a callback
+        # delivered during that await must not start untracked socket work.
+        if self._loop is not expected_loop or not self._is_run:
             return
         if self._refresh_task is not None and not self._refresh_task.done():
             return
-        self._refresh_task = self._loop.create_task(self._queued_refresh())
+        self._refresh_task = expected_loop.create_task(self._queued_refresh())
 
     async def _queued_refresh(self) -> None:
         """Run a queued refresh, logging transport errors instead of raising.
@@ -2414,6 +2431,9 @@ class MideaDevice:
     def set_attribute(self, attr: str, value: bool | float | str) -> None:
         """Set attribute."""
         raise NotImplementedError
+
+    async def complete_pending_write(self) -> None:
+        """Complete a device-specific write exchange for one-shot callers."""
 
     def get_attribute(self, attr: str) -> bool | int | str | list[int] | None:
         """Get attribute."""

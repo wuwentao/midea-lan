@@ -3114,6 +3114,66 @@ class TestMideaDevice:
         refresh_mock.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_complete_pending_write_is_noop_by_default(self) -> None:
+        """Devices without a multi-message write need no completion work."""
+        await self.device.complete_pending_write()
+
+    def test_queue_refresh_marshals_from_an_executor_thread(self) -> None:
+        """An off-loop recovery refresh is handed to the owning loop."""
+        loop = MagicMock()
+        self.device._loop = loop
+        self.device._is_run = True
+
+        with patch.object(self.device, "_queue_refresh_on_loop") as queue_on_loop:
+            self.device.queue_refresh()
+
+        loop.call_soon_threadsafe.assert_called_once_with(queue_on_loop, loop)
+        queue_on_loop.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_queue_refresh_runs_after_real_executor_dispatch(self) -> None:
+        """A real worker thread safely creates the task on the owner loop."""
+        self.device._loop = asyncio.get_running_loop()
+        self.device._is_run = True
+        with patch.object(
+            self.device,
+            "refresh_status",
+            new_callable=AsyncMock,
+        ) as refresh_mock:
+            await asyncio.to_thread(self.device.queue_refresh)
+            await asyncio.sleep(0)
+            task = self.device._refresh_task
+            assert task is not None
+            await task
+        refresh_mock.assert_awaited_once_with()
+
+    def test_queue_refresh_ignores_closed_loop(self) -> None:
+        """Shutdown may close the owner loop before thread-safe dispatch."""
+        loop = MagicMock()
+        loop.call_soon_threadsafe.side_effect = RuntimeError("closed")
+        self.device._loop = loop
+        self.device._is_run = True
+
+        self.device.queue_refresh()
+
+        assert self.device._refresh_task is None
+
+    def test_queue_refresh_callback_ignores_replaced_loop(self) -> None:
+        """A callback queued for an old lifecycle cannot create a new task."""
+        old_loop = MagicMock()
+        new_loop = MagicMock()
+        self.device._loop = old_loop
+        self.device._is_run = True
+        self.device.queue_refresh()
+        callback, expected_loop = old_loop.call_soon_threadsafe.call_args.args
+        self.device._loop = new_loop
+
+        callback(expected_loop)
+
+        old_loop.create_task.assert_not_called()
+        new_loop.create_task.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_queue_refresh_skips_when_stopped(self) -> None:
         """A refresh queued after close() cleared _is_run schedules nothing."""
         # The loop is captured, but the service was stopped: the _is_run gate

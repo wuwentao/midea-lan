@@ -4,12 +4,19 @@ import asyncio
 import logging
 import threading
 import time
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, ClassVar, Unpack
 
 from midealan.const import DeviceType
-from midealan.device import MessageResult, MideaDevice, MideaDeviceInitKwargs
+from midealan.device import (
+    QUERY_TIMEOUT,
+    MessageResult,
+    MideaDevice,
+    MideaDeviceInitKwargs,
+)
 from midealan.exceptions import ValueWrongType
 from midealan.message import (
     ListTypes,
@@ -108,6 +115,14 @@ class _PendingCAModeWrite:
     confirmation_order: int | None = None
 
 
+@dataclass(slots=True)
+class _PendingCAX00Query:
+    """One X00 response expected on the current ordered TCP stream."""
+
+    connection_generation: int
+    timeout: asyncio.TimerHandle | None = None
+
+
 class CAModeWritePendingError(RuntimeError):
     """A CA mode write is waiting for a newer real device status."""
 
@@ -198,12 +213,33 @@ class MideaCADevice(MideaDevice):
         self._ca_mode_connection_generation = 0
         self._ca_mode_status: _CAModeStatus | None = None
         self._ca_mode_pending: _PendingCAModeWrite | None = None
+        self._ca_x00_queries: deque[_PendingCAX00Query] = deque()
+        self._ca_x00_idle = asyncio.Event()
+        self._ca_x00_idle.set()
 
     def build_query(self) -> list[MessageRequest]:
         """Midea CA device build query."""
         if self.toshiba_protocol:
             return self.build_toshiba_query()
         return [MessageQuery(self._message_protocol_version)]
+
+    def build_send(
+        self,
+        cmd: MessageRequest,
+        query: bool = False,
+        on_sent: Callable[[], None] | None = None,
+    ) -> None:
+        """Track CA X00 queries and pause periodic ones during a mode exchange."""
+        if query and isinstance(cmd, MessageQuery) and on_sent is None:
+            with self._ca_mode_lock:
+                if self._ca_mode_pending is not None:
+                    _LOGGER.debug(
+                        "[%s] Skipping periodic CA X00 query during mode exchange",
+                        self.device_id,
+                    )
+                    return
+            on_sent = self._ca_x00_query_sent
+        super().build_send(cmd, query=query, on_sent=on_sent)
 
     def process_message(self, msg: bytes) -> dict[str, Any]:
         """Midea CA device process message."""
@@ -291,19 +327,20 @@ class MideaCADevice(MideaDevice):
         return new_status
 
     def parse_message(self, msg: bytes) -> MessageResult:
-        """Parse a frame and clear its CA receive marker after dispatch."""
+        """Parse a frame and retain its first-read marker across fragments."""
         try:
             return super().parse_message(msg)
         finally:
-            self._message_dispatch_complete()
+            if not self._buffer:
+                self._message_dispatch_complete()
 
     def _message_received(self) -> None:
-        """Record when the stream read resumes, before decoded dispatch."""
-        received_at = time.monotonic()
-        event_order = self._next_ca_mode_event_order()
+        """Record the first read contributing bytes to the buffered frame."""
         with self._ca_mode_lock:
-            self._ca_mode_received_event_order = event_order
-            self._ca_mode_received_at = received_at
+            if self._ca_mode_received_event_order is not None:
+                return
+            self._ca_mode_received_event_order = self._next_ca_mode_event_order()
+            self._ca_mode_received_at = time.monotonic()
             self._ca_mode_received_generation = self._ca_mode_connection_generation
 
     def _message_dispatch_complete(self) -> None:
@@ -325,6 +362,11 @@ class MideaCADevice(MideaDevice):
                 self._ca_mode_connection_generation += 1
                 self._ca_mode_status = None
                 self._ca_mode_pending = None
+                while self._ca_x00_queries:
+                    query = self._ca_x00_queries.popleft()
+                    if query.timeout is not None:
+                        query.timeout.cancel()
+                self._ca_x00_idle.set()
 
     def process_toshiba_frame(self, frame: ToshibaFrame) -> dict[str, Any] | None:
         """Decode and publish a Toshiba CA base status."""
@@ -415,12 +457,17 @@ class MideaCADevice(MideaDevice):
         """Request a fresh SET template after earlier refresh work completes."""
         try:
             # A periodic query may have been sent immediately before this
-            # executor-originated request. Waiting for its refresh lock and
-            # yielding once lets an already-runnable response update the cache.
-            # The explicit X00 query then provides the authoritative template
-            # from which the SET is built in _remember_ca_mode_status().
+            # executor-originated request. Hold the refresh lock until every
+            # earlier X00 response is fully parsed; TCP preserves this order, so
+            # the next response can then belong only to our template query.
             async with self._refresh_lock:
                 await asyncio.sleep(0)
+                async with asyncio.timeout(QUERY_TIMEOUT):
+                    while True:
+                        with self._ca_mode_lock:
+                            if not self._ca_x00_queries:
+                                break
+                        await self._ca_x00_idle.wait()
                 self._request_ca_mode_template(pending, expected_writer)
         except Exception:
             self._release_ca_mode_write(pending)
@@ -453,6 +500,7 @@ class MideaCADevice(MideaDevice):
 
     def _ca_mode_template_query_sent(self, pending: _PendingCAModeWrite) -> None:
         """Record the ordering point for the pre-SET template query."""
+        self._ca_x00_query_sent(pending)
         template_query_order = self._next_ca_mode_event_order()
         with self._ca_mode_lock:
             if self._ca_mode_pending is pending:
@@ -556,6 +604,8 @@ class MideaCADevice(MideaDevice):
             (MessageType.query, ListTypes.X00),
             (MessageType.notify1, ListTypes.X02),
         ):
+            if message_type == MessageType.query:
+                self._ca_x00_query_received()
             body = getattr(message, "body", bytearray())
             if len(body) >= CA_MODE_MIN_BODY_LENGTH:
                 # Vendor CA Lua revisions use different complete X00 SET lengths:
@@ -710,16 +760,91 @@ class MideaCADevice(MideaDevice):
         pending: _PendingCAModeWrite,
     ) -> None:
         """Record the ordering point for the post-SET confirmation query."""
+        self._ca_x00_query_sent(pending)
         confirmation_order = self._next_ca_mode_event_order()
         with self._ca_mode_lock:
             if self._ca_mode_pending is pending:
                 pending.confirmation_order = confirmation_order
+
+    def _ca_x00_query_sent(
+        self,
+        mode_pending: _PendingCAModeWrite | None = None,
+    ) -> None:
+        """Register one ordered X00 reply after its query reaches the stream."""
+        with self._ca_mode_lock:
+            query = _PendingCAX00Query(self._ca_mode_connection_generation)
+            self._ca_x00_queries.append(query)
+            self._ca_x00_idle.clear()
+            loop = self._stream_loop
+            if mode_pending is not None and loop is not None:
+                query.timeout = loop.call_later(
+                    QUERY_TIMEOUT,
+                    self._ca_x00_query_timed_out,
+                    query,
+                )
+
+    def _ca_x00_query_received(self) -> None:
+        """Consume the oldest expected X00 response on the ordered stream."""
+        with self._ca_mode_lock:
+            if not self._ca_x00_queries:
+                return
+            query = self._ca_x00_queries.popleft()
+            if query.timeout is not None:
+                query.timeout.cancel()
+            if not self._ca_x00_queries:
+                self._ca_x00_idle.set()
+
+    def _ca_x00_query_timed_out(self, query: _PendingCAX00Query) -> None:
+        """Reset a stream whose mode query can no longer be correlated safely."""
+        with self._ca_mode_lock:
+            if (
+                not any(current is query for current in self._ca_x00_queries)
+                or query.connection_generation != self._ca_mode_connection_generation
+            ):
+                return
+        _LOGGER.debug(
+            "[%s] CA X00 mode query timed out; resetting connection",
+            self.device_id,
+        )
+        self.close_socket()
 
     def _release_ca_mode_write(self, pending: _PendingCAModeWrite) -> None:
         """Release only the specified mode request."""
         with self._ca_mode_lock:
             if self._ca_mode_pending is pending:
                 self._ca_mode_pending = None
+
+    async def complete_pending_write(self) -> None:
+        """Drive a bounded mode exchange when no supervisor owns the reader."""
+        if self._is_run:
+            return
+        with self._ca_mode_lock:
+            pending = self._ca_mode_pending
+        if pending is None:
+            return
+        try:
+            async with asyncio.timeout(CA_MODE_PENDING_TIMEOUT_SECONDS):
+                while True:
+                    with self._ca_mode_lock:
+                        if self._ca_mode_pending is not pending:
+                            break
+                    await self._await_query_reply()
+        except Exception as exc:
+            self._release_ca_mode_write(pending)
+            raise CAModeWritePendingError(
+                "[ca] mode write exchange did not complete",
+            ) from exc
+        with self._ca_mode_lock:
+            status = self._ca_mode_status
+            replacement = self._ca_mode_pending
+        if (
+            replacement is not None
+            or status is None
+            or bool(status.body[CA_MODE_BYTE_OFFSET] & pending.mask) != pending.enabled
+        ):
+            raise CAModeWritePendingError(
+                "[ca] mode write was not confirmed by device status",
+            )
 
     def _next_ca_mode_event_order(self) -> int:
         """Return an ordering point assigned at actual receipt or completed SET."""

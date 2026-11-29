@@ -434,10 +434,18 @@ class MideaCADevice(MideaDevice):
                 or event_order <= pending.sent_order
             ):
                 return
-            # A SET response confirms command processing but is not a reliable
-            # status template. Any cached status still present here did not
-            # confirm this write, so using it could undo the acknowledged bit.
-            self._ca_mode_status = None
+            # CA Lua decoders treat a complete X00 SET response as the latest
+            # general status. Reuse the device's actual result immediately so
+            # a rejected bit does not block the next write until a later query.
+            if len(response_body) >= CA_MODE_MIN_BODY_LENGTH:
+                self._ca_mode_status = _CAModeStatus(
+                    body=response_body,
+                    received_at=received_at,
+                    event_order=event_order,
+                )
+            else:
+                # The pre-write cache may no longer describe device state.
+                self._ca_mode_status = None
             self._ca_mode_pending = None
             if (
                 len(response_body) > CA_MODE_BYTE_OFFSET

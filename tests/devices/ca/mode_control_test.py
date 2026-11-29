@@ -346,8 +346,8 @@ def test_non_status_message_type_is_not_a_set_template() -> None:
     send.assert_not_called()
 
 
-def test_post_write_set_response_releases_guard_without_becoming_template() -> None:
-    """A post-write SET response acknowledges the write but is not cached."""
+def test_post_write_set_response_becomes_latest_status_template() -> None:
+    """A complete post-write SET response can drive the next mode write."""
     device = _device()
     device.process_message(_status(0x00))
     with patch.object(device, "build_send", side_effect=_complete_send) as send:
@@ -358,18 +358,14 @@ def test_post_write_set_response_releases_guard_without_becoming_template() -> N
 
         device_state = vars(device)
         assert device_state["_ca_mode_pending"] is None
-        assert device_state["_ca_mode_status"] is None
-        device.set_attribute(DeviceAttributes.freezing_mode.value, True)
-        send.assert_called_once()
-
-        device.process_message(_status(0x01))
+        assert device_state["_ca_mode_status"].body[1] == 0x01
         device.set_attribute(DeviceAttributes.freezing_mode.value, True)
         assert send.call_count == 2
         assert send.call_args.args[0].body[1] == 0x03
 
 
-def test_set_response_discards_unconfirmed_post_write_status() -> None:
-    """An old-valued status cannot survive a later SET acknowledgement."""
+def test_set_response_replaces_unconfirmed_post_write_status() -> None:
+    """The later SET result replaces an older post-write status."""
     device = _device()
     device.process_message(_status(0x00))
     with patch.object(device, "build_send", side_effect=_complete_send) as send:
@@ -381,11 +377,7 @@ def test_set_response_discards_unconfirmed_post_write_status() -> None:
 
         device_state = vars(device)
         assert device_state["_ca_mode_pending"] is None
-        assert device_state["_ca_mode_status"] is None
-        device.set_attribute(DeviceAttributes.freezing_mode.value, True)
-        send.assert_called_once()
-
-        device.process_message(_status(0x01))
+        assert device_state["_ca_mode_status"].body[1] == 0x01
         device.set_attribute(DeviceAttributes.freezing_mode.value, True)
         assert send.call_count == 2
         assert send.call_args.args[0].body[1] == 0x03
@@ -394,19 +386,41 @@ def test_set_response_discards_unconfirmed_post_write_status() -> None:
 def test_rejected_set_response_releases_guard_and_reports_mismatch(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A device rejection ends the transaction without caching its SET body."""
+    """A rejection becomes current state and does not delay the next write."""
     caplog.set_level(logging.DEBUG, logger="midealan.devices.ca")
     device = _device()
     device.process_message(_status(0x00))
-    with patch.object(device, "build_send", side_effect=_complete_send):
+    with patch.object(device, "build_send", side_effect=_complete_send) as send:
         device.set_attribute(DeviceAttributes.holiday_mode.value, True)
-
-    device.process_message(_status(0x00, MessageType.set, ListTypes.X00))
+        device.process_message(_status(0x00, MessageType.set, ListTypes.X00))
+        device.set_attribute(DeviceAttributes.freezing_mode.value, True)
 
     device_state = vars(device)
-    assert device_state["_ca_mode_pending"] is None
-    assert device_state["_ca_mode_status"] is None
+    assert device_state["_ca_mode_status"].body[1] == 0x00
+    assert send.call_count == 2
+    assert send.call_args.args[0].body[1] == 0x02
     assert "requested value was not confirmed" in caplog.text
+
+
+def test_incomplete_set_response_releases_guard_without_becoming_template() -> None:
+    """An incomplete SET result cannot be reused for a full-body write."""
+    device = _device()
+    device.process_message(_status(0x00))
+    with patch.object(device, "build_send", side_effect=_complete_send) as send:
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+        device.process_message(
+            _status(
+                0x01,
+                MessageType.set,
+                ListTypes.X00,
+                body_length=30,
+            ),
+        )
+        device.set_attribute(DeviceAttributes.freezing_mode.value, True)
+
+    assert device._ca_mode_pending is None
+    assert device._ca_mode_status is None
+    send.assert_called_once()
 
 
 def test_pre_write_set_receipt_cannot_release_pending_guard(
@@ -449,7 +463,7 @@ def test_set_response_before_deferred_stream_write_cannot_release_guard() -> Non
     device.process_message(_status(0x01, MessageType.set, ListTypes.X00))
     device_state = vars(device)
     assert device_state["_ca_mode_pending"] is None
-    assert device_state["_ca_mode_status"] is None
+    assert device_state["_ca_mode_status"].body[1] == 0x01
 
 
 def test_unchanged_mode_does_not_send() -> None:

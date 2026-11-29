@@ -97,6 +97,7 @@ class _PendingCAModeWrite:
 
     mask: int
     enabled: bool
+    body_length: int
     sent_order: int | None = None
     sent_at: float | None = None
 
@@ -332,7 +333,11 @@ class MideaCADevice(MideaDevice):
                 MessageType.set,
                 bytearray(body),
             )
-            pending = _PendingCAModeWrite(mask=mask, enabled=value)
+            pending = _PendingCAModeWrite(
+                mask=mask,
+                enabled=value,
+                body_length=len(body),
+            )
             self._ca_mode_pending = pending
             try:
                 self.build_send(
@@ -353,6 +358,7 @@ class MideaCADevice(MideaDevice):
                 self._ca_mode_pending = _PendingCAModeWrite(
                     mask=pending.mask,
                     enabled=pending.enabled,
+                    body_length=pending.body_length,
                     sent_order=sent_order,
                     sent_at=sent_at,
                 )
@@ -437,7 +443,11 @@ class MideaCADevice(MideaDevice):
             # CA Lua decoders treat a complete X00 SET response as the latest
             # general status. Reuse the device's actual result immediately so
             # a rejected bit does not block the next write until a later query.
-            if len(response_body) >= CA_MODE_MIN_BODY_LENGTH:
+            current = self._ca_mode_status
+            if current is not None and current.event_order > event_order:
+                # A newer query/notification is already the best device truth.
+                pass
+            elif len(response_body) >= pending.body_length:
                 self._ca_mode_status = _CAModeStatus(
                     body=response_body,
                     received_at=received_at,

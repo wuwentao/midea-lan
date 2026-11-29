@@ -423,6 +423,73 @@ def test_incomplete_set_response_releases_guard_without_becoming_template() -> N
     send.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    ("model", "protocol_code", "body_length"),
+    [
+        ("310Z999Z", 21, 61),
+        ("310A1586", None, 120),
+    ],
+)
+def test_set_response_must_cover_the_sent_body_length(
+    model: str,
+    protocol_code: int | None,
+    body_length: int,
+) -> None:
+    """A shorter SET result cannot become the next full-body template."""
+    device = _device(model=model, protocol_code=protocol_code)
+    device.process_message(_status(0x00, body_length=body_length))
+    with patch.object(device, "build_send", side_effect=_complete_send) as send:
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+        assert len(send.call_args.args[0].body) == body_length
+
+        device.process_message(
+            _status(
+                0x01,
+                MessageType.set,
+                ListTypes.X00,
+                body_length=31,
+            ),
+        )
+        device.set_attribute(DeviceAttributes.freezing_mode.value, True)
+
+    assert device._ca_mode_pending is None
+    assert device._ca_mode_status is None
+    send.assert_called_once()
+
+
+def test_older_set_response_cannot_replace_newer_cached_status() -> None:
+    """Delayed SET dispatch preserves a newer query as device truth."""
+    device = _device()
+    device.process_message(_status(0x02))
+    with patch.object(device, "build_send", side_effect=_complete_send) as send:
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+        pending = device._ca_mode_pending
+        assert pending is not None
+        assert pending.sent_order is not None
+        assert pending.sent_at is not None
+
+        device._remember_ca_mode_status(
+            MessageCAResponse(_status(0x10)),
+            event_order=pending.sent_order + 2,
+            received_at=pending.sent_at + 2,
+        )
+        assert device._ca_mode_pending is not None
+
+        device._remember_ca_mode_status(
+            MessageCAResponse(_status(0x01, MessageType.set, ListTypes.X00)),
+            event_order=pending.sent_order + 1,
+            received_at=pending.sent_at + 1,
+        )
+        device_state = vars(device)
+        assert device_state["_ca_mode_pending"] is None
+        assert device_state["_ca_mode_status"].body[1] == 0x10
+
+        device.set_attribute(DeviceAttributes.freezing_mode.value, True)
+
+    assert send.call_count == 2
+    assert send.call_args.args[0].body[1] == 0x12
+
+
 def test_pre_write_set_receipt_cannot_release_pending_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

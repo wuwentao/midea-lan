@@ -43,6 +43,12 @@ CA_MODE_BYTE_OFFSET = 1
 # The oldest standard Midea CA Lua revision (v5) sends a 31-byte X00 body.
 # Shorter frames cannot be complete read-modify-write templates.
 CA_MODE_MIN_BODY_LENGTH = 31
+# Generic T_0000_CA_{5,16,21}.lua revisions allocate these fixed SET bodies.
+CA_MODE_BODY_LENGTHS = {
+    5: 31,
+    16: 40,
+    21: 61,
+}
 CA_MODE_MAX_AGE_SECONDS = 120.0
 CA_MODE_PENDING_TIMEOUT_SECONDS = 240.0
 CA_MODE_MASKS = {
@@ -59,13 +65,16 @@ def build_ca_mode_body(
     body: bytes | bytearray,
     mask: int,
     enabled: bool,
+    target_length: int | None = None,
 ) -> bytes:
     """Build an X00 control body from a query or notification template."""
     if len(body) < CA_MODE_MIN_BODY_LENGTH:
         raise ValueError(
             f"CA mode body must contain at least {CA_MODE_MIN_BODY_LENGTH} bytes",
         )
-    result = bytearray(body)
+    result = bytearray(body if target_length is None else body[:target_length])
+    if target_length is not None and len(result) < target_length:
+        result.extend(bytes(target_length - len(result)))
     result[0] = ListTypes.X00
     result[CA_MODE_BYTE_OFFSET] = (
         (result[CA_MODE_BYTE_OFFSET] | mask)

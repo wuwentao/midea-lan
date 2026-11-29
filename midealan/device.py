@@ -177,6 +177,7 @@ class MideaDeviceInitKwargs(TypedDict):
     sn8: NotRequired[str | None]
     manufacturer_code: NotRequired[str | None]
     cloud_name: NotRequired[str | None]
+    protocol_code: NotRequired[int | None]
 
 
 class MideaDevice:
@@ -221,6 +222,9 @@ class MideaDevice:
         self._device_protocol_version = kwargs["device_protocol"]
         self._model = kwargs["model"]
         self._subtype = kwargs["subtype"]
+        # The discovery protocol code selects the vendor Lua revision for
+        # families whose SET layout is not identical to their status layout.
+        self._protocol_code = kwargs.get("protocol_code")
         self._message_protocol_version: int = 0
         self._updates: list[Callable[[dict[str, Any]], None]] = []
         self._unsupported_protocol: list[str] = []
@@ -467,6 +471,11 @@ class MideaDevice:
     def subtype(self) -> int:
         """Device subtype."""
         return self._subtype
+
+    @property
+    def protocol_code(self) -> int | None:
+        """Discovery protocol code identifying the vendor Lua revision."""
+        return self._protocol_code
 
     @property
     def mac(self) -> str | None:

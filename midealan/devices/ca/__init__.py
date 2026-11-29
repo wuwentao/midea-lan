@@ -19,6 +19,7 @@ from midealan.message import (
 )
 
 from .message import (
+    CA_MODE_BODY_LENGTHS,
     CA_MODE_BYTE_OFFSET,
     CA_MODE_MASKS,
     CA_MODE_MAX_AGE_SECONDS,
@@ -34,6 +35,8 @@ _LOGGER = logging.getLogger(__name__)
 
 SUBTYPE_310A2111 = 56
 TOSHIBA_SHIFTED_MODEL = "0000000D"
+# Model-specific CA Lua files rebuild SET from their reported ``hexLength``.
+CA_DYNAMIC_BODY_MODELS = frozenset(("310A1586", "310A1792", "310A2111"))
 FLEX_ZONE_MODE_BY_TEMPERATURE: dict[float, str] = {
     6.0: "baby",
     2.0: "treasure",
@@ -311,7 +314,18 @@ class MideaCADevice(MideaDevice):
                 return
             if bool(status.body[CA_MODE_BYTE_OFFSET] & mask) == value:
                 return
-            body = build_ca_mode_body(status.body, mask, value)
+            target_length = None
+            if (
+                self.model not in CA_DYNAMIC_BODY_MODELS
+                and self.protocol_code is not None
+            ):
+                target_length = CA_MODE_BODY_LENGTHS.get(self.protocol_code)
+            body = build_ca_mode_body(
+                status.body,
+                mask,
+                value,
+                target_length,
+            )
             command = MessageQuestCustom(
                 DeviceType.CA,
                 self._message_protocol_version,

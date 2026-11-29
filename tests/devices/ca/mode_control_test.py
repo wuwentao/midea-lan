@@ -27,6 +27,7 @@ def _device(
     model: str = "310Z999Z",
     subtype: int = 56,
     manufacturer_code: str = "1234",
+    protocol_code: int | None = None,
 ) -> MideaCADevice:
     """Build a standard Midea CA refrigerator fixture."""
     return MideaCADevice(
@@ -41,6 +42,7 @@ def _device(
         subtype=subtype,
         customize="",
         manufacturer_code=manufacturer_code,
+        protocol_code=protocol_code,
     )
 
 
@@ -99,6 +101,22 @@ def test_mode_body_preserves_lua_revision_length(body_length: int) -> None:
     assert len(changed) == body_length
     assert changed[1] == 0x10
     assert changed[2:] == original[2:]
+
+
+def test_mode_body_zero_pads_to_protocol_set_length() -> None:
+    """A shorter status body is padded without changing reported bytes."""
+    original = bytes([0, 0, *range(2, 35)])
+    changed = build_ca_mode_body(original, 0x10, True, 40)
+    assert len(changed) == 40
+    assert changed[:35] == bytes([0, 0x10, *range(2, 35)])
+    assert changed[35:] == bytes(5)
+
+
+def test_mode_body_trims_to_protocol_set_length() -> None:
+    """A longer status body is trimmed to the generic Lua SET allocation."""
+    original = bytes([0, 0, *range(2, 61)])
+    changed = build_ca_mode_body(original, 0x02, True, 40)
+    assert changed == bytes([0, 0x02, *range(2, 40)])
 
 
 @pytest.mark.parametrize("body_length", [0, 1, 2, 24, 30])
@@ -202,29 +220,45 @@ def test_midea_query_path_is_preserved() -> None:
 
 
 @pytest.mark.parametrize(
-    ("model", "subtype", "body_length"),
+    ("model", "subtype", "protocol_code", "status_length", "set_length"),
     [
-        ("LEGACY-CA5", 1, 31),
-        ("LOCAL-CA16", 2, 40),
-        ("GENERIC-CA21", 3, 61),
-        ("310A2111", 56, 120),
+        ("LEGACY-CA5", 1, 5, 31, 31),
+        ("LEGACY-CA5", 1, 5, 40, 31),
+        ("LOCAL-CA16", 2, 16, 35, 40),
+        ("LOCAL-CA16", 2, 16, 61, 40),
+        ("GENERIC-CA21", 3, 21, 40, 61),
+        ("GENERIC-CA21", 3, 21, 80, 61),
+        ("310A1586", 1, 21, 35, 35),
+        ("310A1792", 1, 21, 40, 40),
+        ("310A2111", 56, 21, 120, 120),
+        ("UNKNOWN", 3, 99, 35, 35),
     ],
 )
-def test_standard_midea_ca_models_use_their_reported_body_length(
+def test_standard_midea_ca_models_use_their_lua_set_length(
     model: str,
     subtype: int,
-    body_length: int,
+    protocol_code: int | None,
+    status_length: int,
+    set_length: int,
 ) -> None:
-    """Expose mode control without a model allowlist and preserve wire length."""
-    device = _device(model=model, subtype=subtype, manufacturer_code="0000")
-    device.process_message(_status(body_length=body_length))
+    """Use generic fixed lengths while retaining model-specific wire lengths."""
+    device = _device(
+        model=model,
+        subtype=subtype,
+        manufacturer_code="0000",
+        protocol_code=protocol_code,
+    )
+    device.process_message(_status(body_length=status_length))
 
     with patch.object(device, "build_send", side_effect=_complete_send) as send:
         device.set_attribute(DeviceAttributes.storage_mode.value, True)
 
     command = send.call_args.args[0]
-    assert len(command.body) == body_length
+    assert len(command.body) == set_length
     assert command.body[1] == 0x01
+    preserved_length = min(status_length, set_length)
+    assert command.body[2:preserved_length] == bytes(range(2, preserved_length))
+    assert command.body[preserved_length:] == bytes(set_length - preserved_length)
 
 
 def test_flex_zone_status_derives_variable_mode() -> None:

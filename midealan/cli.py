@@ -319,6 +319,7 @@ class MideaCLI:
                     mac=device["mac"],
                     serial_number=device["sn"],
                     cloud_name=getattr(self.namespace, "cloud_name", None),
+                    protocol_code=device.get("protocol_code"),
                     cert_bundle=cert_bundle,
                     cloud_send_factory=cloud_send_factory,
                     cloud_only=cloud_only,

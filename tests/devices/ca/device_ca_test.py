@@ -42,6 +42,11 @@ DIAGNOSTIC_FLAGS = (
     (DeviceAttributes.flood_light, 7, 0x10),
     (DeviceAttributes.freezing_ice_machine_power, 8, 0x80),
 )
+READ_ONLY_DIAGNOSTIC_FLAGS = tuple(
+    flag
+    for flag in DIAGNOSTIC_FLAGS
+    if flag[0] not in (DeviceAttributes.freezing_mode, DeviceAttributes.holiday_mode)
+)
 
 
 def _build_message(message_type: MessageType, body: bytearray) -> bytes:
@@ -432,7 +437,10 @@ class TestMideaCADevice:
             assert self.device.attributes[attribute] == value
             assert attribute.value not in new_status
 
-    @pytest.mark.parametrize(("attribute", "offset", "mask"), DIAGNOSTIC_FLAGS)
+    @pytest.mark.parametrize(
+        ("attribute", "offset", "mask"),
+        READ_ONLY_DIAGNOSTIC_FLAGS,
+    )
     def test_diagnostic_flags_are_read_only(
         self,
         attribute: DeviceAttributes,

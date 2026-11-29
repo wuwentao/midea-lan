@@ -19,9 +19,10 @@ from midealan.message import (
 )
 
 from .message import (
-    CA_MODE_BODY_LENGTH,
+    CA_MODE_BYTE_OFFSET,
     CA_MODE_MASKS,
     CA_MODE_MAX_AGE_SECONDS,
+    CA_MODE_MIN_BODY_LENGTH,
     CA_MODE_PENDING_TIMEOUT_SECONDS,
     MessageCAResponse,
     MessageQuery,
@@ -32,8 +33,6 @@ from .message import (
 _LOGGER = logging.getLogger(__name__)
 
 SUBTYPE_310A2111 = 56
-CA_MODE_MODEL = "310Z999Z"
-CA_MODE_SUBTYPE = 56
 TOSHIBA_SHIFTED_MODEL = "0000000D"
 FLEX_ZONE_MODE_BY_TEMPERATURE: dict[float, str] = {
     6.0: "baby",
@@ -288,11 +287,7 @@ class MideaCADevice(MideaDevice):
             self.reject_toshiba_write()
             return
         mask = CA_MODE_MASKS.get(attr)
-        if (
-            mask is None
-            or self.model != CA_MODE_MODEL
-            or self.subtype != CA_MODE_SUBTYPE
-        ):
+        if mask is None:
             return
         if not isinstance(value, bool):
             raise ValueWrongType("[ca] Expected bool")
@@ -314,7 +309,7 @@ class MideaCADevice(MideaDevice):
             status = self._fresh_ca_mode_status()
             if status is None:
                 return
-            if bool(status.body[1] & mask) == value:
+            if bool(status.body[CA_MODE_BYTE_OFFSET] & mask) == value:
                 return
             body = build_ca_mode_body(status.body, mask, value)
             command = MessageQuestCustom(
@@ -355,11 +350,9 @@ class MideaCADevice(MideaDevice):
         received_at: float,
     ) -> None:
         """Store only a complete Midea general status body for later SETs."""
-        if (
-            self.model != CA_MODE_MODEL
-            or self.subtype != CA_MODE_SUBTYPE
-            or getattr(message, "message_type", None)
-            not in (MessageType.query, MessageType.notify1)
+        if self.toshiba_protocol or getattr(message, "message_type", None) not in (
+            MessageType.query,
+            MessageType.notify1,
         ):
             return
         message_type = getattr(message, "message_type", None)
@@ -370,9 +363,12 @@ class MideaCADevice(MideaDevice):
         ):
             return
         body = getattr(message, "body", bytearray())
-        if len(body) < CA_MODE_BODY_LENGTH:
+        if len(body) < CA_MODE_MIN_BODY_LENGTH:
             return
-        raw_body = bytes(body[:CA_MODE_BODY_LENGTH])
+        # Vendor CA Lua revisions use different complete X00 SET lengths:
+        # 31 bytes (v5), 40 (v16), 61 (v21), or the reported status length
+        # (newer model-specific files). Preserve this appliance's full body.
+        raw_body = bytes(body)
         with self._ca_mode_lock:
             current = self._ca_mode_status
             if current is not None and event_order < current.event_order:
@@ -391,12 +387,17 @@ class MideaCADevice(MideaDevice):
                 and received_at >= pending.sent_at
                 and event_order > pending.sent_order
             ):
-                if bool(raw_body[1] & pending.mask) != pending.enabled:
+                confirmed = (
+                    bool(raw_body[CA_MODE_BYTE_OFFSET] & pending.mask)
+                    == pending.enabled
+                )
+                if not confirmed:
                     _LOGGER.debug(
                         "[%s] CA mode write was not confirmed by device status",
                         self.device_id,
                     )
-                self._ca_mode_pending = None
+                else:
+                    self._ca_mode_pending = None
 
     def _next_ca_mode_event_order(self) -> int:
         """Return an ordering point assigned at actual receipt or completed SET."""

@@ -12,7 +12,6 @@ from midealan.devices.ca import (
     MideaCADevice,
 )
 from midealan.devices.ca.message import (
-    CA_MODE_BODY_LENGTH,
     MessageCAResponse,
     MessageQuery,
     build_ca_mode_body,
@@ -20,9 +19,16 @@ from midealan.devices.ca.message import (
 from midealan.exceptions import ValueWrongType
 from midealan.message import ListTypes, MessageBase, MessageQuestCustom, MessageType
 
+DEFAULT_CA_MODE_BODY_LENGTH = 61
+LUA_CA_MODE_BODY_LENGTHS = (31, 40, 61, 120, 138)
 
-def _device() -> MideaCADevice:
-    """Build a verified Midea CA refrigerator fixture."""
+
+def _device(
+    model: str = "310Z999Z",
+    subtype: int = 56,
+    manufacturer_code: str = "1234",
+) -> MideaCADevice:
+    """Build a standard Midea CA refrigerator fixture."""
     return MideaCADevice(
         name="CA refrigerator",
         device_id=1,
@@ -31,10 +37,10 @@ def _device() -> MideaCADevice:
         token="AA",
         key="BB",
         device_protocol=ProtocolVersion.V3,
-        model="310Z999Z",
-        subtype=56,
+        model=model,
+        subtype=subtype,
         customize="",
-        manufacturer_code="1234",
+        manufacturer_code=manufacturer_code,
     )
 
 
@@ -42,12 +48,13 @@ def _status(
     mode: int = 0,
     message_type: MessageType = MessageType.query,
     body_type: ListTypes = ListTypes.X00,
+    body_length: int = DEFAULT_CA_MODE_BODY_LENGTH,
 ) -> bytes:
-    """Build a complete general-status response with a 61-byte payload."""
-    body = bytearray(CA_MODE_BODY_LENGTH + 1)
+    """Build a complete general-status response with a variable-length body."""
+    body = bytearray(body_length)
     body[0] = body_type
     body[1] = mode
-    body[2:] = bytes(range(2, CA_MODE_BODY_LENGTH + 1))
+    body[2:] = bytes(range(2, body_length))
     header = bytearray(
         [0xAA, 0, 0, 0, 0, 0, 0, 0, ProtocolVersion.V3, message_type],
     )
@@ -74,9 +81,9 @@ def test_mode_set_changes_only_requested_bit(
     mask: int,
 ) -> None:
     """Each mode uses its documented bit and preserves all other bytes."""
-    original = bytes([0, 0xA0, *range(2, CA_MODE_BODY_LENGTH)])
+    original = bytes([0, 0xA0, *range(2, DEFAULT_CA_MODE_BODY_LENGTH)])
     changed = build_ca_mode_body(original, mask, True)
-    assert len(changed) == CA_MODE_BODY_LENGTH
+    assert len(changed) == DEFAULT_CA_MODE_BODY_LENGTH
     assert changed[0] == 0
     assert changed[1] == original[1] | mask
     assert changed[2:] == original[2:]
@@ -84,12 +91,21 @@ def test_mode_set_changes_only_requested_bit(
     assert attribute.value in {"storage_mode", "freezing_mode", "holiday_mode"}
 
 
-def test_body_length_is_strict() -> None:
-    """Missing or extra bytes are rejected before a write."""
-    with pytest.raises(ValueError, match="must contain 61 bytes"):
-        build_ca_mode_body(bytes(CA_MODE_BODY_LENGTH - 1), 0x01, True)
-    with pytest.raises(ValueError, match="must contain 61 bytes"):
-        build_ca_mode_body(bytes(CA_MODE_BODY_LENGTH + 1), 0x01, True)
+@pytest.mark.parametrize("body_length", LUA_CA_MODE_BODY_LENGTHS)
+def test_mode_body_preserves_lua_revision_length(body_length: int) -> None:
+    """Keep the complete SET length used by each standard Midea CA Lua family."""
+    original = bytes([0, 0, *range(2, body_length)])
+    changed = build_ca_mode_body(original, 0x10, True)
+    assert len(changed) == body_length
+    assert changed[1] == 0x10
+    assert changed[2:] == original[2:]
+
+
+@pytest.mark.parametrize("body_length", [0, 1, 2, 24, 30])
+def test_body_rejects_incomplete_lua_status(body_length: int) -> None:
+    """Bodies shorter than the oldest complete CA Lua status are unsafe."""
+    with pytest.raises(ValueError, match="at least 31 bytes"):
+        build_ca_mode_body(bytes(body_length), 0x01, True)
 
 
 def test_missing_or_stale_status_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -185,6 +201,32 @@ def test_midea_query_path_is_preserved() -> None:
     assert isinstance(queries[0], MessageQuery)
 
 
+@pytest.mark.parametrize(
+    ("model", "subtype", "body_length"),
+    [
+        ("LEGACY-CA5", 1, 31),
+        ("LOCAL-CA16", 2, 40),
+        ("GENERIC-CA21", 3, 61),
+        ("310A2111", 56, 120),
+    ],
+)
+def test_standard_midea_ca_models_use_their_reported_body_length(
+    model: str,
+    subtype: int,
+    body_length: int,
+) -> None:
+    """Expose mode control without a model allowlist and preserve wire length."""
+    device = _device(model=model, subtype=subtype, manufacturer_code="0000")
+    device.process_message(_status(body_length=body_length))
+
+    with patch.object(device, "build_send", side_effect=_complete_send) as send:
+        device.set_attribute(DeviceAttributes.storage_mode.value, True)
+
+    command = send.call_args.args[0]
+    assert len(command.body) == body_length
+    assert command.body[1] == 0x01
+
+
 def test_flex_zone_status_derives_variable_mode() -> None:
     """The existing 310A2111 temperature-derived mode remains published."""
     device = _device()
@@ -278,10 +320,10 @@ def test_unchanged_mode_does_not_send() -> None:
     send.assert_not_called()
 
 
-def test_post_set_rejection_releases_pending_guard(
+def test_post_set_unconfirmed_status_keeps_pending_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A newer status rejecting the requested bit permits a safe retry."""
+    """A newer status with the old bit cannot release a full-body write guard."""
     device = _device()
     clock = [100.0]
     monkeypatch.setattr("midealan.devices.ca.time.monotonic", lambda: clock[0])
@@ -291,8 +333,9 @@ def test_post_set_rejection_releases_pending_guard(
         device.set_attribute(DeviceAttributes.storage_mode.value, True)
         clock[0] += 1.0
         device.process_message(_status(0x00))
-        device.set_attribute(DeviceAttributes.freezing_mode.value, True)
-        assert send.call_count == 2
+        with pytest.raises(CAModeWritePendingError, match="waiting for device"):
+            device.set_attribute(DeviceAttributes.freezing_mode.value, True)
+        assert send.call_count == 1
 
 
 def test_deferred_async_send_cannot_be_confirmed_before_stream_write() -> None:
@@ -591,7 +634,7 @@ def test_stale_send_callback_cannot_restore_cleared_pending_write() -> None:
 
 def test_framing_has_body_only_and_valid_checksum() -> None:
     """The custom request is framed once by the existing Midea path."""
-    body = bytes(range(CA_MODE_BODY_LENGTH))
+    body = bytes(range(DEFAULT_CA_MODE_BODY_LENGTH))
     command = MessageQuestCustom(
         DeviceType.CA,
         ProtocolVersion.V3,
@@ -599,8 +642,8 @@ def test_framing_has_body_only_and_valid_checksum() -> None:
         bytearray(body),
     )
     serialized = bytes(command.serialize())
-    assert serialized[10 : 10 + CA_MODE_BODY_LENGTH] == body
-    assert len(serialized) == 10 + CA_MODE_BODY_LENGTH + 1
+    assert serialized[10 : 10 + DEFAULT_CA_MODE_BODY_LENGTH] == body
+    assert len(serialized) == 10 + DEFAULT_CA_MODE_BODY_LENGTH + 1
     assert serialized[-1] == MessageBase.checksum(serialized[1:-1])
     assert serialized[10] == 0
 
@@ -612,3 +655,14 @@ def test_toshiba_path_does_not_cache_or_write() -> None:
     device._toshiba_protocol = True
     with pytest.raises(ValueError, match="hardware verification"):
         device.set_attribute(DeviceAttributes.holiday_mode.value, True)
+
+
+def test_toshiba_general_frame_is_not_cached_as_midea_set_template() -> None:
+    """Never reuse a Toshiba frame even when it resembles a Midea X00 status."""
+    device = _device(manufacturer_code="0008")
+    device._toshiba_protocol = True
+    message = MessageCAResponse(_status())
+
+    device._remember_ca_mode_status(message, event_order=1, received_at=1.0)
+
+    assert device._ca_mode_status is None

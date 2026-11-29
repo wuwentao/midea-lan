@@ -39,7 +39,10 @@ TOSHIBA_CA_FREEZER_DOOR_MASK = 0x02
 TOSHIBA_CA_BAR_DOOR_MASK = 0x04
 TOSHIBA_CA_FLEX_ZONE_DOOR_MASK = 0x08
 
-CA_MODE_BODY_LENGTH = 61
+CA_MODE_BYTE_OFFSET = 1
+# The oldest standard Midea CA Lua revision (v5) sends a 31-byte X00 body.
+# Shorter frames cannot be complete read-modify-write templates.
+CA_MODE_MIN_BODY_LENGTH = 31
 CA_MODE_MAX_AGE_SECONDS = 120.0
 CA_MODE_PENDING_TIMEOUT_SECONDS = 240.0
 CA_MODE_MASKS = {
@@ -58,13 +61,17 @@ def build_ca_mode_body(
     enabled: bool,
 ) -> bytes:
     """Build an X00 control body from a query or notification template."""
-    if len(body) != CA_MODE_BODY_LENGTH:
+    if len(body) < CA_MODE_MIN_BODY_LENGTH:
         raise ValueError(
-            f"CA mode body must contain {CA_MODE_BODY_LENGTH} bytes",
+            f"CA mode body must contain at least {CA_MODE_MIN_BODY_LENGTH} bytes",
         )
     result = bytearray(body)
     result[0] = ListTypes.X00
-    result[1] = (result[1] | mask) if enabled else (result[1] & ~mask)
+    result[CA_MODE_BYTE_OFFSET] = (
+        (result[CA_MODE_BYTE_OFFSET] | mask)
+        if enabled
+        else (result[CA_MODE_BYTE_OFFSET] & ~mask)
+    )
     return bytes(result)
 
 

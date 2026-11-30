@@ -17,6 +17,7 @@ from midealan.security import (
     MSGTYPE_ENCRYPTED_REQUEST,
     MSGTYPE_ENCRYPTED_RESPONSE,
     MSGTYPE_HANDSHAKE_REQUEST,
+    MSGTYPE_HANDSHAKE_RESPONSE,
     CloudSecurity,
     LocalSecurity,
     MeijuCloudSecurity,
@@ -474,6 +475,48 @@ class TestLocalSecurity:
         assert packets == [data1, data2]
         assert incomplete == b"\x83"
         assert self.security._response_count == 1
+
+    @pytest.mark.parametrize(
+        "msgtype",
+        [MSGTYPE_HANDSHAKE_REQUEST, MSGTYPE_HANDSHAKE_RESPONSE, 0x2, 0xF],
+    )
+    def test_decode_8370_rejects_unencrypted_after_handshake(
+        self,
+        msgtype: int,
+    ) -> None:
+        """Test plaintext frames are rejected once the session key is set."""
+        self._authenticate()
+        packet = self.security.encode_8370(bytes(range(20)), msgtype)
+        with pytest.raises(MessageWrongFormat, match="unencrypted 8370 message"):
+            self.security.decode_8370(packet)
+        assert self.security._response_count == 0
+
+    def test_decode_8370_rejects_unencrypted_leftover_after_handshake(self) -> None:
+        """Test a plaintext frame appended to an encrypted one is rejected."""
+        self._authenticate()
+        encrypted = self.security.encode_8370(
+            bytes(range(20)),
+            MSGTYPE_ENCRYPTED_RESPONSE,
+        )
+        plaintext = self.security.encode_8370(bytes(range(20)), 0x0)
+        with pytest.raises(MessageWrongFormat, match="unencrypted 8370 message"):
+            self.security.decode_8370(encrypted + plaintext)
+
+    def test_decode_8370_after_rehandshake(self) -> None:
+        """Test a reconnect handshake on the same instance keeps decoding."""
+        self._authenticate()
+        self._authenticate()
+        data = bytes(range(20))
+        packet = self.security.encode_8370(data, MSGTYPE_ENCRYPTED_RESPONSE)
+        assert self.security.decode_8370(packet) == ([data], b"")
+
+    def test_failed_handshake_keeps_unencrypted_decoding(self) -> None:
+        """Test a failed handshake does not mark the session as established."""
+        with pytest.raises(CannotAuthenticate):
+            self.security.tcp_key(b"ERROR", bytes(32))
+        data = bytes(range(10))
+        packet = self.security.encode_8370(data, MSGTYPE_HANDSHAKE_REQUEST)
+        assert self.security.decode_8370(packet) == ([data], b"")
 
     def test_decode_8370_short_data(self) -> None:
         """Test decoding data shorter than the minimum length."""

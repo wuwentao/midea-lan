@@ -380,6 +380,9 @@ class LocalSecurity:
             ),
         )
         self._tcp_key: bytes
+        # Set once the V3 handshake has produced a session key. From then on
+        # decode_8370 only accepts encrypted, signed frames.
+        self._session_established = False
         self._request_count = 0
         self._response_count = 0
 
@@ -423,6 +426,7 @@ class LocalSecurity:
         if sha256(plain).digest() != sign:
             raise DataSignDoesntMatch
         self._tcp_key = strxor(plain, bytes(key))
+        self._session_established = True
         self._request_count = 0
         self._response_count = 0
         return self._tcp_key
@@ -478,6 +482,10 @@ class LocalSecurity:
                 raise DataSignDoesntMatch
             if padding:
                 data = data[:-padding]
+        elif self._session_established:
+            # Without the signature check an on-path attacker could inject
+            # plaintext frames into an authenticated session.
+            raise MessageWrongFormat("unencrypted 8370 message after handshake")
         self._response_count = int.from_bytes(data[:COUNTER_8370_LENGTH], "big")
         data = data[COUNTER_8370_LENGTH:]
         if leftover:

@@ -1708,7 +1708,7 @@ class TestC3CompressorOnDerivation:
 
 
 class TestC3UnitParaSignedTemperatures:
-    """Test signed-byte temperatures against the 171H120F Lua protocol."""
+    """Test signed-byte temperatures for the 171H120F legacy protocol."""
 
     HEADER = bytearray(
         [0xAA, 0x00, 0xC3, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, MessageType.query],
@@ -1724,9 +1724,17 @@ class TestC3UnitParaSignedTemperatures:
     )
     @pytest.mark.parametrize(
         ("raw", "expected"),
-        [(0x00, 0), (0x7F, 127), (0x80, -128), (0xFD, -3), (0xFF, -1)],
+        [
+            (0x00, 0),
+            (0x7F, 127),
+            (0x80, -128),
+            (0xF9, -7),
+            (0xFD, -3),
+            (0xFE, -2),
+            (0xFF, -1),
+        ],
     )
-    def test_protocol_signed_fields_and_unsigned_tf(
+    def test_protocol_signed_fields_including_tf(
         self,
         message_type: MessageType,
         body_type: ListTypes,
@@ -1734,7 +1742,7 @@ class TestC3UnitParaSignedTemperatures:
         raw: int,
         expected: int,
     ) -> None:
-        """Decode T3/T4/TH as signed while preserving unsigned TF."""
+        """Decode T3/T4/TH/TF as signed 8-bit temperatures."""
         header = bytearray(self.HEADER)
         header[-1] = message_type
         body = bytearray(96)
@@ -1750,7 +1758,7 @@ class TestC3UnitParaSignedTemperatures:
         assert response.temp_t3 == expected
         assert response.temp_t4 == expected
         assert response.temp_th == expected
-        assert response.temp_tf == raw
+        assert response.temp_tf == expected
 
 
 class TestC3ProbeSentinels:

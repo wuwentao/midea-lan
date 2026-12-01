@@ -735,8 +735,9 @@ def _temp_or_none(raw: int) -> int | None:
 
 def _signed_temperature(raw: int) -> int:
     """Decode a signed 8-bit C3 X10/X05 sensor temperature in degC."""
-    # 171H120F Lua isStrSignedByteType() uses two's-complement conversion for
-    # selected sensors only; tempTf is intentionally not in that signed list.
+    # The 171H120F Lua signed-byte list omits tempTf, but hardware observations
+    # show sub-zero TF readings encoded as two's-complement bytes. Apply the
+    # same conversion to TF in both legacy X10 and X05 messages.
     return raw - 256 if raw > TEMP_NEG_VALUE else raw
 
 
@@ -1868,7 +1869,7 @@ class C3UnitParaBody(MessageBody):
         # sits between dc_current (+49) and temp_tf (+51) and was previously
         # unused. Correlated against wired HMI: raw 33 -> 330 V, raw 37 -> 370 V.
         self.dc_bus_voltage = body[data_offset + 50] * 10
-        self.temp_tf = body[data_offset + 51]
+        self.temp_tf = _signed_temperature(body[data_offset + 51])
         self.idu_t1s1 = _setpoint_or_none(body[data_offset + 52])
         self.idu_t1s2 = _setpoint_or_none(body[data_offset + 53])
         self.water_flower = _read_u16_be(body, data_offset + 54)
@@ -1998,7 +1999,7 @@ class C3UnitParaUpBody(MessageBody):
         self.pressure_low = body[data_offset + 18] * 256 + body[data_offset + 19]
         self.temp_th = _signed_temperature(body[data_offset + 20])
         self.odu_target_fre = body[data_offset + 21]
-        self.temp_tf = body[data_offset + 22]
+        self.temp_tf = _signed_temperature(body[data_offset + 22])
         self.idu_t1s1 = _setpoint_or_none(body[data_offset + 23])
         self.idu_t1s2 = _setpoint_or_none(body[data_offset + 24])
         self.water_flower = _read_u16_be(body, data_offset + 25)

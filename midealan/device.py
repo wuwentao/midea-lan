@@ -26,8 +26,13 @@ from .message import (
 )
 from .packet_builder import PacketBuilder
 from .security import (
+    HEADER_8370_1ST_BYTE,
+    HEADER_8370_2ND_BYTE,
+    HEADER_8370_4TH_BYTE,
     MSGTYPE_ENCRYPTED_REQUEST,
     MSGTYPE_HANDSHAKE_REQUEST,
+    MSGTYPE_HANDSHAKE_RESPONSE,
+    MSGTYPE_PLAINTEXT,
     LocalSecurity,
 )
 from .tls import (
@@ -48,6 +53,8 @@ from .tls import (
 # pieces, so authenticate() reads exactly this many bytes (see readexactly).
 AUTH_RESPONSE_LENGTH = 72
 AUTH_KEY_OFFSET = 8
+AUTH_ERROR_RESPONSE_LENGTH = 13
+AUTH_HEADER_LENGTH = 6
 # Upper bound for a single stream read of the classic (non-TLS) frame batch; a
 # device answers a query with at most a few hundred bytes, far under this.
 STREAM_READ_LIMIT = 512
@@ -466,6 +473,10 @@ class MideaDevice:
 
     async def authenticate(self) -> None:
         """Authenticate to device. V3 only."""
+        # A handshake always starts at counter zero. Without this reset, a
+        # reconnect reused the previous session's request counter in the 0x0
+        # frame and some modules rejected otherwise valid token/key material.
+        self._security.reset_8370_session()
         request = self._security.encode_8370(self._token, MSGTYPE_HANDSHAKE_REQUEST)
         if not self._writer or not self._reader:
             _LOGGER.debug(
@@ -476,21 +487,27 @@ class MideaDevice:
             raise SocketException
         _LOGGER.debug("[%s] Authentication handshaking", self._device_id)
         self._writer.write(request)
-        # read() returns as soon as any bytes arrive, so the fixed 72-byte reply
-        # can come in pieces; readexactly() blocks until the whole frame is
-        # buffered. Any bytes after it stay in the reader for the serve loop. A
-        # short reply (peer closed early) raises IncompleteReadError -> auth fail.
+        response = b""
         try:
             response = await asyncio.wait_for(
-                self._reader.readexactly(AUTH_RESPONSE_LENGTH),
+                self._recv_8370_auth_frame(),
                 timeout=SOCKET_TIMEOUT,
             )
-        except asyncio.IncompleteReadError as exc:
+            self._security.tcp_key(
+                response[AUTH_KEY_OFFSET:],
+                self._key,
+            )
+        except (asyncio.IncompleteReadError, MideaLanError) as exc:
+            failed_response = (
+                exc.partial
+                if isinstance(exc, asyncio.IncompleteReadError)
+                else response
+            )
             _LOGGER.warning(
                 "[%s] Received auth response len %d error, bytes: %s",
                 self._device_id,
-                len(exc.partial),
-                exc.partial.hex(),
+                len(failed_response),
+                failed_response.hex(),
             )
             raise AuthException from exc
         _LOGGER.debug(
@@ -499,9 +516,33 @@ class MideaDevice:
             len(response),
             response.hex(),
         )
-        key_material = response[AUTH_KEY_OFFSET:AUTH_RESPONSE_LENGTH]
-        self._security.tcp_key(key_material, self._key)
         _LOGGER.debug("[%s] Authentication success", self._device_id)
+
+    async def _recv_8370_auth_frame(self) -> bytes:
+        """Read and validate one handshake response without consuming a next frame."""
+        if not self._reader:
+            raise SocketException
+        header = await self._reader.readexactly(AUTH_HEADER_LENGTH)
+        if header[:2] != bytes((HEADER_8370_1ST_BYTE, HEADER_8370_2ND_BYTE)):
+            raise MessageWrongFormat("not an 8370 auth response")
+        if header[4] != HEADER_8370_4TH_BYTE or header[5] >> 4 != 0:
+            raise MessageWrongFormat("invalid 8370 auth header")
+        msgtype = header[5] & 0xF
+        frame_length = int.from_bytes(header[2:4], "big") + 8
+        expected_length = {
+            MSGTYPE_HANDSHAKE_RESPONSE: AUTH_RESPONSE_LENGTH,
+            MSGTYPE_PLAINTEXT: AUTH_ERROR_RESPONSE_LENGTH,
+        }.get(msgtype)
+        if expected_length is None:
+            raise MessageWrongFormat(
+                f"unexpected 8370 auth msgtype 0x{msgtype:x}",
+            )
+        if frame_length != expected_length:
+            raise MessageWrongFormat("unexpected 8370 auth response length")
+        frame = header + await self._reader.readexactly(frame_length - len(header))
+        if msgtype == MSGTYPE_PLAINTEXT and frame[AUTH_KEY_OFFSET:] != b"ERROR":
+            raise MessageWrongFormat("unexpected plaintext 8370 auth response")
+        return frame
 
     async def authenticate_tls(self) -> None:
         """Run the udp_version>=4 cert/ECDH handshake and derive the session key.
@@ -1653,6 +1694,7 @@ class MideaDevice:
         # reconnected device re-probes instead of reusing stale results.
         self.reset_init_query()
         self._buffer = b""
+        self._security.reset_8370_session()
         if writer is not None:
             # close() releases the transport synchronously on the next loop
             # iteration; wait_closed() is not needed for the fd to be freed, and

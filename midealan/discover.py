@@ -182,8 +182,8 @@ MASTER_GATEWAY_MASK = 0x81
 # malformed reply yielding a negative or oversized value.
 DEVICE_TYPE_MIN = 0x00
 DEVICE_TYPE_MAX = 0xFF
-# Discovery protocol v4 replies use a bare 5a5a datagram even though their TCP
-# connection still requires the token-authenticated 8370 transport.
+# Discovery protocol v4 replies use a bare 5a5a datagram, then switch to the
+# certificate/ECDH 0x75 handshake and AES-CCM transport for TCP control.
 SECURE_UDP_VERSION = 4
 # Datagram read size. The official app reads 1024-byte datagrams; keep parity so
 # a larger reply (e.g. a long SSID plus the identity tail) is never truncated.
@@ -501,13 +501,12 @@ def _parse_discover_response(
         mac = _extract_mac(reply, ssid_len, sn)
         extended = _parse_extended_fields(reply, ssid_len)
         if extended.get("udp_version", 0) >= SECURE_UDP_VERSION:
-            # UDP discovery v4+ (TLS) devices broadcast a bare 5a5a datagram
-            # but still require the token-authenticated 8370 transport for TCP
-            # control, so drive them over V3 (mirrors the official app's
-            # MSDeviceScanResult.getConnectWiFiVersion() returning 3 when
-            # isTLS()). Their serial/model bytes are PBKDF2-encrypted and
-            # cannot be decoded without the app's AP private key, so drop the
-            # undecryptable identity and let callers use the cloud serial.
+            # UDP discovery v4+ devices broadcast a bare 5a5a datagram, then
+            # use the certificate/ECDH transport implemented in tls.py. Keep
+            # ProtocolVersion.V3 as the public connection generation marker;
+            # callers select the TLS path by supplying a CertBundle. Their
+            # serial/model bytes are PBKDF2-encrypted and cannot be decoded
+            # without the app's AP private key, so use the cloud identity.
             protocol = ProtocolVersion.V3
             sn = ""
             model = ""

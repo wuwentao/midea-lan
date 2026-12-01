@@ -3930,6 +3930,17 @@ class TestMessageACResponseA5:
         )
         assert not hasattr(response, "realtime_power")
 
+    def test_c1_group41_running_does_not_set_power(self) -> None:
+        """Test C1 0x41 running status does not fabricate realtime power."""
+        body = bytearray(self.c1_group41_off)
+        body[4] = 57
+        response = MessageACResponse(
+            self.query_header + body,
+            parse_a5_power=True,
+        )
+        assert response.compressor_frequency == 57
+        assert not hasattr(response, "realtime_power")
+
     def test_c1_group41_zero_resets_a5_power(self) -> None:
         """Test C1 0x41 resets realtime_power when the compressor stops."""
         response = MessageACResponse(

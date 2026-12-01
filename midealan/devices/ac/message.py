@@ -2773,10 +2773,8 @@ class MessageACResponse(MessageResponse):
         running.
         """
         if self.body_type == ListTypes.C1:
-            if hasattr(self, "compressor_frequency"):
-                if self.compressor_frequency == 0:
-                    self.realtime_power = 0
-                elif hasattr(self, "realtime_power"):
-                    del self.realtime_power
+            if getattr(self, "compressor_frequency", None) == 0:
+                self.realtime_power = 0
             elif hasattr(self, "realtime_power"):
+                # Group 0x44 carries the zero that would override A5 power.
                 del self.realtime_power

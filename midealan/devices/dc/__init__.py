@@ -248,6 +248,14 @@ class MideaDCDevice(MideaDevice):
                         if self._controls is not None
                         else self._program
                     ).get(value, value)
+                # Extended dryers reuse the generic dry-temperature byte for
+                # sterilization mode and expose only a temperature selector.
+                elif (
+                    status == DeviceAttributes.dry_temperature
+                    and self._controls is not None
+                    and self._controls.profile
+                ):
+                    self._attributes[DeviceAttributes.dry_temperature] = None
                 else:
                     self._attributes[status] = getattr(message, str(status))
                 new_status[str(status)] = self._attributes[status]

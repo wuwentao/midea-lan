@@ -294,6 +294,7 @@ def test_unknown_identity_upgrades_to_extended_from_its_response(
     assert Attr.temperature_control not in device.attributes
     report = bytearray(DC_BODY)  # 43-byte extended frame with a real season byte
     report[0:3] = bytes([3, 1, 1])
+    report[11] = 1  # extended sterilize mode, not dry temperature
     with caplog.at_level(logging.DEBUG, logger="midealan.devices.dc"):
         device.process_message(frame(report))
     # The richer program table and the gated extended controls become available.
@@ -301,8 +302,19 @@ def test_unknown_identity_upgrades_to_extended_from_its_response(
     assert len(device.get_parameter_options(Attr.program_control)) == 36
     assert Attr.temperature_control in device.attributes
     assert Attr.steam_level_control in device.attributes
+    assert device.get_attribute(DeviceAttributes.dry_temperature) is None
     # The debug tag lets a user confirm which profile their dryer was detected as.
     assert "detected from response" in caplog.text
+
+
+def test_extended_profile_does_not_publish_sterilize_mode_as_temperature() -> None:
+    """Byte 11 is sterilize mode, not a temperature, in the extended profile."""
+    report = bytearray(DC_BODY)
+    report[11] = 1
+    report[36] = 2
+    device = dryer(report)
+    assert device.get_attribute(DeviceAttributes.dry_temperature) is None
+    assert device.get_attribute(Attr.temperature_control) == "low"
 
 
 def test_missing_extended_fields_and_short_acknowledgements() -> None:

@@ -189,8 +189,9 @@ class MideaDevice:
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         # Synchronous setters may inspect the connection from an executor while
-        # the event loop connects or closes it. Protect only the endpoint/loop
-        # snapshot; never hold this lock while encoding, writing, or awaiting.
+        # the event loop connects or closes it. Protect endpoint/loop snapshots
+        # and synchronous session publication/reset; never hold this lock while
+        # writing or awaiting network I/O.
         self._stream_state_lock = Lock()
         self._ip_address = kwargs["ip_address"]
         self._port = kwargs["port"]
@@ -444,7 +445,16 @@ class MideaDevice:
             # 2. init connection, check_protocol
             if check_protocol:
                 await self.refresh_status(check_protocol=check_protocol)
-            connected = True
+            # Authentication and protocol probing may overlap an off-thread
+            # close. Report success only if this exact stream is still the
+            # active connection at the success linearization point.
+            with self._stream_state_lock:
+                connected = self._reader is reader and self._writer is writer
+            if not connected:
+                _LOGGER.debug(
+                    "[%s] Connection closed during setup",
+                    self._device_id,
+                )
         except TimeoutError:
             _LOGGER.debug("[%s] Connection timed out", self._device_id)
         except OSError:  # refresh_status exception
@@ -476,10 +486,14 @@ class MideaDevice:
         # A handshake always starts at counter zero. Without this reset, a
         # reconnect reused the previous session's request counter in the 0x0
         # frame and some modules rejected otherwise valid token/key material.
-        self._security.reset_8370_session()
-        request = self._security.encode_8370(self._token, MSGTYPE_HANDSHAKE_REQUEST)
-        writer = self._writer
-        reader = self._reader
+        with self._stream_state_lock:
+            self._security.reset_8370_session()
+            request = self._security.encode_8370(
+                self._token,
+                MSGTYPE_HANDSHAKE_REQUEST,
+            )
+            writer = self._writer
+            reader = self._reader
         if writer is None or reader is None:
             _LOGGER.debug(
                 "[%s] authenticate failure, device socket is none",
@@ -495,12 +509,18 @@ class MideaDevice:
                 self._recv_8370_auth_frame(reader),
                 timeout=SOCKET_TIMEOUT,
             )
-            if self._writer is not writer or self._reader is not reader:
-                raise SocketException("8370 auth response belongs to a stale stream")
-            self._security.tcp_key(
-                response[AUTH_KEY_OFFSET:],
-                self._key,
-            )
+            # Socket teardown may run from an executor thread. Keep the final
+            # stream check and key publication atomic with close_socket() so a
+            # detached handshake cannot reinstall session state after reset.
+            with self._stream_state_lock:
+                if self._writer is not writer or self._reader is not reader:
+                    raise SocketException(
+                        "8370 auth response belongs to a stale stream",
+                    )
+                self._security.tcp_key(
+                    response[AUTH_KEY_OFFSET:],
+                    self._key,
+                )
         except (asyncio.IncompleteReadError, MideaLanError) as exc:
             failed_response = (
                 exc.partial
@@ -1693,6 +1713,9 @@ class MideaDevice:
             self._writer = None
             self._stream_loop = None
             self._tls_codec = None
+            # Keep session teardown atomic with endpoint detachment and with
+            # authenticate() publishing a newly derived classic-V3 key.
+            self._security.reset_8370_session()
         self._unsupported_protocol = []
         # Re-arm the appliance query too. It is cleared in pre_process_message
         # and was never set back, so a reconnected device would skip protocol
@@ -1702,7 +1725,6 @@ class MideaDevice:
         # reconnected device re-probes instead of reusing stale results.
         self.reset_init_query()
         self._buffer = b""
-        self._security.reset_8370_session()
         if writer is not None:
             # close() releases the transport synchronously on the next loop
             # iteration; wait_closed() is not needed for the fd to be freed, and

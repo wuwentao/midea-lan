@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import re
+import threading
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -593,6 +594,22 @@ class TestMideaDevice:
         assert self.device.available is False
 
     @pytest.mark.asyncio
+    async def test_connect_rejects_stream_detached_during_auth(self) -> None:
+        """A concurrent close prevents connect from reporting stale success."""
+        reader, writer = self._stream_mocks()
+
+        async def close_during_auth() -> None:
+            self.device.close_socket()
+
+        with (
+            patch("asyncio.open_connection", AsyncMock(return_value=(reader, writer))),
+            patch.object(self.device, "authenticate", side_effect=close_during_auth),
+        ):
+            assert await self.device.connect() is False
+        assert self.device._reader is None
+        assert self.device._writer is None
+
+    @pytest.mark.asyncio
     async def test_authenticate(self) -> None:
         """Test authenticate: no socket, a truncated reply, then success."""
         reader, writer = self._stream_mocks(
@@ -741,6 +758,48 @@ class TestMideaDevice:
             pytest.raises(AuthException),
         ):
             await self.device.authenticate()
+        assert self.device._security._tcp_key is None
+
+    @pytest.mark.asyncio
+    async def test_authenticate_key_install_is_atomic_with_socket_close(self) -> None:
+        """An off-thread close cannot reset then be overwritten by auth."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(_AUTH_RESPONSE)
+        _, writer = self._stream_mocks()
+        self.device._reader = reader
+        self.device._writer = writer
+        close_started = threading.Event()
+        close_finished = threading.Event()
+        close_thread: threading.Thread | None = None
+        original_tcp_key = self.device._security.tcp_key
+
+        def install_while_closing(
+            response: bytes,
+            key: bytes | bytearray | memoryview,
+        ) -> bytes:
+            nonlocal close_thread
+
+            def close_from_executor() -> None:
+                close_started.set()
+                self.device.close_socket()
+                close_finished.set()
+
+            close_thread = threading.Thread(target=close_from_executor)
+            close_thread.start()
+            assert close_started.wait(timeout=1)
+            assert not close_finished.wait(timeout=0.05)
+            return original_tcp_key(response, key)
+
+        with patch.object(
+            self.device._security,
+            "tcp_key",
+            side_effect=install_while_closing,
+        ):
+            await self.device.authenticate()
+
+        assert close_thread is not None
+        await asyncio.to_thread(close_thread.join, 1)
+        assert close_finished.is_set()
         assert self.device._security._tcp_key is None
 
     @pytest.mark.asyncio

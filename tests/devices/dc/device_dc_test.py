@@ -127,7 +127,8 @@ class TestMideaDCDevice:
         body[2] = 0x02  # status start
         body[4] = 0x01  # program fiber
         body[9] = 0x03  # intensity
-        body[10] = 0x04  # dryness level / dry temperature
+        body[10] = 0x04  # dryness level
+        body[11] = 0x05  # dry temperature
         body[16] = 0x01  # progress
         body[17] = 30  # time remaining low byte
         body[18] = 1  # time remaining high byte
@@ -144,7 +145,7 @@ class TestMideaDCDevice:
         assert self.device.attributes[DeviceAttributes.program] == "fiber"
         assert self.device.attributes[DeviceAttributes.intensity] == 3
         assert self.device.attributes[DeviceAttributes.dryness_level] == 4
-        assert self.device.attributes[DeviceAttributes.dry_temperature] == 4
+        assert self.device.attributes[DeviceAttributes.dry_temperature] == 5
         assert self.device.attributes[DeviceAttributes.error_code] == 5
         assert self.device.attributes[DeviceAttributes.door_warn] == 6
         assert self.device.attributes[DeviceAttributes.ai_switch] == 7

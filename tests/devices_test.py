@@ -79,3 +79,22 @@ class TestDeviceSelector:
             manufacturer_code="0008",
         )
         assert isinstance(device, MideaX51Device)
+
+    def test_device_selector_cloud_only(self) -> None:
+        """cloud_only is forwarded to the device as the cloud-only run-mode flag."""
+        device = device_selector(
+            name="Test Device",
+            device_id=1,
+            device_type=DeviceType.AC,
+            ip_address="192.168.1.100",
+            port=6444,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V3,
+            model="test_model",
+            subtype=1,
+            customize="",
+            cloud_only=True,
+        )
+        assert isinstance(device, MideaACDevice)
+        assert device._cloud_only is True

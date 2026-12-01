@@ -230,6 +230,13 @@ class MideaCLI:
                 if _cloud is not None
                 else None
             )
+            # Cloud-only run mode (setattr --cloud-control): drive the device
+            # over the cloud factory with no LAN socket. Only meaningful when a
+            # cloud factory is installed (user logged in).
+            cloud_only = (
+                getattr(self.namespace, "cloud_control", False)
+                and cloud_send_factory is not None
+            )
             for key in keys.values():
                 dev = device_selector(
                     name=device["device_id"],
@@ -251,9 +258,18 @@ class MideaCLI:
                     cloud_name=getattr(self.namespace, "cloud_name", None),
                     cert_bundle=cert_bundle,
                     cloud_send_factory=cloud_send_factory,
+                    cloud_only=cloud_only,
                 )
-                _LOGGER.debug("Opening socket for device.")
-                if await dev.connect():
+                if cloud_only:
+                    # No LAN socket: refresh_status(True) below probes the
+                    # protocol over the cloud (build_send routes there because
+                    # _reader is None and we are on the event loop).
+                    _LOGGER.debug("Probing device over cloud (no socket).")
+                    connected = True
+                else:
+                    _LOGGER.debug("Opening socket for device.")
+                    connected = await dev.connect()
+                if connected:
                     success = False
                     try:
                         # connect() already authenticates V3 devices, so there
@@ -711,30 +727,44 @@ class MideaCLI:
     async def set_attribute(self) -> None:
         """Set attribute for device."""
         device_list = await self.discover()
+        cloud_only = getattr(self.namespace, "cloud_control", False)
         try:
             if len(device_list) != 1:
                 return
 
+            device = device_list[0]
+            if cloud_only:
+                # Start the service task so the device captures this event loop
+                # (open() records self._loop). The off-loop set below then
+                # marshals its cloud send back onto that loop via
+                # run_coroutine_threadsafe; a LAN device instead has its socket
+                # already open from discover()'s connect().
+                await device.open()
             _LOGGER.info(
                 "Setting attribute %s for %s [%s]",
                 self.namespace.attribute,
-                device_list[0].device_id,
-                device_list[0].device_type,
+                device.device_id,
+                device.device_type,
             )
             # set_attribute is synchronous; run it off the event loop so the
             # cloud coro factory can bridge back via run_coroutine_threadsafe
             # without occupying the loop thread (which would deadlock).
             await asyncio.to_thread(
-                device_list[0].set_attribute,
+                device.set_attribute,
                 self.namespace.attribute,
                 self._cast_attr_value(),
             )
             await asyncio.sleep(2)
-            await device_list[0].refresh_status(True)
-            _LOGGER.info("New device status:\n%s", device_list[0].attributes)
+            await device.refresh_status(True)
+            _LOGGER.info("New device status:\n%s", device.attributes)
         finally:
             for dev in device_list:
-                dev.close_socket()
+                if cloud_only:
+                    # close() cancels the cloud supervisor started by open();
+                    # it also closes the (absent) socket.
+                    await dev.close()
+                else:
+                    dev.close_socket()
 
     def _cast_attr_value(self) -> int | bool | str:
         if self.namespace.attr_type == "bool":
@@ -974,6 +1004,15 @@ def main() -> NoReturn:
         type=str,
         default="int",
         choices=["bool", "int", "str"],
+    )
+    attribute_parser.add_argument(
+        "--cloud-control",
+        help=(
+            "Drive the device entirely over the Midea cloud (no LAN socket). "
+            "Requires a logged-in account; use for udp_version>=4 'TLS' "
+            "devices whose LAN data channel never answers."
+        ),
+        action="store_true",
     )
     attribute_parser.set_defaults(func=cli.set_attribute)
 

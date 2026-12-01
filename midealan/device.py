@@ -964,10 +964,11 @@ class MideaDevice:
                 # executor thread must not block on the cloud round-trip, and a
                 # set expects no synchronous reply (state refreshes on the next
                 # periodic poll), so no _cloud_reply_future is created. A device
-                # that is not cloud-only, or one with no captured loop, has
-                # nowhere to run the coroutine, so reject the send explicitly
-                # rather than drop it.
-                if self._cloud_only and self._loop is not None:
+                # that is not cloud-only, has no captured loop, or has already
+                # been closed (_is_run is False, e.g. a late set after close())
+                # has nowhere to run the coroutine, so reject the send
+                # explicitly rather than drop it.
+                if self._cloud_only and self._is_run and self._loop is not None:
                     # Snapshot the generation under the same lock close_socket
                     # bumps it in, so a reply landing after a reset is dropped.
                     with self._stream_state_lock:
@@ -984,7 +985,8 @@ class MideaDevice:
                     return
                 _LOGGER.debug(
                     "[%s] cloud send requested off the event loop with no "
-                    "socket on a non-cloud-only device; rejecting",
+                    "usable cloud loop (not cloud-only, already closed, or no "
+                    "captured loop); rejecting",
                     self._device_id,
                 )
                 raise SocketException
@@ -2227,6 +2229,13 @@ class MideaDevice:
                 await self.refresh_status(check_protocol=True)
             except (NoSupportedProtocol, TimeoutError, SocketException, OSError):
                 self.close_socket()
+                # With no socket, close_socket() cannot flip availability, so a
+                # cloud outage during the (re-)probe would otherwise leave the
+                # device "available" forever. Re-derive it from reply freshness
+                # each failed attempt: once replies go stale past the limit the
+                # device is marked unavailable (gated and dedup'd, and a no-op
+                # while refresh is disabled).
+                self._update_cloud_availability()
                 connection_retries += 1
                 sleep_time = min(
                     5 * (2 ** (connection_retries - 1)),

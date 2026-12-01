@@ -1286,6 +1286,7 @@ class TestMideaDevice:
         factory = MagicMock()
         self.device.set_cloud_send_factory(factory)
         self.device.set_cloud_only()
+        self.device._is_run = True  # open() is running; a late set is accepted
         loop = MagicMock()
         self.device._loop = loop
         self.device._cloud_send_generation = 7
@@ -1316,12 +1317,38 @@ class TestMideaDevice:
         factory = MagicMock()
         self.device.set_cloud_send_factory(factory)
         self.device.set_cloud_only()
+        self.device._is_run = True  # running, so only the missing loop rejects
         self.device._loop = None
         with (
             patch("midealan.device._running_loop", return_value=None),
             pytest.raises(SocketException),
         ):
             self.device.build_send(cmd)
+        factory.assert_not_called()
+
+    def test_build_send_cloud_off_loop_cloud_only_closed_raises(self) -> None:
+        """Cloud-only but already closed (_is_run False): the off-loop set is rejected.
+
+        After close() the captured loop is still set but the device is no longer
+        running, so a late set_attribute from an executor thread must not be
+        marshalled onto a stopping loop -- build_send raises instead.
+        """
+        cmd = MagicMock()
+        cmd.serialize.return_value = bytearray([0xAA, 0x0C])
+        factory = MagicMock()
+        self.device.set_cloud_send_factory(factory)
+        self.device.set_cloud_only()
+        self.device._loop = MagicMock()  # open() captured a loop...
+        self.device._is_run = False  # ...but close() already stopped the device
+        with (
+            patch("midealan.device._running_loop", return_value=None),
+            patch(
+                "midealan.device.asyncio.run_coroutine_threadsafe",
+            ) as marshal_mock,
+            pytest.raises(SocketException),
+        ):
+            self.device.build_send(cmd)
+        marshal_mock.assert_not_called()
         factory.assert_not_called()
 
     @pytest.mark.asyncio
@@ -1641,6 +1668,38 @@ class TestMideaDevice:
         # Re-armed once after the failure; first backoff = 5 s, slept as 5x1 s.
         close_mock.assert_called_once_with()
         assert sleeps == [1, 1, 1, 1, 1]
+
+    @pytest.mark.asyncio
+    async def test_cloud_probe_protocol_marks_unavailable_when_stale(self) -> None:
+        """A cloud outage during the (re-)probe flips availability on reply age.
+
+        With no socket, close_socket() cannot change availability, so the probe
+        re-derives it from reply freshness each failed attempt: a device that was
+        available stays unavailable once its last reply ages past the limit,
+        instead of being reported available through the whole outage.
+        """
+        self.device._is_run = True
+        self.device._available = True  # was up before the outage
+        self.device._last_cloud_reply = 0.0  # ...but no recent reply -> stale
+        self.device._refresh_interval = 30
+        attempts = 0
+
+        async def flaky(*, check_protocol: bool) -> None:
+            nonlocal attempts
+            assert check_protocol is True
+            attempts += 1
+            if attempts == 1:
+                raise NoSupportedProtocol
+
+        with (
+            patch.object(self.device, "refresh_status", side_effect=flaky),
+            patch.object(self.device, "close_socket"),
+            patch("midealan.device.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            result = await self.device._cloud_probe_protocol()
+        assert result is True
+        # The failed attempt re-derived availability from the stale reply age.
+        assert self.device._available is False
 
     @pytest.mark.asyncio
     async def test_cloud_probe_protocol_aborts_on_close(self) -> None:

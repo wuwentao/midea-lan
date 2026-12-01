@@ -7,6 +7,7 @@ import subprocess
 import sys
 import warnings
 from argparse import Namespace
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -20,7 +21,7 @@ from midealan.cli import (
     get_config_file_path,
     main,
 )
-from midealan.cloud import MideaAirCloud, SmartHomeCloud
+from midealan.cloud import SmartHomeCloud
 from midealan.const import ProtocolVersion
 from midealan.device import AuthException, NoSupportedProtocol
 from midealan.discover import _extract_mac
@@ -41,6 +42,8 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             message=bytes.fromhex("00a1a2ac0f2a0000"),
             device_type=bytearray(),
             device_sn="",
+            device_model=None,
+            device_subtype=None,
             user=False,
             debug=True,
             get_sn=False,
@@ -67,7 +70,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         # test default cloud
         self.namespace.cloud_name = None
         cloud = await self.cli._get_cloud()
-        assert isinstance(cloud, MideaAirCloud)
+        assert isinstance(cloud, SmartHomeCloud)
         assert cloud._session == mock_session_instance
 
     async def test_get_keys(self) -> None:
@@ -375,6 +378,72 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             assert await self.cli.discover() == []
         device_selector_mock.assert_not_called()
 
+    async def test_discover_installs_cloud_sender(self) -> None:
+        """A logged-in discover installs a cloud coro factory per device."""
+        mock_device = {
+            "device_id": 1,
+            "protocol": ProtocolVersion.V3,
+            "type": 0xAC,
+            "ip_address": "192.168.0.2",
+            "port": 6444,
+            "model": "AC123000",
+            "device_subtype": 44204,
+            "manufacturer_code": 0,
+            "sn": "0000AC12300000001234567890ABCDEF",
+            "mac": "1234567890AB",
+        }
+        mock_cloud_instance = AsyncMock()
+        mock_cloud_instance.get_cloud_keys.return_value = {
+            0: {"token": "token", "key": "key"},
+        }
+        mock_cloud_instance.get_default_keys.return_value = {}
+        mock_device_instance = MagicMock()
+        mock_device_instance.connect = AsyncMock(return_value=True)
+        mock_device_instance.refresh_status = AsyncMock()
+        with (
+            patch("midealan.cli.discover", return_value={1: mock_device}),
+            patch.object(self.cli, "_get_cloud", return_value=mock_cloud_instance),
+            patch(
+                "midealan.cli.device_selector",
+                return_value=mock_device_instance,
+            ) as device_selector_mock,
+        ):
+            await self.cli.discover()
+        # Login succeeds, so discover() passes a coroutine factory bound to
+        # this appliance into device_selector for the LAN-unavailable case.
+        factory = device_selector_mock.call_args.kwargs["cloud_send_factory"]
+        assert factory is not None
+        assert callable(factory)
+
+    async def test_discover_without_cloud_has_no_sender(self) -> None:
+        """Without a logged-in cloud no transparent-control sender is installed."""
+        tls_device = {
+            "device_id": 3,
+            "protocol": ProtocolVersion.V3,
+            "type": 0xE3,
+            "ip_address": "192.168.0.3",
+            "port": 6444,
+            "model": "",
+            "sn": "",
+            "mac": "1234567890AB",
+            "sn_encrypted": True,
+        }
+        mock_device_instance = MagicMock()
+        mock_device_instance.connect = AsyncMock(return_value=True)
+        mock_device_instance.refresh_status = AsyncMock()
+        with (
+            patch("midealan.cli.discover", return_value={3: tls_device}),
+            patch(
+                "midealan.cli.device_selector",
+                return_value=mock_device_instance,
+            ) as device_selector_mock,
+            # _get_cert_bundle is mocked, so the real one never runs and
+            # self._cloud stays None -- no sender should be built.
+            patch.object(self.cli, "_get_cert_bundle", return_value=object()),
+        ):
+            await self.cli.discover()
+        assert device_selector_mock.call_args.kwargs["cloud_send_factory"] is None
+
     def test_message(self) -> None:
         """Test message."""
         mock_device_instance = MagicMock()
@@ -433,6 +502,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             "ip_address": "192.168.0.2",
             "port": 6444,
             "model": "ABCD1234",
+            "device_subtype": 44204,
             "sn": "0000AC000ABCD1234000000000000000",
         }
         # An AC serial number: the type byte at sn[4:6] is "00", so the type
@@ -488,7 +558,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
                 str(Path()),
                 mock_device["type"],
                 mock_device["sn"],
-                mock_device["model"],
+                mock_device["device_subtype"],
                 "0000",
             )
             mock_cloud_instance.download_lua.reset_mock()
@@ -499,7 +569,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             )
             mock_cloud_instance.download_plugin.reset_mock()
 
-            # download lua with SN: type and model resolved from the cloud list
+            # download lua with SN: type/subtype resolved from the cloud list
             # (the AC serial's sn[4:6] is "00", so the cloud value fixes it)
             self.namespace.host = None
             self.namespace.device_sn = cloud_sn
@@ -508,7 +578,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
                 str(Path()),
                 cloud_appliance["type"],
                 cloud_sn,
-                cloud_appliance["model"],
+                cloud_appliance["model_number"],
                 cloud_appliance["manufacturer_code"],
             )
             mock_cloud_instance.download_lua.reset_mock()
@@ -520,8 +590,8 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             mock_cloud_instance.download_plugin.reset_mock()
 
             # download lua with SN and explicit device_type override: the legacy
-            # path, which uses the argument and derives the model from the SN
-            # without consulting the cloud account.
+            # path, which uses the argument without consulting the cloud
+            # account. No subtype was supplied in this case.
             self.namespace.device_sn = cloud_sn
             self.namespace.device_type = bytes.fromhex("AC")
             await self.cli.download()
@@ -529,14 +599,14 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
                 str(Path()),
                 0xAC,
                 cloud_sn,
-                cloud_sn[9:17],
+                None,
                 "0000",
             )
             mock_cloud_instance.download_lua.reset_mock()
             self.namespace.device_type = bytearray()
 
             # SN not on the account and no device_type: legacy fallback derives
-            # the type from sn[4:6] (0xFF here) and the model from sn[9:17].
+            # the type from sn[4:6] (0xFF here). No subtype is available.
             unknown_sn = "0000FF00UNKNOWN00000000000000000"
             self.namespace.device_sn = unknown_sn
             await self.cli.download()
@@ -544,7 +614,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
                 str(Path()),
                 0xFF,
                 unknown_sn,
-                unknown_sn[9:17],
+                None,
                 "0000",
             )
             mock_cloud_instance.download_lua.reset_mock()
@@ -557,7 +627,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
                 str(Path()),
                 0xB0,
                 unknown_sn,
-                unknown_sn[9:17],
+                None,
                 "0000",
             )
             mock_cloud_instance.download_lua.reset_mock()
@@ -571,7 +641,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
                 str(Path()),
                 0,
                 invalid_hex_sn,
-                invalid_hex_sn[9:17],
+                None,
                 "0000",
             )
             mock_cloud_instance.download_lua.reset_mock()
@@ -584,7 +654,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
                 str(Path()),
                 0,
                 short_sn,
-                short_sn[9:17],
+                None,
                 "0000",
             )
             mock_cloud_instance.download_lua.reset_mock()
@@ -597,7 +667,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
                 str(Path()),
                 cloud_appliance["type"],
                 cloud_sn,
-                cloud_appliance["model"],
+                cloud_appliance["model_number"],
                 cloud_appliance["manufacturer_code"],
             )
             mock_cloud_instance.download_lua.reset_mock()
@@ -632,6 +702,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             "type": 0xAC,
             "sn": cloud_sn,
             "model": "KFR-72L",
+            "model_number": 44204,
             "manufacturer_code": "1234",
         }
         other_appliance = {**cloud_appliance, "type": 0xDB}
@@ -662,7 +733,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
                 str(Path()),
                 0xAC,
                 cloud_sn,
-                cloud_appliance["model"],
+                cloud_appliance["model_number"],
                 cloud_appliance["manufacturer_code"],
             )
             mock_cloud_instance.download_lua.reset_mock()
@@ -674,7 +745,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
                 str(Path()),
                 0xAC,
                 cloud_sn,
-                cloud_appliance["model"],
+                cloud_appliance["model_number"],
                 cloud_appliance["manufacturer_code"],
             )
             mock_cloud_instance.download_lua.reset_mock()
@@ -684,7 +755,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             await self.cli.download()
             mock_cloud_instance.download_lua.assert_not_called()
 
-            # id absent and ambiguous type match: stop and ask for --device-sn
+            # id absent and ambiguous type match: stop and ask for --sn
             mock_cloud_instance.list_appliances.return_value = {
                 7: cloud_appliance,
                 8: {**cloud_appliance, "sn": "00000051222270043261305102939999"},
@@ -700,11 +771,77 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             with self.assertLogs("cli", level="ERROR") as logs:
                 await self.cli.download()
             assert any(
-                "--cloud-name" in line and "--username" in line for line in logs.output
+                "--cloud" in line and "--username" in line for line in logs.output
             )
             mock_cloud_instance.list_appliances.assert_not_called()
             mock_cloud_instance.download_lua.assert_not_called()
             self.namespace.username = "user"
+
+    async def test_download_without_complete_serial(self) -> None:
+        """Type plus model/subtype downloads without exposing a real SN."""
+        self.namespace.host = None
+        self.namespace.device_sn = None
+        self.namespace.device_type = bytes.fromhex("AC")
+        self.namespace.device_model = "22013279"
+        self.namespace.device_subtype = "8"
+        mock_cloud = AsyncMock()
+        mock_cloud.login.return_value = True
+
+        with patch.object(self.cli, "_get_cloud", return_value=mock_cloud):
+            await self.cli.download()
+
+            synthetic_sn = "0000AC00022013279" + "0" * 15
+            assert len(synthetic_sn) == 32
+            mock_cloud.download_lua.assert_awaited_once_with(
+                str(Path()),
+                0xAC,
+                synthetic_sn,
+                "8",
+                "0000",
+            )
+            mock_cloud.download_plugin.assert_awaited_once_with(
+                str(Path()),
+                0xAC,
+                synthetic_sn,
+            )
+
+            # Subtype-only lookup can select subtype/common lua, but cannot
+            # identify an exact plugin because plugin matching uses SN8.
+            mock_cloud.reset_mock()
+            mock_cloud.login.return_value = True
+            self.namespace.device_model = None
+            with self.assertLogs("cli", level="WARNING") as logs:
+                await self.cli.download()
+            zero_model_sn = "0000AC00000000000" + "0" * 15
+            mock_cloud.download_lua.assert_awaited_once_with(
+                str(Path()),
+                0xAC,
+                zero_model_sn,
+                "8",
+                "0000",
+            )
+            mock_cloud.download_plugin.assert_not_awaited()
+            assert any("exact plugin" in line for line in logs.output)
+
+            # A model/subtype without a device type is not enough to form the
+            # cloud lookup identity.
+            mock_cloud.reset_mock()
+            mock_cloud.login.return_value = True
+            self.namespace.device_type = bytearray()
+            self.namespace.device_model = "22013279"
+            with self.assertLogs("cli", level="ERROR") as logs:
+                await self.cli.download()
+            mock_cloud.download_lua.assert_not_awaited()
+            assert any("--type is required" in line for line in logs.output)
+
+            # Reject marketing model names and truncated SN8 values instead of
+            # silently shifting the synthetic serial offsets.
+            self.namespace.device_type = bytes.fromhex("AC")
+            self.namespace.device_model = "KFR-72L"
+            with self.assertLogs("cli", level="ERROR") as logs:
+                await self.cli.download()
+            mock_cloud.download_lua.assert_not_awaited()
+            assert any("8-character" in line for line in logs.output)
 
     async def test_download_not_supported(self) -> None:
         """Download on a cloud without lua/plugin support is handled cleanly."""
@@ -790,14 +927,14 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             str(Path()),
             appliances[1]["type"],
             appliances[1]["sn"],
-            appliances[1]["model"],
+            None,
             appliances[1]["manufacturer_code"],
         )
         assert mock_cloud_instance.download_lua.await_args_list[2].args == (
             str(Path()),
             appliances[3]["type"],
             appliances[3]["sn"],
-            appliances[3]["model"],
+            None,
             appliances[3]["manufacturer_code"],
         )
         assert mock_cloud_instance.download_plugin.await_args_list[0].args == (
@@ -1059,6 +1196,100 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
 
         assert exit_code == 0
         mock_run.assert_called_once()
+
+    def test_download_identity_argument_aliases(self) -> None:
+        """Short options and compatibility aliases populate the same fields."""
+        argument_sets = [
+            [
+                "--cloud",
+                "SmartHome",
+                "--sn",
+                "SERIAL",
+                "--type",
+                "AC",
+                "--model",
+                "22013279",
+                "--subtype",
+                "8",
+            ],
+            [
+                "--cloud-name",
+                "SmartHome",
+                "--device-sn",
+                "SERIAL",
+                "--device-type",
+                "AC",
+                "--device-model",
+                "22013279",
+                "--device-subtype",
+                "8",
+            ],
+            [
+                "--cloud-name",
+                "SmartHome",
+                "--device-sn",
+                "SERIAL",
+                "--device-type",
+                "AC",
+                "--device-model",
+                "22013279",
+                "--model-number",
+                "8",
+            ],
+        ]
+        for identity_args in argument_sets:
+            with (
+                self.subTest(identity_args=identity_args),
+                TemporaryDirectory() as tmpdir,
+            ):
+                config_file = Path(tmpdir) / "missing.json"
+                exit_code: int | str | None = None
+                with (
+                    patch.object(sys, "argv", ["midealan", "download", *identity_args]),
+                    patch(
+                        "midealan.cli.get_config_file_path",
+                        return_value=config_file,
+                    ),
+                    patch.object(MideaCLI, "run") as mock_run,
+                ):
+                    try:
+                        main()
+                    except SystemExit as exc:
+                        exit_code = exc.code
+
+                assert exit_code == 0
+                namespace = mock_run.call_args.args[0]
+                assert namespace.device_sn == "SERIAL"
+                assert namespace.device_type == bytes.fromhex("AC")
+                assert namespace.device_model == "22013279"
+                assert namespace.device_subtype == "8"
+                assert namespace.cloud_name == "SmartHome"
+
+    def test_download_help_shows_only_short_identity_options(self) -> None:
+        """Help recommends concise options while compatibility aliases stay hidden."""
+        exit_code: int | str | None = None
+        with (
+            patch.object(sys, "argv", ["midealan", "download", "--help"]),
+            patch("sys.stdout", new_callable=StringIO) as stdout,
+        ):
+            try:
+                main()
+            except SystemExit as exc:
+                exit_code = exc.code
+
+        assert exit_code == 0
+        help_text = stdout.getvalue()
+        for option in ("--cloud", "--sn", "--type", "--model", "--subtype"):
+            assert option in help_text
+        for alias in (
+            "--cloud-name",
+            "--device-sn",
+            "--device-type",
+            "--device-model",
+            "--device-subtype",
+            "--model-number",
+        ):
+            assert alias not in help_text
 
     def test_main_module_entry(self) -> None:
         """Test the __main__ guard when running the module as a script."""

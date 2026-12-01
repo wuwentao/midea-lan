@@ -30,6 +30,19 @@ from .tls import CertBundle, build_csr, generate_ec_keypair
 
 SN8_MIN_SERIAL_LENGTH = 17
 
+
+def _normalize_model_number(value: object) -> int | str:
+    """Keep numeric model numbers numeric and preserve model identifiers."""
+    if value is None or value == "":
+        return 0
+    try:
+        return int(cast("int | float | str", value))
+    except ValueError:
+        return value if isinstance(value, str) else 0
+    except TypeError:
+        return 0
+
+
 # udp_version>=4 "TLS" appliances replace the per-device LAN token/key with an
 # application certificate the official app provisions from the Midea cloud: it
 # fetches a keyId + AP private key, generates an EC key pair and a PKCS#10 CSR,
@@ -74,6 +87,27 @@ DAY_REPORT_TIMEOUT = ClientTimeout(20)
 # Codes the gateway answers when the access token is missing, rejected or not a
 # user token; callers log in again instead of retrying the same token.
 AUTH_ERROR_CODES = frozenset({40001, 40002, 44001})
+# Authentication request and response bodies contain account identifiers,
+# password material, access tokens, or session identifiers. Log only that the
+# exchange completed, including in cloud-specific request overrides.
+SENSITIVE_AUTH_ENDPOINTS = frozenset(
+    {"/v1/user/login/id/get", "/v1/user/login", "/mj/user/login"},
+)
+
+# udp_version>=4 "TLS" appliances (and many newer devices) are controlled by the
+# official app over the cloud rather than the LAN: it posts the same plaintext
+# appliance frame the LAN path would send to the per-cloud proxy alias below,
+# AES-encrypted under the login session key. The documented app behavior is the
+# weex luaControl/luaQuery ``mode:0`` = "prefer LAN, else WAN transparent": the
+# frame is identical, only the transport differs, so one primitive serves both
+# query and control for every device type.
+TRANSPARENT_SEND_ALIAS = "/v1/appliance/transparent/send"
+# The cloud ``order``/``reply`` wrap each frame as a comma-joined list of SIGNED
+# decimal bytes (Java ``byte``: -128..127) encoded UTF-8, then AES. These bounds
+# name that signed-byte range for the (de)serialization helpers below.
+SIGNED_BYTE_MIN = -128
+SIGNED_BYTE_MAX = 127
+SIGNED_BYTE_MODULUS = 256
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -92,6 +126,9 @@ SUPPORTED_CLOUDS: dict[str, Any] = {
         "api_url": "https://mp-prod.smartmidea.net/mas/v5/app/proxy?alias=",
     },
     "SmartHome": {
+        # The preset account works on both overseas backends. Prefer SmartHome
+        # because it supports regional routing, model-specific Lua, and plugins.
+        "default": True,
         "class_name": "SmartHomeCloud",
         "app_id": "1010",
         "app_key": "ac21b9f9cbfe4ca5a88562ef25e2b768",
@@ -108,7 +145,6 @@ SUPPORTED_CLOUDS: dict[str, Any] = {
         "api_url": "https://mapp.appsmb.com",  # codespell:ignore
     },
     "NetHome Plus": {
-        "default": True,
         "class_name": "MideaAirCloud",
         "app_id": "1017",
         "app_key": "3742e9e5842d4ad59c2db887e12449f9",
@@ -322,6 +358,38 @@ def _parse_token_list(
     return result
 
 
+def bytes_to_dec_string(data: bytes) -> bytes:
+    """Encode an appliance frame as the cloud ``order`` plaintext.
+
+    Each byte is rendered as a SIGNED decimal (Java ``byte``: -128..127),
+    comma-joined and UTF-8 encoded -- the exact plaintext the cloud expects
+    before AES, mirroring the app's ``bytesToDecString``. The result is returned
+    as ``bytes`` so it is fed to :meth:`CloudSecurity.aes_encrypt` as-is (a
+    ``str`` there would be hex-decoded instead).
+    """
+    return ",".join(
+        str(b - SIGNED_BYTE_MODULUS if b > SIGNED_BYTE_MAX else b) for b in data
+    ).encode("utf-8")
+
+
+def dec_string_to_bytes(dec_string: str) -> bytes:
+    """Decode a cloud ``reply`` plaintext back into an appliance frame.
+
+    Inverse of :func:`bytes_to_dec_string`: the decrypted reply is a comma-joined
+    list of signed decimals; parse each, clamp to the signed-byte range and mask
+    to an unsigned byte (mirrors the app's ``decStringToBytes``). An empty string
+    yields an empty frame.
+    """
+    if not dec_string:
+        return b""
+    result = bytearray()
+    for value in dec_string.split(","):
+        number = int(value.strip())
+        number = max(SIGNED_BYTE_MIN, min(SIGNED_BYTE_MAX, number))
+        result.append(number & (SIGNED_BYTE_MODULUS - 1))
+    return bytes(result)
+
+
 class MideaCloud:
     """Midea Cloud."""
 
@@ -393,12 +461,16 @@ class MideaCloud:
                         timeout=ClientTimeout(10),
                     )
                     raw = await r.read()
-                    _LOGGER.debug(
-                        "Midea cloud API url: %s, \n data: %s, \n response: %s",
-                        url,
-                        _redact_data(str(data)),
-                        _redact_data(str(raw)),
-                    )
+                    if endpoint in SENSITIVE_AUTH_ENDPOINTS:
+                        # Login replies contain identifiers and session credentials.
+                        _LOGGER.debug("Midea cloud authentication response received")
+                    else:
+                        _LOGGER.debug(
+                            "Midea cloud API url: %s, \n data: %s, \n response: %s",
+                            url,
+                            _redact_data(str(data)),
+                            _redact_data(str(raw)),
+                        )
                     response = json.loads(raw)
                     break
             except (TimeoutError, ClientConnectionError, json.JSONDecodeError) as e:
@@ -657,24 +729,38 @@ class MideaCloud:
             or answered with an error.
 
         """
+        data = await self.request_signed_proxy(
+            DAY_REPORT_ALIAS,
+            {"msg": DAY_REPORT_MESSAGE, "params": {"applianceId": str(appliance_id)}},
+        )
+        error_code = data.get("code")
+        if error_code is not None:
+            raise _day_report_error(error_code, data.get("msg", ""))
+        if str(data.get("retCode")) != "0":
+            raise _day_report_error(0, data.get("desc", data.get("retCode")))
+        result = data.get("result")
+        return result if isinstance(result, dict) else None
+
+    async def request_signed_proxy(
+        self,
+        alias: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Send a signed request using the current user access token."""
         if not self._access_token:
             msg = "No Midea cloud access token"
             raise CloudAuthError(msg)
         if "alias=" not in self._api_url:
-            msg = f"Cloud {self._api_url} does not provide usage reports"
+            msg = "Midea cloud does not provide a signed proxy"
             raise CloudError(msg)
-        url = f"{self._api_url}{DAY_REPORT_ALIAS}"
-        payload = {
-            "msg": DAY_REPORT_MESSAGE,
-            "params": {"applianceId": str(appliance_id)},
-        }
+        url = f"{self._api_url}{alias}"
         # The proxy validates the same request signature as the rest of the cloud
         # API; without these headers it answers 44001 "sign is empty".
         random = str(int(time.time()))
         dump_data = json.dumps(payload)
         sign = self._security.sign("", dump_data, random)
         if sign is None:
-            msg = f"Cloud {self._api_url} cannot sign usage report requests"
+            msg = "Midea cloud cannot sign the proxy request"
             raise CloudError(msg)
         headers = {
             "content-type": "application/json; charset=utf-8",
@@ -694,19 +780,74 @@ class MideaCloud:
                     allow_redirects=False,
                 )
                 data: Any = await response.json(content_type=None)
-        except (ClientError, TimeoutError, ValueError) as err:
-            msg = f"Midea cloud usage report request failed: {err}"
-            raise CloudError(msg) from err
+        except (ClientError, TimeoutError, ValueError):
+            msg = "Midea cloud proxy request failed"
+            raise CloudError(msg) from None
         if not isinstance(data, dict):
-            msg = f"Unexpected Midea cloud usage report response: {type(data).__name__}"
+            msg = "Unexpected Midea cloud proxy response"
             raise CloudError(msg)
-        error_code = data.get("code")
-        if error_code is not None:
-            raise _day_report_error(error_code, data.get("msg", ""))
-        if str(data.get("retCode")) != "0":
-            raise _day_report_error(0, data.get("desc", data.get("retCode")))
-        result = data.get("result")
-        return result if isinstance(result, dict) else None
+        return data
+
+    async def send_transparent(
+        self,
+        appliance_code: int | str,
+        data: bytes,
+    ) -> bytes | None:
+        """Send one appliance frame to the device through the cloud.
+
+        ``data`` is the same plaintext ``0xAA`` application frame the LAN path
+        builds (``MessageRequest.serialize()``) -- for a query or a control set
+        alike. It is encoded with :func:`bytes_to_dec_string` and AES-encrypted
+        under the login session key to form the ``order``, then posted to
+        :data:`TRANSPARENT_SEND_ALIAS`. The session key auto-selects ECB (Meiju
+        inland) or CBC (MSmart/overseas) -- the same key path that already
+        decrypts each appliance ``sn`` in ``list_appliances``.
+
+        Returns
+        -------
+        bytes | None
+            The decoded appliance response frame when the cloud returned one
+            synchronously, otherwise None. A None reply means the command was
+            accepted but no synchronous answer arrived (e.g. the device is
+            offline, or the reply is delivered asynchronously -- the cloud
+            answers business code 1306), which ``_api_request`` collapses to
+            None; it is not an error for a best-effort send.
+
+        Raises
+        ------
+        CloudAuthError
+            If no access token is available.
+        CloudError
+            If the cloud does not expose the transparent proxy alias.
+
+        """
+        if not self._access_token:
+            msg = "No Midea cloud access token"
+            raise CloudAuthError(msg)
+        if "alias=" not in self._api_url:
+            msg = f"Cloud {self._api_url} does not support transparent control"
+            raise CloudError(msg)
+        order = self._security.aes_encrypt(bytes_to_dec_string(data)).hex()
+        # Seed the per-cloud general fields first (like every other business
+        # method), then add the transparent-send fields. Meiju's general data is
+        # empty so its body is unchanged, while MSmart/SmartHome bodies gain the
+        # clientType/appId/deviceId fields that cloud expects alongside the order.
+        body = self._make_general_data()
+        body.update(
+            {
+                "applianceCode": str(appliance_code),
+                "order": order,
+                "timestamp": "true",
+                "isFull": "false",
+            },
+        )
+        response = await self._api_request(
+            endpoint=TRANSPARENT_SEND_ALIAS,
+            data=body,
+        )
+        if response and (reply := response.get("reply")):
+            return dec_string_to_bytes(self._security.aes_decrypt(reply))
+        return None
 
     @staticmethod
     def _get_lua_download_metadata(
@@ -730,7 +871,7 @@ class MideaCloud:
         path: str,
         device_type: int,
         sn: str,
-        model_number: str | None = None,
+        model_number: int | str | None = None,
         manufacturer_code: str = "0000",
     ) -> str | None:
         """Download lua integration."""
@@ -902,10 +1043,9 @@ class MeijuCloud(MideaCloud):
             for home in response.get("homeList") or []:
                 for room in home.get("roomList") or []:
                     for appliance in room.get("applianceList"):
-                        try:
-                            model_number = int(appliance.get("modelNumber", 0))
-                        except (ValueError, TypeError):
-                            model_number = 0
+                        model_number = _normalize_model_number(
+                            appliance.get("modelNumber"),
+                        )
                         device_info = {
                             "name": appliance.get("name"),
                             "type": int(appliance.get("type"), 16),
@@ -958,10 +1098,7 @@ class MeijuCloud(MideaCloud):
             endpoint="/v1/appliance/info/get",
             data=data,
         ):
-            try:
-                model_number = int(response.get("modelNumber", 0))
-            except (ValueError, TypeError):
-                model_number = 0
+            model_number = _normalize_model_number(response.get("modelNumber"))
             model_type = response.get("type")
             device_info = {
                 "name": response.get("name"),
@@ -1008,7 +1145,7 @@ class MeijuCloud(MideaCloud):
         path: str,
         device_type: int,
         sn: str,
-        model_number: str | None = None,  # noqa: ARG002
+        model_number: int | str | None = None,
         manufacturer_code: str = "0000",
     ) -> str | None:
         """Download lua integration."""
@@ -1019,6 +1156,10 @@ class MeijuCloud(MideaCloud):
             "version": "0",
             "iotAppId": self._app_id,
         }
+        if model_number is not None:
+            # Official SDK name: modelNumber is the numeric deviceSubType,
+            # not the 8-character SN8/appModel embedded in applianceSn.
+            data["modelNumber"] = str(model_number)
         fnm = None
         if (
             response := await self._api_request(
@@ -1256,10 +1397,7 @@ class SmartHomeCloud(MideaCloud):
         ):
             appliances = {}
             for appliance in response["list"]:
-                try:
-                    model_number = int(appliance.get("modelNumber", 0))
-                except ValueError:
-                    model_number = 0
+                model_number = _normalize_model_number(appliance.get("modelNumber"))
                 device_info = {
                     "name": appliance.get("name"),
                     "type": int(appliance.get("type"), 16),
@@ -1286,7 +1424,7 @@ class SmartHomeCloud(MideaCloud):
         path: str,
         device_type: int,
         sn: str,
-        model_number: str | None = None,
+        model_number: int | str | None = None,
         manufacturer_code: str = "0000",
     ) -> str | None:
         """Download lua integration."""
@@ -1303,7 +1441,7 @@ class SmartHomeCloud(MideaCloud):
             },
         )
         if model_number is not None:
-            data["modelNumber"] = model_number
+            data["modelNumber"] = str(model_number)
         fnm = None
         if (
             response := await self._api_request(
@@ -1434,12 +1572,15 @@ class MideaAirCloud(MideaCloud):
                         timeout=ClientTimeout(10),
                     )
                     raw = await r.read()
-                    _LOGGER.debug(
-                        "Midea cloud API url: %s, \n data: %s, \n response: %s",
-                        url,
-                        _redact_data(str(data)),
-                        _redact_data(str(raw)),
-                    )
+                    if endpoint in SENSITIVE_AUTH_ENDPOINTS:
+                        _LOGGER.debug("Midea cloud authentication response received")
+                    else:
+                        _LOGGER.debug(
+                            "Midea cloud API url: %s, \n data: %s, \n response: %s",
+                            url,
+                            _redact_data(str(data)),
+                            _redact_data(str(raw)),
+                        )
                     response = json.loads(raw)
                     break
             except (TimeoutError, ClientConnectionError, json.JSONDecodeError) as e:
@@ -1511,10 +1652,7 @@ class MideaAirCloud(MideaCloud):
         ):
             appliances = {}
             for appliance in response["list"]:
-                try:
-                    model_number = int(appliance.get("modelNumber", 0))
-                except ValueError:
-                    model_number = 0
+                model_number = _normalize_model_number(appliance.get("modelNumber"))
                 device_info = {
                     "name": appliance.get("name"),
                     "type": int(appliance.get("type"), 16),
@@ -1616,7 +1754,7 @@ class MideaAirCloud(MideaCloud):
         path: str,
         device_type: int,
         sn: str,
-        model_number: str | None = None,  # noqa: ARG002
+        model_number: int | str | None = None,
         manufacturer_code: str = "0000",
     ) -> str | None:
         """Download lua integration.
@@ -1636,6 +1774,8 @@ class MideaAirCloud(MideaCloud):
                 "version": "0",
             },
         )
+        if model_number is not None:
+            data["modelNumber"] = str(model_number)
         for endpoint in (
             "/v1/appliance/protocol/lua/luaGetCbc",
             "/v1/appliance/protocol/lua/luaGet",
@@ -1812,10 +1952,7 @@ class ToshibaIOLife(MideaAirCloud):
             except (KeyError, TypeError, ValueError):
                 _LOGGER.debug("Skipping malformed appliance entry: %s", appliance)
                 continue
-            try:
-                model_number = int(appliance.get("modelNumber", 0))
-            except (TypeError, ValueError):
-                model_number = 0
+            model_number = _normalize_model_number(appliance.get("modelNumber"))
             sn = self._decrypt_sn(str(appliance.get("sn") or ""))
             sn8 = sn[9:17] if len(sn) > SN8_MIN_SERIAL_LENGTH else ""
             appliances[device_id] = {

@@ -22,6 +22,7 @@ from midealan.cloud import (
     CERT_PRIVATE_KEY_ALIAS_OEM,
     DEFAULT_KEYS,
     SUPPORTED_CLOUDS,
+    TRANSPARENT_SEND_ALIAS,
     MeijuCloud,
     MideaAirCloud,
     MideaCloud,
@@ -29,13 +30,16 @@ from midealan.cloud import (
     ToshibaIOLife,
     TSmartLifeCloud,
     _mask_token,
+    _normalize_model_number,
     _redact_data,
+    bytes_to_dec_string,
+    dec_string_to_bytes,
     get_default_cloud,
     get_midea_cloud,
     get_preset_account_cloud,
 )
 from midealan.exceptions import CloudAuthError, CloudError, ElementMissing
-from midealan.security import ToshibaIOLifeSecurity
+from midealan.security import MeijuCloudSecurity, ToshibaIOLifeSecurity
 
 # ``CloudSecurity.get_udp_id(100, method)``. Hard-coded on purpose: deriving them
 # with the same helper the implementation calls would not catch a request that
@@ -54,6 +58,24 @@ _TOSHIBA_ENCRYPTED_SN = (
     "a433df71998b41d4dc354e9bdf78902a"
 )
 _TOSHIBA_EXPECTED_SN = "0008AC0000000000000000000000BEEF"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, 0),
+        ("", 0),
+        (10, 10),
+        (10.0, 10),
+        (True, 1),
+        ("10", 10),
+        ("RAS-X221DZ", "RAS-X221DZ"),
+        ([], 0),
+    ],
+)
+def test_normalize_model_number(value: object, expected: int | str) -> None:
+    """Numeric model numbers become integers and identifiers stay intact."""
+    assert _normalize_model_number(value) == expected
 
 
 def _token_requests(session: Mock) -> list[tuple[str, dict]]:
@@ -170,7 +192,7 @@ class CloudTest(IsolatedAsyncioTestCase):
     async def test_get_default_cloud(self) -> None:
         """Test get default cloud name."""
         default_cloud = get_default_cloud()
-        assert default_cloud == "NetHome Plus"
+        assert default_cloud == "SmartHome"
 
     async def test_get_default_cloud_missing(self) -> None:
         """Test get default cloud name without any default cloud."""
@@ -311,7 +333,7 @@ class CloudTest(IsolatedAsyncioTestCase):
         """Test get preset cloud account."""
         credentials = get_preset_account_cloud()
         assert credentials["password"] == "a0d6e30c94b15"
-        assert credentials["cloud_name"] == "NetHome Plus"
+        assert credentials["cloud_name"] == "SmartHome"
 
     async def test_midea_cloud_unimplemented(self) -> None:
         """Test unimplemented MideaCloud methods."""
@@ -675,7 +697,7 @@ class CloudTest(IsolatedAsyncioTestCase):
         assert appliance.get("type") == 0xAC
         assert appliance.get("sn") == ""
         assert appliance.get("sn8") == "00000000"
-        assert appliance.get("model_number") == 0
+        assert appliance.get("model_number") == "ss10"
         assert appliance.get("manufacturer_code") == "1234"
         assert appliance.get("model") == "00000000"
         assert not appliance.get("online")
@@ -723,7 +745,7 @@ class CloudTest(IsolatedAsyncioTestCase):
         assert device.get("type") == 0xAC
         assert device.get("sn") == ""
         assert device.get("sn8") == "00000000"
-        assert device.get("model_number") == 0
+        assert device.get("model_number") == "ss10"
         assert device.get("manufacturer_code") == "1234"
         assert device.get("model") == "00000000"
         assert not device.get("online")
@@ -830,6 +852,27 @@ class CloudTest(IsolatedAsyncioTestCase):
         with TemporaryDirectory() as tmpdir:
             result = await cloud.download_lua(tmpdir, 10, "00000000", "0xAC", "0010")
             assert result is None
+
+    async def test_meijucloud_download_lua_sends_subtype(self) -> None:
+        """Meiju sends deviceSubType through the SDK's modelNumber field."""
+        cloud = get_midea_cloud(
+            "美的美居",
+            session=Mock(),
+            account="account",
+            password="password",
+        )
+        with patch.object(
+            cloud,
+            "_api_request",
+            AsyncMock(return_value=None),
+        ) as api_request:
+            assert await cloud.download_lua("path", 0xAC, "0" * 32, 44204) is None
+
+        request = api_request.await_args
+        assert request is not None
+        request_data = request.kwargs["data"]
+        assert request_data["applianceType"] == "0xac"
+        assert request_data["modelNumber"] == "44204"
 
     async def test_meijucloud_download_plugin(self) -> None:
         """Test MeijuCloud download_plugin."""
@@ -1173,7 +1216,7 @@ class CloudTest(IsolatedAsyncioTestCase):
         assert appliance.get("type") == 0xAC
         assert appliance.get("sn") == ""
         assert appliance.get("sn8") == ""
-        assert appliance.get("model_number") == 0
+        assert appliance.get("model_number") == "ge"
         assert appliance.get("manufacturer_code") == "1234"
         assert appliance.get("model") == ""
         assert not appliance.get("online")
@@ -1460,6 +1503,42 @@ class CloudTest(IsolatedAsyncioTestCase):
         assert cloud is not None
         assert await cloud.login()
 
+    async def test_mideaaircloud_login_bodies_are_not_logged(self) -> None:
+        """Never log Midea Air account or session credentials at debug level."""
+        session = Mock()
+        response = Mock()
+        response.read = AsyncMock(
+            return_value=(
+                b'{"errorCode": 0, "result": {"accessToken": '
+                b'"private-access-token", "sessionId": "private-session"}}'
+            ),
+        )
+        session.request = AsyncMock(return_value=response)
+        cloud = get_midea_cloud(
+            "Midea Air",
+            session=session,
+            account="private-account",
+            password="private-password",
+        )
+        assert cloud is not None
+        with self.assertLogs("midealan.cloud", level="DEBUG") as logs:
+            await cloud._api_request(
+                endpoint="/v1/user/login",
+                data={
+                    "loginAccount": "private-account",
+                    "password": "private-password",
+                },
+            )
+        joined = "\n".join(logs.output)
+        assert "authentication response received" in joined
+        for secret in (
+            "private-account",
+            "private-password",
+            "private-access-token",
+            "private-session",
+        ):
+            assert secret not in joined
+
     async def test_mideaaircloud_login_api_request_none(self) -> None:
         """Test MideaAirCloud login failure when login response is missing."""
         session = Mock()
@@ -1703,6 +1782,25 @@ class CloudTest(IsolatedAsyncioTestCase):
         # The legacy attempt must not inherit the signed CBC request.
         assert "sign" not in seen_data[1]
 
+    async def test_mideaaircloud_download_lua_sends_subtype(self) -> None:
+        """Midea Air sends subtype to both current and fallback endpoints."""
+        cloud = get_midea_cloud(
+            "Midea Air",
+            session=Mock(),
+            account="account",
+            password="password",
+        )
+        with patch.object(
+            cloud,
+            "_api_request",
+            AsyncMock(return_value=None),
+        ) as api_request:
+            assert await cloud.download_lua("path", 0xDB, "0" * 32, 16695) is None
+
+        assert api_request.await_count == 2
+        for request in api_request.await_args_list:
+            assert request.kwargs["data"]["modelNumber"] == "16695"
+
     async def test_mideaaircloud_download_lua_non_ok_response(self) -> None:
         """Test download_lua returns None when both endpoints fail download."""
         session = Mock()
@@ -1920,7 +2018,7 @@ class CloudTest(IsolatedAsyncioTestCase):
         assert appliance.get("type") == 0xAC
         assert appliance.get("sn") == ""
         assert appliance.get("sn8") == ""
-        assert appliance.get("model_number") == 0
+        assert appliance.get("model_number") == "ge"
         assert appliance.get("manufacturer_code") == "1234"
         assert appliance.get("model") == ""
         assert not appliance.get("online")
@@ -2130,7 +2228,7 @@ class ToshibaIOLifeTest(IsolatedAsyncioTestCase):
         assert list(appliances) == [12345678]
 
     async def test_list_appliances_non_numeric_model_number(self) -> None:
-        """A non-numeric modelNumber falls back to 0."""
+        """A non-numeric modelNumber is preserved as a model identifier."""
         cloud = self.make_cloud(Mock())
         cloud._access_token = _TOSHIBA_ACCESS_TOKEN
         with patch.object(
@@ -2149,7 +2247,7 @@ class ToshibaIOLifeTest(IsolatedAsyncioTestCase):
             ),
         ):
             appliances = await cloud.list_appliances(None)
-        assert appliances[12345678]["model_number"] == 0
+        assert appliances[12345678]["model_number"] == "RAS-X221DZ"
 
     async def test_list_appliances_api_failure(self) -> None:
         """list_appliances returns an empty dict on API failure."""
@@ -2688,7 +2786,7 @@ class TestTSmartLifeCloud(IsolatedAsyncioTestCase):
                 "type": 0xCA,
                 "sn": "",
                 "sn8": "",
-                "model_number": 0,
+                "model_number": "310A079W",
                 "manufacturer_code": "0008",
                 "model": "",
                 "online": True,
@@ -3224,3 +3322,156 @@ class CertProvisioningTest(IsolatedAsyncioTestCase):
         assert CERT_PRIVATE_KEY_ALIAS_OEM == "/v2/open/sdk/appliance/privateKey2"
         cloud = self._cloud()
         assert cloud._cert_private_key_alias == CERT_PRIVATE_KEY_ALIAS
+
+
+class DecStringHelpersTest(IsolatedAsyncioTestCase):
+    """Signed-byte dec-string (de)serialization for the cloud order/reply."""
+
+    def test_bytes_to_dec_string_signed(self) -> None:
+        """Bytes render as signed decimals (Java byte: -128..127), UTF-8."""
+        # 0xAA -> -86, 0x7F -> 127, 0x80 -> -128, 0xFF -> -1.
+        assert (
+            bytes_to_dec_string(bytes([0x00, 0x7F, 0x80, 0xFF, 0xAA]))
+            == b"0,127,-128,-1,-86"
+        )
+
+    def test_round_trip_all_bytes(self) -> None:
+        """Every byte 0..255 survives a dec-string round trip."""
+        frame = bytes(range(256))
+        assert dec_string_to_bytes(bytes_to_dec_string(frame).decode()) == frame
+
+    def test_dec_string_to_bytes_empty(self) -> None:
+        """An empty reply plaintext decodes to an empty frame."""
+        assert dec_string_to_bytes("") == b""
+
+    def test_dec_string_to_bytes_clamps_out_of_range(self) -> None:
+        """Out-of-range decimals clamp to the signed-byte bounds then mask."""
+        # 200 -> 127 -> 0x7F; -200 -> -128 -> 0x80; spaces are tolerated.
+        assert dec_string_to_bytes("200, -200") == bytes([0x7F, 0x80])
+
+
+class TransparentSendTest(IsolatedAsyncioTestCase):
+    """Cloud transparent-transmission control primitive + bridge."""
+
+    # An example E3 query frame (the bare AA application frame serialize() emits).
+    _FRAME = bytes.fromhex("aa0ce300000000000003010100e3")
+    # An example appliance response frame the cloud would return.
+    _REPLY_FRAME = bytes.fromhex("aa1ee303000000000203010100112233")
+
+    @staticmethod
+    def _cloud(
+        *,
+        api_url: str = "https://mp-prod.smartmidea.net/mas/v5/app/proxy?alias=",
+    ) -> MideaCloud:
+        """Build a MideaCloud with a real Meiju (ECB) session key installed."""
+        security = MeijuCloudSecurity(
+            "ad0ee21d48a64bf49f4fb583ab76e799",
+            "iotkey",
+            "hmackey",
+        )
+        # Meiju installs an ECB session key at login (iv == b"0"); mirror that so
+        # the order/reply crypto exercises the real path, not a mock.
+        security.set_aes_keys(b"0123456789abcdef", b"0")
+        return MideaCloud(
+            session=Mock(),
+            security=security,
+            app_id="appid",
+            app_key="appkey",
+            account="account",
+            password="password",
+            api_url=api_url,
+        )
+
+    async def test_send_transparent_success(self) -> None:
+        """Encode the frame as the order and decode the reply round-trip."""
+        cloud = self._cloud()
+        cloud.set_access_token("token")
+        # The cloud echoes the reply as AES(order plaintext).hex() under the
+        # same session key, so build it the same way the device would decode it.
+        reply_hex = cloud._security.aes_encrypt(
+            bytes_to_dec_string(self._REPLY_FRAME),
+        ).hex()
+        with patch.object(
+            cloud,
+            "_api_request",
+            AsyncMock(return_value={"reply": reply_hex}),
+        ) as api_request:
+            result = await cloud.send_transparent(123456, self._FRAME)
+        assert result == self._REPLY_FRAME
+        call = api_request.await_args
+        assert call is not None
+        assert call.kwargs["endpoint"] == TRANSPARENT_SEND_ALIAS
+        body = call.kwargs["data"]
+        assert body["applianceCode"] == "123456"
+        assert body["timestamp"] == "true"
+        assert body["isFull"] == "false"
+        # The order must decrypt back to the original frame under the same key.
+        assert (
+            dec_string_to_bytes(cloud._security.aes_decrypt(body["order"]))
+            == self._FRAME
+        )
+
+    async def test_send_transparent_no_reply(self) -> None:
+        """A None envelope / absent / empty reply yields None (sent, no answer)."""
+        cloud = self._cloud()
+        cloud.set_access_token("token")
+        for envelope in (None, {}, {"reply": ""}):
+            with patch.object(
+                cloud,
+                "_api_request",
+                AsyncMock(return_value=envelope),
+            ):
+                assert await cloud.send_transparent("123456", self._FRAME) is None
+
+    async def test_send_transparent_no_token(self) -> None:
+        """Without an access token the primitive raises CloudAuthError."""
+        cloud = self._cloud()
+        with pytest.raises(CloudAuthError):
+            await cloud.send_transparent("123456", self._FRAME)
+
+    async def test_send_transparent_no_alias(self) -> None:
+        """A cloud without the proxy alias cannot transparent-control."""
+        cloud = self._cloud(api_url="https://mapp.appsmb.com")  # codespell:ignore
+        cloud.set_access_token("token")
+        with pytest.raises(CloudError):
+            await cloud.send_transparent("123456", self._FRAME)
+
+    async def test_send_transparent_seeds_general_fields(self) -> None:
+        """MSmart/SmartHome bodies carry the general fields beside the order.
+
+        Meiju's general data is empty so its body is just the transparent
+        fields (covered above). SmartHome seeds clientType/appId/deviceId, and
+        send_transparent must include them -- like every other business request
+        -- so the cloud accepts the order.
+        """
+        cloud = get_midea_cloud(
+            "SmartHome",
+            session=Mock(),
+            account="user@example.com",
+            password="password",
+        )
+        assert isinstance(cloud, SmartHomeCloud)
+        cloud.set_access_token("token")
+        # Install a CBC session key directly (MSmart uses a real IV, not b"0");
+        # deriving it via set_aes_keys would need a live login handshake.
+        cloud._security._aes_key = b"0123456789abcdef"
+        cloud._security._aes_iv = b"abcdef0123456789"
+        with patch.object(
+            cloud,
+            "_api_request",
+            AsyncMock(return_value=None),
+        ) as api_request:
+            assert await cloud.send_transparent("123456", self._FRAME) is None
+        call = api_request.await_args
+        assert call is not None
+        body = call.kwargs["data"]
+        # The transparent fields are present...
+        assert body["applianceCode"] == "123456"
+        assert body["timestamp"] == "true"
+        assert body["isFull"] == "false"
+        assert "order" in body
+        # ...alongside the seeded SmartHome general fields.
+        assert body["clientType"] == "1"
+        assert body["appId"] == cloud._app_id
+        assert body["deviceId"] == cloud._device_id
+        assert body["src"] == cloud._app_id

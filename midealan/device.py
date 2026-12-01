@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from enum import IntEnum, StrEnum
 from threading import Lock
 from typing import Any, ClassVar, NotRequired, TypedDict, Unpack
@@ -26,8 +26,13 @@ from .message import (
 )
 from .packet_builder import PacketBuilder
 from .security import (
+    HEADER_8370_1ST_BYTE,
+    HEADER_8370_2ND_BYTE,
+    HEADER_8370_4TH_BYTE,
     MSGTYPE_ENCRYPTED_REQUEST,
     MSGTYPE_HANDSHAKE_REQUEST,
+    MSGTYPE_HANDSHAKE_RESPONSE,
+    MSGTYPE_PLAINTEXT,
     LocalSecurity,
 )
 from .tls import (
@@ -48,6 +53,8 @@ from .tls import (
 # pieces, so authenticate() reads exactly this many bytes (see readexactly).
 AUTH_RESPONSE_LENGTH = 72
 AUTH_KEY_OFFSET = 8
+AUTH_ERROR_RESPONSE_LENGTH = 13
+AUTH_HEADER_LENGTH = 6
 # Upper bound for a single stream read of the classic (non-TLS) frame batch; a
 # device answers a query with at most a few hundred bytes, far under this.
 STREAM_READ_LIMIT = 512
@@ -182,8 +189,9 @@ class MideaDevice:
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         # Synchronous setters may inspect the connection from an executor while
-        # the event loop connects or closes it. Protect only the endpoint/loop
-        # snapshot; never hold this lock while encoding, writing, or awaiting.
+        # the event loop connects or closes it. Protect endpoint/loop snapshots
+        # and synchronous session publication/reset; never hold this lock while
+        # writing or awaiting network I/O.
         self._stream_state_lock = Lock()
         self._ip_address = kwargs["ip_address"]
         self._port = kwargs["port"]
@@ -269,6 +277,49 @@ class MideaDevice:
         self._cert_bundle: CertBundle | None = None
         self._tls_enabled = False
         self._tls_codec: MSDatagram | None = None
+        # Optional cloud control fallback: when the LAN socket is unavailable
+        # (e.g. a udp_version>=4 "TLS" device whose data channel never answers),
+        # ``device_selector`` can inject a coroutine factory via
+        # ``set_cloud_send_factory``.  Calling the factory with a serialized
+        # appliance frame returns a coroutine that posts the frame to the Midea
+        # cloud transparent proxy and resolves to the decoded reply (or None).
+        # ``build_send`` schedules that coroutine on the device event loop as a
+        # fire-and-forget task; an off-loop caller with no socket has no loop to
+        # marshal onto and is rejected explicitly (the socketless cloud-only run
+        # mode is a follow-up PR, so no device reaches that path here).
+        self._cloud_send_factory: (
+            Callable[[bytes], Coroutine[Any, Any, bytes | None]] | None
+        ) = None
+        # Set by build_send (on-loop cloud path) so _await_query_reply can wait
+        # for the fire-and-forget task's outcome. The task resolves it with the
+        # decoded reply frame, or with None when the cloud held no synchronous
+        # answer or the send failed -- so _await_query_reply never mistakes an
+        # unanswered or errored send for a received probe reply.
+        self._cloud_reply_future: asyncio.Future[bytes | None] | None = None
+        # Bumped by close_socket on every connection reset. build_send captures
+        # it when it schedules a cloud task; the task drops its reply if the
+        # value has moved on. The unchecked periodic refresh never awaits or
+        # cancels its cloud future, so this is the only guard that stops a reply
+        # scheduled before a reset from dispatching afterwards (which would clear
+        # _appliance_query and make the next reconnect skip protocol detection).
+        self._cloud_send_generation = 0
+
+    def set_cloud_send_factory(
+        self,
+        factory: Callable[[bytes], Coroutine[Any, Any, bytes | None]] | None,
+    ) -> None:
+        """Install the cloud transparent-control coroutine factory.
+
+        ``device_selector`` calls this right after construction (next to
+        ``apply_cert_bundle``).  The factory takes one serialized appliance
+        frame and returns a coroutine that posts the frame to the Midea cloud
+        transparent proxy, resolving to the decoded reply frame (or None when
+        the cloud held no synchronous answer).
+
+        ``build_send`` uses it only as a fallback when the LAN socket is
+        unavailable, so a LAN-reachable device is completely unaffected.
+        """
+        self._cloud_send_factory = factory
 
     def apply_cert_bundle(self, cert_bundle: CertBundle | None) -> None:
         """Provision the udp_version>=4 "TLS" certificate bundle.
@@ -437,7 +488,16 @@ class MideaDevice:
             # 2. init connection, check_protocol
             if check_protocol:
                 await self.refresh_status(check_protocol=check_protocol)
-            connected = True
+            # Authentication and protocol probing may overlap an off-thread
+            # close. Report success only if this exact stream is still the
+            # active connection at the success linearization point.
+            with self._stream_state_lock:
+                connected = self._reader is reader and self._writer is writer
+            if not connected:
+                _LOGGER.debug(
+                    "[%s] Connection closed during setup",
+                    self._device_id,
+                )
         except TimeoutError:
             _LOGGER.debug("[%s] Connection timed out", self._device_id)
         except OSError:  # refresh_status exception
@@ -466,8 +526,18 @@ class MideaDevice:
 
     async def authenticate(self) -> None:
         """Authenticate to device. V3 only."""
-        request = self._security.encode_8370(self._token, MSGTYPE_HANDSHAKE_REQUEST)
-        if not self._writer or not self._reader:
+        # A handshake always starts at counter zero. Without this reset, a
+        # reconnect reused the previous session's request counter in the 0x0
+        # frame and some modules rejected otherwise valid token/key material.
+        with self._stream_state_lock:
+            self._security.reset_8370_session()
+            request = self._security.encode_8370(
+                self._token,
+                MSGTYPE_HANDSHAKE_REQUEST,
+            )
+            writer = self._writer
+            reader = self._reader
+        if writer is None or reader is None:
             _LOGGER.debug(
                 "[%s] authenticate failure, device socket is none",
                 self._device_id,
@@ -475,22 +545,36 @@ class MideaDevice:
             # raise exception to connect loop
             raise SocketException
         _LOGGER.debug("[%s] Authentication handshaking", self._device_id)
-        self._writer.write(request)
-        # read() returns as soon as any bytes arrive, so the fixed 72-byte reply
-        # can come in pieces; readexactly() blocks until the whole frame is
-        # buffered. Any bytes after it stay in the reader for the serve loop. A
-        # short reply (peer closed early) raises IncompleteReadError -> auth fail.
+        writer.write(request)
+        response = b""
         try:
             response = await asyncio.wait_for(
-                self._reader.readexactly(AUTH_RESPONSE_LENGTH),
+                self._recv_8370_auth_frame(reader),
                 timeout=SOCKET_TIMEOUT,
             )
-        except asyncio.IncompleteReadError as exc:
+            # Socket teardown may run from an executor thread. Keep the final
+            # stream check and key publication atomic with close_socket() so a
+            # detached handshake cannot reinstall session state after reset.
+            with self._stream_state_lock:
+                if self._writer is not writer or self._reader is not reader:
+                    raise SocketException(
+                        "8370 auth response belongs to a stale stream",
+                    )
+                self._security.tcp_key(
+                    response[AUTH_KEY_OFFSET:],
+                    self._key,
+                )
+        except (asyncio.IncompleteReadError, MideaLanError) as exc:
+            failed_response = (
+                exc.partial
+                if isinstance(exc, asyncio.IncompleteReadError)
+                else response
+            )
             _LOGGER.warning(
                 "[%s] Received auth response len %d error, bytes: %s",
                 self._device_id,
-                len(exc.partial),
-                exc.partial.hex(),
+                len(failed_response),
+                failed_response.hex(),
             )
             raise AuthException from exc
         _LOGGER.debug(
@@ -499,9 +583,37 @@ class MideaDevice:
             len(response),
             response.hex(),
         )
-        key_material = response[AUTH_KEY_OFFSET:AUTH_RESPONSE_LENGTH]
-        self._security.tcp_key(key_material, self._key)
         _LOGGER.debug("[%s] Authentication success", self._device_id)
+
+    async def _recv_8370_auth_frame(
+        self,
+        reader: asyncio.StreamReader | None = None,
+    ) -> bytes:
+        """Read and validate one handshake response without consuming a next frame."""
+        reader = reader or self._reader
+        if reader is None:
+            raise SocketException
+        header = await reader.readexactly(AUTH_HEADER_LENGTH)
+        if header[:2] != bytes((HEADER_8370_1ST_BYTE, HEADER_8370_2ND_BYTE)):
+            raise MessageWrongFormat("not an 8370 auth response")
+        if header[4] != HEADER_8370_4TH_BYTE or header[5] >> 4 != 0:
+            raise MessageWrongFormat("invalid 8370 auth header")
+        msgtype = header[5] & 0xF
+        frame_length = int.from_bytes(header[2:4], "big") + 8
+        expected_length = {
+            MSGTYPE_HANDSHAKE_RESPONSE: AUTH_RESPONSE_LENGTH,
+            MSGTYPE_PLAINTEXT: AUTH_ERROR_RESPONSE_LENGTH,
+        }.get(msgtype)
+        if expected_length is None:
+            raise MessageWrongFormat(
+                f"unexpected 8370 auth msgtype 0x{msgtype:x}",
+            )
+        if frame_length != expected_length:
+            raise MessageWrongFormat("unexpected 8370 auth response length")
+        frame = header + await reader.readexactly(frame_length - len(header))
+        if msgtype == MSGTYPE_PLAINTEXT and frame[AUTH_KEY_OFFSET:] != b"ERROR":
+            raise MessageWrongFormat("unexpected plaintext 8370 auth response")
+        return frame
 
     async def authenticate_tls(self) -> None:
         """Run the udp_version>=4 cert/ECDH handshake and derive the session key.
@@ -766,6 +878,45 @@ class MideaDevice:
         """Serialize and send."""
         data = cmd.serialize()
         _LOGGER.debug("[%s] Sending: %s, query is %s", self._device_id, cmd, query)
+        # LAN-first fallback: use cloud only when there is genuinely no open
+        # socket.  A connected device (self._reader is not None) always uses
+        # the socket paths below, regardless of self._available, so a brief
+        # window between connect() and check_protocol completing never
+        # spuriously diverts a live connection to the cloud.
+        if self._cloud_send_factory is not None and self._reader is None:
+            # Pick the loop that will run the cloud coroutine *before* creating
+            # it, so no un-awaited coroutine is left behind on any early exit.
+            # The cloud branch is only reached with no socket, and connect()/
+            # close_socket() set and clear _reader and _stream_loop together, so
+            # _stream_loop is always None here; the live event loop is whatever
+            # is running this call (refresh_status awaits build_send on the
+            # device loop). An off-loop caller (set_attribute from an executor
+            # thread) with no socket has no loop to marshal the send onto -- that
+            # socketless cloud-only run mode is a follow-up PR -- so reject it
+            # explicitly instead of dropping the command. A LAN-reachable device
+            # never enters this branch (self._reader is not None).
+            loop = _running_loop()
+            if loop is None:
+                _LOGGER.debug(
+                    "[%s] cloud send requested off the event loop with no "
+                    "socket; cloud-only control is not supported yet",
+                    self._device_id,
+                )
+                raise SocketException
+            # On the device event loop (e.g. refresh_status -> _run_refresh).
+            # Fire-and-forget: the task dispatches any reply and resolves
+            # _cloud_reply_future so _await_query_reply can wait for the cloud
+            # answer instead of immediately failing with SocketException.
+            reply_future: asyncio.Future[bytes | None] = loop.create_future()
+            self._cloud_reply_future = reply_future
+            # Snapshot the connection generation so a reply that lands after an
+            # intervening close_socket() is recognized as stale and dropped.
+            generation = self._cloud_send_generation
+            coro = self._cloud_send_factory(bytes(data))
+            loop.create_task(
+                self._run_cloud_send_and_dispatch(coro, reply_future, generation),
+            )
+            return
         if self._tls_enabled:
             # The TLS transport CCM-wraps the bare appliance frame directly; it
             # does not use the ``5a5a0111`` V1 transport envelope (that wrapper
@@ -774,6 +925,60 @@ class MideaDevice:
             return
         msg = PacketBuilder(self._device_id, data).finalize()
         self.send_message(msg, query=query)
+
+    async def _run_cloud_send_and_dispatch(
+        self,
+        coro: Coroutine[Any, Any, bytes | None],
+        reply_future: asyncio.Future[bytes | None],
+        generation: int,
+    ) -> None:
+        """Await the cloud-send coroutine, dispatch any reply, resolve the future.
+
+        Run as a fire-and-forget task by ``build_send`` on the device event
+        loop. ``reply_future`` is resolved with the decoded reply frame, or with
+        ``None`` when the cloud returned no synchronous answer or the send
+        raised, so ``_await_query_reply`` can tell a genuine reply from an
+        unanswered or failed send and never records the latter as a received
+        probe reply. The future is resolved exactly once; a resend after a probe
+        timeout installs a fresh future, and the stale task's result is dropped
+        (the future it holds is already done), so overlapping attempts cannot
+        cross-contaminate.
+
+        A late reply is not dispatched once its future is cancelled (a probe
+        that outran QUERY_TIMEOUT cancels the future it waited on) or once the
+        connection generation has moved on (``close_socket`` ran since this send
+        was scheduled). Both guard against a slow cloud round-trip mutating
+        device state on behalf of an abandoned attempt; the generation check
+        also covers the unchecked periodic refresh, whose future is never
+        awaited or cancelled, so that a reply landing after a reset cannot clear
+        ``_appliance_query`` and make the next reconnect skip protocol
+        detection.
+        """
+        reply: bytes | None = None
+        try:
+            reply = await coro
+            # Skip dispatch when the waiter already gave up (future cancelled on
+            # probe timeout) or the connection was reset since scheduling (stale
+            # generation); a reply from an abandoned attempt must not update
+            # device state.
+            if (
+                reply
+                and not reply_future.cancelled()
+                and generation == self._cloud_send_generation
+            ):
+                self._dispatch_decoded_message(reply)
+        except Exception:
+            # A cloud transport/decode error must surface to the waiter as "no
+            # reply" (handled like a LAN timeout), not propagate off the
+            # detached task where no one retrieves it.
+            _LOGGER.exception(
+                "[%s] cloud transparent send failed",
+                self._device_id,
+            )
+            reply = None
+        finally:
+            if not reply_future.done():
+                reply_future.set_result(reply)
 
     def _query_reply_ready(self, result: MessageResult) -> bool:
         """Return whether the current query's awaited reply has arrived.
@@ -797,13 +1002,38 @@ class MideaDevice:
         raises ResponseException. A missing stream or a closed peer raises to
         the connect/main loop. A timeout propagates to the caller, which records
         the query as unsupported.
+
+        When no LAN socket is present but a cloud send is in flight
+        (``_cloud_reply_future`` is set), waits for that future instead of the
+        socket. The cloud dispatch task resolves it with the decoded reply, or
+        with None when the cloud held no synchronous answer or the send failed;
+        a None outcome is treated as a timed-out reply (raises TimeoutError), so
+        a failed or empty cloud send is never recorded as a received reply.
         """
         deadline = time.monotonic() + QUERY_TIMEOUT
+        # Cloud-only path: no open socket, but build_send fired a cloud task.
+        if not self._reader:
+            future = self._cloud_reply_future
+            if future is not None:
+                self._cloud_reply_future = None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    future.cancel()
+                    raise TimeoutError
+                # wait_for cancels the future on timeout; a stale task's late
+                # result then has nowhere to land (its future is already done),
+                # so it cannot satisfy a later probe attempt waiting on a fresh
+                # future.
+                reply = await asyncio.wait_for(future, timeout=remaining)
+                if not reply:
+                    # Sent, but no synchronous answer (offline/async) or the
+                    # send failed: same signal as a LAN probe that never replied.
+                    raise TimeoutError
+                return
+            _LOGGER.debug("[%s] device socket is none", self._device_id)
+            # raise exception to connect/main loop
+            raise SocketException
         while True:
-            if not self._reader:
-                _LOGGER.debug("[%s] device socket is none", self._device_id)
-                # raise exception to connect/main loop
-                raise SocketException
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError
@@ -1644,6 +1874,12 @@ class MideaDevice:
             self._writer = None
             self._stream_loop = None
             self._tls_codec = None
+            # Keep session teardown atomic with endpoint detachment and with
+            # authenticate() publishing a newly derived classic-V3 key.
+            self._security.reset_8370_session()
+            # Invalidate any cloud reply scheduled on the connection being torn
+            # down, so it cannot dispatch into the next connection's state.
+            self._cloud_send_generation += 1
         self._unsupported_protocol = []
         # Re-arm the appliance query too. It is cleared in pre_process_message
         # and was never set back, so a reconnected device would skip protocol

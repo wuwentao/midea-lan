@@ -17,6 +17,8 @@ from midealan.security import (
     MSGTYPE_ENCRYPTED_REQUEST,
     MSGTYPE_ENCRYPTED_RESPONSE,
     MSGTYPE_HANDSHAKE_REQUEST,
+    MSGTYPE_HANDSHAKE_RESPONSE,
+    MSGTYPE_PLAINTEXT,
     CloudSecurity,
     LocalSecurity,
     MeijuCloudSecurity,
@@ -338,6 +340,33 @@ class TestLocalSecurity:
         response = self.security.aes_cbc_encrypt(plain, key) + sha256(plain).digest()
         assert self.security.tcp_key(response, key) == strxor(plain, key)
 
+    def _response_packet(
+        self,
+        data: bytes,
+        *,
+        count: int = 0,
+        msgtype: int = MSGTYPE_ENCRYPTED_RESPONSE,
+    ) -> bytes:
+        """Build one device-to-client frame without using the client encoder."""
+        plain = count.to_bytes(2, "big") + data
+        padding = (-len(plain)) % 16
+        padded = plain + bytes(padding)
+        header = bytearray([0x83, 0x70])
+        header += (len(padded) + 30).to_bytes(2, "big")
+        header += bytearray([0x20, padding << 4 | msgtype])
+        sign = sha256(header + padded).digest()
+        assert self.security._tcp_key is not None
+        encrypted = self.security.aes_cbc_encrypt(padded, self.security._tcp_key)
+        return bytes(header + encrypted + sign)
+
+    @staticmethod
+    def _plain_packet(data: bytes, msgtype: int, *, count: int = 0) -> bytes:
+        """Build one unencrypted 8370 frame."""
+        header = bytearray([0x83, 0x70])
+        header += len(data).to_bytes(2, "big")
+        header += bytearray([0x20, msgtype])
+        return bytes(header + count.to_bytes(2, "big") + data)
+
     def test_aes_encrypt_decrypt_roundtrip(self) -> None:
         """Test AES ECB encrypt/decrypt round trip."""
         raw = bytes(range(24))
@@ -384,71 +413,55 @@ class TestLocalSecurity:
         """Test tcp_key with a valid handshake response."""
         self._authenticate()
         assert self.security._request_count == 0
-        assert self.security._response_count == 0
+        assert self.security._response_count == -1
 
-    def test_encode_decode_8370_handshake(self) -> None:
-        """Test 8370 round trip for an unencrypted handshake message."""
+    def test_encode_8370_handshake(self) -> None:
+        """Test the client encoder builds an unencrypted handshake request."""
         data = bytes(range(10))
         packet = self.security.encode_8370(data, MSGTYPE_HANDSHAKE_REQUEST)
-        packets, incomplete = self.security.decode_8370(packet)
-        assert packets == [data]
-        assert incomplete == b""
+        assert packet == b"\x83\x70\x00\x0a\x20\x00\x00\x00" + data
 
-    def test_encode_decode_8370_encrypted(self) -> None:
-        """Test 8370 round trip for an encrypted message with padding."""
+    def test_decode_8370_encrypted(self) -> None:
+        """Test decoding an authenticated device response with padding."""
         self._authenticate()
         data = bytes(range(20))
-        packet = self.security.encode_8370(data, MSGTYPE_ENCRYPTED_REQUEST)
+        packet = self._response_packet(data)
         packets, incomplete = self.security.decode_8370(packet)
         assert packets == [data]
         assert incomplete == b""
-        assert self.security._request_count == 1
         assert self.security._response_count == 0
 
-    def test_encode_decode_8370_encrypted_without_padding(self) -> None:
-        """Test 8370 round trip for encrypted data that needs no padding."""
+    def test_decode_8370_encrypted_without_padding(self) -> None:
+        """Test decoding an authenticated response that needs no padding."""
         self._authenticate()
         data = bytes(range(14))
-        plain = self.security._request_count.to_bytes(2, "big") + data
-        header = bytearray([0x83, 0x70])
-        header += (len(plain) + 30).to_bytes(2, "big")
-        header += bytearray([0x20, MSGTYPE_ENCRYPTED_REQUEST])
-        sign = sha256(header + plain).digest()
-        encrypted = self.security.aes_cbc_encrypt(plain, self.security._tcp_key)
-        packet = bytes(header + encrypted + sign)
+        packet = self._response_packet(data)
         packets, incomplete = self.security.decode_8370(packet)
         assert packets == [data]
         assert incomplete == b""
 
-    @pytest.mark.parametrize(
-        "msgtype",
-        [MSGTYPE_ENCRYPTED_REQUEST, MSGTYPE_ENCRYPTED_RESPONSE],
-    )
     @pytest.mark.parametrize("payload_length", range(48))
-    def test_encode_8370_encrypted_length_round_trip(
+    def test_encode_8370_encrypted_length(
         self,
-        msgtype: int,
         payload_length: int,
     ) -> None:
-        """Test encrypted frame lengths across padding and block boundaries."""
+        """Test outbound encrypted lengths across padding and block boundaries."""
         self._authenticate()
         data = bytes(range(payload_length))
-        packet = self.security.encode_8370(data, msgtype)
+        packet = self.security.encode_8370(data, MSGTYPE_ENCRYPTED_REQUEST)
         padding = (-(payload_length + 2)) % 16
         assert len(packet) == 6 + 2 + payload_length + padding + 32
         assert int.from_bytes(packet[2:4], "big") + 8 == len(packet)
         assert packet[:2] == b"\x83\x70"
         assert packet[4] == 0x20
-        assert packet[5] == (padding << 4) | msgtype
+        assert packet[5] == (padding << 4) | MSGTYPE_ENCRYPTED_REQUEST
+        assert self.security._tcp_key is not None
         plain = self.security.aes_cbc_decrypt(packet[6:-32], self.security._tcp_key)
         assert plain[:2] == b"\x00\x00"
         assert plain[2 : 2 + payload_length] == data
         assert packet[-32:] == sha256(packet[:6] + plain).digest()
-        packets, incomplete = self.security.decode_8370(packet)
-        assert packets == [data]
-        assert incomplete == b""
         assert self.security._request_count == 1
-        assert self.security._response_count == 0
+        assert self.security._response_count == -1
 
     def test_encode_8370_request_count_rollover(self) -> None:
         """Test the request count rolls over at the maximum value."""
@@ -456,6 +469,11 @@ class TestLocalSecurity:
         self.security._request_count = MAX_DOUBLE_BYTE_VALUE - 1
         self.security.encode_8370(bytes(range(20)), MSGTYPE_ENCRYPTED_REQUEST)
         assert self.security._request_count == 0
+
+    def test_encode_8370_encrypted_requires_session_key(self) -> None:
+        """An encrypted request cannot be emitted before key agreement."""
+        with pytest.raises(CannotAuthenticate, match="not established"):
+            self.security.encode_8370(b"payload", MSGTYPE_ENCRYPTED_REQUEST)
 
     @pytest.mark.parametrize("first_length", [14, 20])
     @pytest.mark.parametrize("second_length", [25, 30])
@@ -468,8 +486,8 @@ class TestLocalSecurity:
         self._authenticate()
         data1 = bytes(range(first_length))
         data2 = bytes(range(20, 20 + second_length))
-        packet1 = self.security.encode_8370(data1, MSGTYPE_ENCRYPTED_REQUEST)
-        packet2 = self.security.encode_8370(data2, MSGTYPE_ENCRYPTED_REQUEST)
+        packet1 = self._response_packet(data1)
+        packet2 = self._response_packet(data2, count=1)
         packets, incomplete = self.security.decode_8370(packet1 + packet2 + b"\x83")
         assert packets == [data1, data2]
         assert incomplete == b"\x83"
@@ -482,7 +500,7 @@ class TestLocalSecurity:
     def test_decode_8370_incomplete_packet(self) -> None:
         """Test decoding a packet shorter than its declared size."""
         self._authenticate()
-        packet = self.security.encode_8370(bytes(range(20)), MSGTYPE_ENCRYPTED_REQUEST)
+        packet = self._response_packet(bytes(range(20)))
         truncated = packet[:-4]
         assert self.security.decode_8370(truncated) == ([], truncated)
 
@@ -490,6 +508,9 @@ class TestLocalSecurity:
         """Test decoding a message without the 8370 header."""
         with pytest.raises(MessageWrongFormat, match="not an 8370 message"):
             self.security.decode_8370(bytes(8))
+
+        with pytest.raises(MessageWrongFormat, match="not an 8370 message"):
+            self.security.decode_8370(b"\x83\x00" + bytes(6))
 
     def test_decode_8370_wrong_byte_4(self) -> None:
         """Test decoding a message with a wrong 4th header byte."""
@@ -500,9 +521,122 @@ class TestLocalSecurity:
     def test_decode_8370_sign_mismatch(self) -> None:
         """Test decoding an encrypted message with a tampered signature."""
         self._authenticate()
-        packet = bytearray(
-            self.security.encode_8370(bytes(range(20)), MSGTYPE_ENCRYPTED_REQUEST),
-        )
+        packet = bytearray(self._response_packet(bytes(range(20))))
         packet[-1] ^= 0xFF
         with pytest.raises(DataSignDoesntMatch):
             self.security.decode_8370(bytes(packet))
+
+    @pytest.mark.parametrize(
+        "msgtype",
+        [0x0, MSGTYPE_HANDSHAKE_RESPONSE, 0x2, 0x4, 0x5, 0x6, 0x7],
+    )
+    def test_decode_8370_rejects_non_response_msgtypes(self, msgtype: int) -> None:
+        """Only type 0x3 is a valid encrypted inbound session message."""
+        packet = self._plain_packet(b"payload", msgtype)
+        with pytest.raises(MessageWrongFormat, match="unexpected inbound"):
+            self.security.decode_8370(packet)
+
+    def test_decode_8370_accepts_plaintext_error(self) -> None:
+        """Type 0xF remains available only for the protocol ERROR value."""
+        packet = self._plain_packet(b"ERROR", MSGTYPE_PLAINTEXT)
+        assert self.security.decode_8370(packet) == ([b"ERROR"], b"")
+
+    def test_decode_8370_rejects_other_plaintext(self) -> None:
+        """An arbitrary type-0xF payload cannot bypass session authentication."""
+        packet = self._plain_packet(b"payload", MSGTYPE_PLAINTEXT)
+        with pytest.raises(MessageWrongFormat, match="unexpected plaintext"):
+            self.security.decode_8370(packet)
+
+    def test_decode_8370_rejects_plaintext_padding(self) -> None:
+        """A plaintext frame cannot claim encrypted-payload padding."""
+        packet = bytearray(self._plain_packet(b"ERROR", MSGTYPE_PLAINTEXT))
+        packet[5] |= 0x10
+        with pytest.raises(MessageWrongFormat, match="invalid plaintext"):
+            self.security.decode_8370(bytes(packet))
+
+    @pytest.mark.parametrize("cipher_length", [0, 17])
+    def test_decode_8370_rejects_invalid_cipher_length(
+        self,
+        cipher_length: int,
+    ) -> None:
+        """Encrypted response ciphertext must contain whole AES blocks."""
+        payload = bytes(cipher_length + 32)
+        frame_length = 6 + len(payload)
+        header = b"\x83\x70" + (frame_length - 8).to_bytes(2, "big") + b"\x20\x03"
+        with pytest.raises(MessageWrongFormat, match="invalid encrypted"):
+            self.security.decode_8370(header + payload)
+
+    def test_decode_8370_encrypted_requires_session_key(self) -> None:
+        """A well-formed encrypted response is unusable after session reset."""
+        self._authenticate()
+        packet = self._response_packet(b"payload")
+        self.security.reset_8370_session()
+        with pytest.raises(CannotAuthenticate, match="not established"):
+            self.security.decode_8370(packet)
+
+    def test_decode_8370_rejects_invalid_padding(self) -> None:
+        """The padding nibble cannot consume the response counter."""
+        self._authenticate()
+        plain = bytes(16)
+        header = b"\x83\x70\x00\x2e\x20\xf3"
+        assert self.security._tcp_key is not None
+        encrypted = self.security.aes_cbc_encrypt(plain, self.security._tcp_key)
+        packet = header + encrypted + sha256(header + plain).digest()
+        with pytest.raises(MessageWrongFormat, match="invalid 8370 padding"):
+            self.security.decode_8370(packet)
+
+    @pytest.mark.parametrize(
+        "msgtype",
+        [MSGTYPE_HANDSHAKE_RESPONSE, MSGTYPE_ENCRYPTED_RESPONSE, MSGTYPE_PLAINTEXT],
+    )
+    def test_encode_8370_rejects_non_client_msgtypes(self, msgtype: int) -> None:
+        """The client encoder cannot emit response or plaintext frame types."""
+        with pytest.raises(MessageWrongFormat, match="unexpected outbound"):
+            self.security.encode_8370(b"payload", msgtype)
+
+    def test_decode_8370_rejects_replayed_counter(self) -> None:
+        """A duplicate or backward device counter is rejected."""
+        self._authenticate()
+        self.security.decode_8370(self._response_packet(b"first", count=4))
+        with pytest.raises(MessageWrongFormat, match="replayed"):
+            self.security.decode_8370(self._response_packet(b"duplicate", count=4))
+        with pytest.raises(MessageWrongFormat, match="replayed"):
+            self.security.decode_8370(self._response_packet(b"backward", count=3))
+
+    def test_decode_8370_allows_forward_gap_and_rollover(self) -> None:
+        """Match the SDK: forward gaps and the 65534-to-zero rollover are valid."""
+        self._authenticate()
+        self.security.decode_8370(self._response_packet(b"gap", count=10))
+        # Preserve the SDK's explicit boundary exception as well: when its
+        # incremented receive floor is 65534, it permits counter zero.
+        self.security._response_count = MAX_DOUBLE_BYTE_VALUE - 2
+        self.security.decode_8370(self._response_packet(b"boundary", count=0))
+        self.security._response_count = MAX_DOUBLE_BYTE_VALUE - 1
+        packets, incomplete = self.security.decode_8370(
+            self._response_packet(b"rollover", count=0),
+        )
+        assert packets == [b"rollover"]
+        assert incomplete == b""
+        assert self.security._response_count == 0
+
+    def test_decode_8370_rejects_duplicate_at_counter_maximum(self) -> None:
+        """Reject 65534 replay even though the SDK's modulo check misses it."""
+        self._authenticate()
+        self.security._response_count = MAX_DOUBLE_BYTE_VALUE - 1
+        with pytest.raises(MessageWrongFormat, match="replayed"):
+            self.security.decode_8370(
+                self._response_packet(
+                    b"duplicate",
+                    count=MAX_DOUBLE_BYTE_VALUE - 1,
+                ),
+            )
+
+    def test_reset_8370_session(self) -> None:
+        """Reset removes the key and restores both initial counters."""
+        self._authenticate()
+        self.security._request_count = 9
+        self.security._response_count = 8
+        self.security.reset_8370_session()
+        assert self.security._tcp_key is None
+        assert self.security._request_count == 0
+        assert self.security._response_count == -1

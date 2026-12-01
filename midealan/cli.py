@@ -6,7 +6,7 @@ import inspect
 import json
 import logging
 import sys
-from argparse import ArgumentParser, BooleanOptionalAction, Namespace
+from argparse import SUPPRESS, ArgumentParser, BooleanOptionalAction, Namespace
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -43,17 +43,26 @@ LOG_FORMAT = (
     "%(asctime)s.%(msecs)03d %(levelname)s (%(threadName)s) [%(name)s] %(message)s"
 )
 
+SN8_START = 9
+SN8_LENGTH = 8
+SYNTHETIC_SN_PREFIX_LENGTH = SN8_START
+SYNTHETIC_SN_FILL = "0"
+
 
 class MideaCLI:
     """Midea CLI."""
 
     session: aiohttp.ClientSession
     namespace: Namespace
+    # The last successfully logged-in user cloud, captured during key/cert
+    # provisioning so discover() can build a cloud transparent-control fallback
+    # sender without a second login. None until a user login succeeds.
+    _cloud: MideaCloud | None = None
 
     def _has_user_credentials(self) -> bool:
         """Return whether the user supplied their own cloud account.
 
-        Without all three of ``--cloud-name``, ``--username`` and
+        Without all three of ``--cloud``, ``--username`` and
         ``--password``, :meth:`_get_cloud` silently falls back to the shared
         preset account, which authenticates but does not list the user's own
         devices.
@@ -95,6 +104,9 @@ class MideaCLI:
                 "Failed to authenticate to the cloud. Using only default keys.",
             )
             return default_keys
+        # Login succeeded: keep this cloud so discover() can reuse it to build a
+        # cloud transparent-control fallback sender (no second login).
+        self._cloud = cloud
         cloud_keys = await cloud.get_cloud_keys(device_id)
 
         return {**cloud_keys, **default_keys}
@@ -110,7 +122,7 @@ class MideaCLI:
         if not self._has_user_credentials():
             _LOGGER.error(
                 "This is a TLS (udp_version>=4) device: LAN control needs a "
-                "certificate from your cloud account. Re-run with --cloud-name, "
+                "certificate from your cloud account. Re-run with --cloud, "
                 "--username and --password.",
             )
             return None
@@ -118,6 +130,9 @@ class MideaCLI:
         if not await cloud.login():
             _LOGGER.warning("Failed to authenticate to the cloud for cert apply.")
             return None
+        # Login succeeded: keep this cloud so discover() can reuse it to build a
+        # cloud transparent-control fallback sender (no second login).
+        self._cloud = cloud
         return await cloud.apply_cert()
 
     async def discover(self) -> list[MideaDevice]:
@@ -198,6 +213,23 @@ class MideaCLI:
                     else await self._get_keys(device["device_id"])
                 )
 
+            # When the user is logged in, install a cloud transparent-control
+            # coroutine factory bound to this appliance. build_send only uses it
+            # when the LAN socket is unavailable, so LAN-reachable devices are
+            # unaffected.
+            _cloud = self._cloud
+            cloud_send_factory = (
+                (
+                    lambda frame, _id=device["device_id"], _c=_cloud: (
+                        _c.send_transparent(
+                            _id,
+                            frame,
+                        )
+                    )
+                )
+                if _cloud is not None
+                else None
+            )
             for key in keys.values():
                 dev = device_selector(
                     name=device["device_id"],
@@ -218,6 +250,7 @@ class MideaCLI:
                     serial_number=device["sn"],
                     cloud_name=getattr(self.namespace, "cloud_name", None),
                     cert_bundle=cert_bundle,
+                    cloud_send_factory=cloud_send_factory,
                 )
                 _LOGGER.debug("Opening socket for device.")
                 if await dev.connect():
@@ -285,15 +318,17 @@ class MideaCLI:
         cloud: MideaCloud,
         device_type: int,
         device_sn: str,
-        model: str | None,
+        model_number: int | str | None,
         manufacturer_code: str = "0000",
+        *,
+        download_plugin: bool = True,
     ) -> None:
         """Download the lua and plugin files for a single device."""
         _LOGGER.debug(
             "Download lua file for %s [%s] %s",
             device_sn,
             hex(device_type),
-            model,
+            model_number,
         )
         # A plain error (no traceback) is the right output for the expected
         # NotImplementedError limitations below, so TRY400 (use
@@ -303,7 +338,7 @@ class MideaCLI:
                 str(Path()),
                 device_type,
                 device_sn,
-                model,
+                model_number,
                 manufacturer_code,
             )
             _LOGGER.info("Downloaded lua file: %s", lua)
@@ -322,6 +357,13 @@ class MideaCLI:
                 "Failed to download lua file for %s [%s].",
                 device_sn,
                 hex(device_type),
+            )
+            return
+
+        if not download_plugin:
+            _LOGGER.warning(
+                "Lua download attempted, but an exact plugin cannot be selected "
+                "without the device model (the 8-character SN8/appModel).",
             )
             return
 
@@ -354,8 +396,8 @@ class MideaCLI:
         cloud: MideaCloud,
         device_id: int,
         device_type: int,
-    ) -> tuple[str, str | None, str] | None:
-        """Resolve (serial, model, manufacturer_code) from the cloud account.
+    ) -> tuple[str, int | str | None, str] | None:
+        """Resolve (serial, modelNumber, manufacturer_code) from the cloud.
 
         TLS devices report no usable LAN serial, so the discovery result only
         carries the device id and type. Match the account entry by id first --
@@ -368,12 +410,16 @@ class MideaCLI:
         """
         appliances = await cloud.list_appliances(home_id=None) or {}
         if (appliance := appliances.get(device_id)) is not None:
-            return appliance["sn"], appliance["model"], appliance["manufacturer_code"]
+            return (
+                appliance["sn"],
+                appliance.get("model_number"),
+                appliance["manufacturer_code"],
+            )
         matches = [a for a in appliances.values() if a["type"] == device_type]
         if len(matches) == 1:
             return (
                 matches[0]["sn"],
-                matches[0]["model"],
+                matches[0].get("model_number"),
                 matches[0]["manufacturer_code"],
             )
         if not matches:
@@ -386,7 +432,7 @@ class MideaCLI:
             _LOGGER.error(
                 "This device's serial is encrypted on the LAN and %d devices of "
                 "type %s exist in the cloud account; cannot pick one. Re-run with "
-                "--device-sn instead of --host to choose the serial explicitly.",
+                "--sn instead of --host to choose the serial explicitly.",
                 len(matches),
                 hex(device_type),
             )
@@ -405,8 +451,8 @@ class MideaCLI:
             return
         _, device = devices.popitem()
         device_sn = device["sn"]
-        model = device["model"]
-        manufacturer_code = "0000"
+        model_number = device.get("device_subtype")
+        manufacturer_code = f"{device.get('manufacturer_code', 0):04x}"
         # TLS (udp_version >= 4) devices expose no usable LAN serial/model: the
         # bytes are PBKDF2-encrypted, so discover() returns them empty and flags
         # the result. Resolve a real serial from the cloud account before
@@ -421,7 +467,7 @@ class MideaCLI:
                 _LOGGER.error(
                     "This device's serial is encrypted on the LAN and can only "
                     "be resolved from your cloud account. Re-run with "
-                    "--cloud-name, --username and --password so the serial can "
+                    "--cloud, --username and --password so the serial can "
                     "be fetched from the cloud.",
                 )
                 return
@@ -432,13 +478,52 @@ class MideaCLI:
             )
             if resolved is None:
                 return
-            device_sn, model, manufacturer_code = resolved
+            device_sn, model_number, manufacturer_code = resolved
         await self._download_device(
             cloud,
             device["type"],
             device_sn,
-            model,
+            model_number,
             manufacturer_code,
+        )
+
+    @staticmethod
+    def _synthetic_serial(device_type: int, device_model: str | None) -> str:
+        """Build the SN-shaped lookup key expected by Midea cloud APIs.
+
+        The cloud reads the appliance model (SN8/appModel) from bytes 9..16 of
+        the serial. The remaining serial bytes are not part of lua/plugin
+        selection, but the API still validates the complete 32-character
+        shape, so fill them deterministically when the real serial is unknown.
+        """
+        model = device_model or SYNTHETIC_SN_FILL * SN8_LENGTH
+        prefix = f"0000{device_type:02X}000"
+        suffix = SYNTHETIC_SN_FILL * (
+            SERIAL_TYPE1_LENGTH - SYNTHETIC_SN_PREFIX_LENGTH - SN8_LENGTH
+        )
+        return f"{prefix}{model}{suffix}"
+
+    async def _download_by_identity(self, cloud: MideaCloud) -> None:
+        """Download with an explicit type plus model and/or subtype."""
+        if not self.namespace.device_type:
+            _LOGGER.error(
+                "--type is required when downloading without --host or --sn.",
+            )
+            return
+        device_type = int.from_bytes(self.namespace.device_type)
+        device_model = self.namespace.device_model
+        if device_model is not None and len(device_model) != SN8_LENGTH:
+            _LOGGER.error(
+                "--model must be the 8-character SN8/appModel value.",
+            )
+            return
+        device_sn = self._synthetic_serial(device_type, device_model)
+        await self._download_device(
+            cloud,
+            device_type,
+            device_sn,
+            self.namespace.device_subtype,
+            download_plugin=device_model is not None,
         )
 
     async def _download_by_sn(self, cloud: MideaCloud, device_sn: str) -> None:
@@ -448,7 +533,7 @@ class MideaCLI:
         the legacy behavior intact while fixing device types the serial number
         cannot express:
 
-        1. an explicit ``--device-type`` argument;
+        1. an explicit ``--type`` argument;
         2. the device's entry in the cloud account -- authoritative, and needed
            because some serials (e.g. air conditioners) carry ``00`` where the
            type byte would be;
@@ -462,11 +547,11 @@ class MideaCLI:
                 cloud,
                 device_type,
                 device_sn,
-                str(device_sn[9:17]),
+                self.namespace.device_subtype,
             )
             return
 
-        # 2. resolve type/model from the cloud account (fixes AC-style serials)
+        # 2. resolve type/subtype from the cloud account (fixes AC-style serials)
         appliances = await cloud.list_appliances(home_id=None) or {}
         appliance = next(
             (a for a in appliances.values() if a["sn"] == device_sn),
@@ -477,7 +562,11 @@ class MideaCLI:
                 cloud,
                 appliance["type"],
                 device_sn,
-                appliance["model"],
+                (
+                    self.namespace.device_subtype
+                    if self.namespace.device_subtype is not None
+                    else appliance.get("model_number")
+                ),
                 appliance["manufacturer_code"],
             )
             return
@@ -491,19 +580,21 @@ class MideaCLI:
             cloud,
             device_type,
             device_sn,
-            str(device_sn[9:17]),
+            self.namespace.device_subtype,
         )
 
     async def download(self) -> None:
         """Download lua and plugin files from the cloud.
 
-        The target device(s) are resolved in one of three ways:
+        The target device(s) are resolved in one of four ways:
 
-        * ``--host``: discover the device on the LAN; its type and model come
-          from the discovery reply.
-        * ``--device-sn``: download a single device by serial number (see
+        * ``--host``: discover the device on the LAN; its type, model, and
+          subtype come from the discovery reply.
+        * ``--sn``: download a single device by serial number (see
           :meth:`_download_by_sn` for how the device type is resolved).
-        * neither: download for every device in the cloud account.
+        * ``--type`` with model/subtype metadata: synthesize the lookup
+          serial shape without requiring the real serial.
+        * no identity arguments: download every device in the cloud account.
         """
         cloud = await self._get_cloud()
         _LOGGER.debug("Try to authenticate to the cloud.")
@@ -521,6 +612,18 @@ class MideaCLI:
             await self._download_by_sn(cloud, str(self.namespace.device_sn))
             return
 
+        # explicit identity without a complete serial: synthesize only the SN
+        # shape the cloud validates. Lua matching uses type + modelNumber
+        # (subtype) and/or the SN8 at serial positions 9..16; plugin matching
+        # uses type + SN8.
+        if (
+            self.namespace.device_type
+            or self.namespace.device_model is not None
+            or self.namespace.device_subtype is not None
+        ):
+            await self._download_by_identity(cloud)
+            return
+
         # no host and no SN: download every device in the cloud account
         appliances = await cloud.list_appliances(home_id=None) or {}
         if not appliances:
@@ -532,7 +635,7 @@ class MideaCLI:
                 cloud,
                 appliance["type"],
                 appliance["sn"],
-                appliance["model"],
+                appliance.get("model_number"),
                 appliance["manufacturer_code"],
             )
 
@@ -618,7 +721,11 @@ class MideaCLI:
                 device_list[0].device_id,
                 device_list[0].device_type,
             )
-            device_list[0].set_attribute(
+            # set_attribute is synchronous; run it off the event loop so the
+            # cloud coro factory can bridge back via run_coroutine_threadsafe
+            # without occupying the loop thread (which would deadlock).
+            await asyncio.to_thread(
+                device_list[0].set_attribute,
                 self.namespace.attribute,
                 self._cast_attr_value(),
             )
@@ -722,10 +829,18 @@ def main() -> NoReturn:
         help="Set cloud password",
     )
     common_parser.add_argument(
-        "--cloud-name",
+        "--cloud",
         "-cn",
+        dest="cloud_name",
         type=str,
         help="Set Cloud name",
+        choices=SUPPORTED_CLOUDS.keys(),
+    )
+    common_parser.add_argument(
+        "--cloud-name",
+        dest="cloud_name",
+        type=str,
+        help=SUPPRESS,
         choices=SUPPORTED_CLOUDS.keys(),
     )
 
@@ -774,15 +889,52 @@ def main() -> NoReturn:
 
     download_parser = subparsers.add_parser(
         "download",
-        description="Download lua scripts from cloud.",
+        description="Download lua scripts and plugins from cloud.",
         parents=[common_parser],
     )
     download_parser.add_argument(
-        "--device-type",
-        help="Device Type",
+        "--type",
+        dest="device_type",
+        help="Hexadecimal device type.",
         type=bytes.fromhex,
     )
-    download_parser.add_argument("--device-sn", help="Device SN")
+    download_parser.add_argument(
+        "--device-type",
+        dest="device_type",
+        help=SUPPRESS,
+        type=bytes.fromhex,
+    )
+    download_parser.add_argument(
+        "--sn",
+        dest="device_sn",
+        help="Complete device serial number.",
+    )
+    download_parser.add_argument(
+        "--device-sn",
+        dest="device_sn",
+        help=SUPPRESS,
+    )
+    download_parser.add_argument(
+        "--model",
+        dest="device_model",
+        help="8-character device SN8/appModel (a full SN is not required).",
+    )
+    download_parser.add_argument(
+        "--device-model",
+        dest="device_model",
+        help=SUPPRESS,
+    )
+    download_parser.add_argument(
+        "--subtype",
+        dest="device_subtype",
+        help="Device subtype/cloud modelNumber.",
+    )
+    download_parser.add_argument(
+        "--device-subtype",
+        "--model-number",
+        dest="device_subtype",
+        help=SUPPRESS,
+    )
     download_parser.add_argument(
         "--host",
         help="IP Address of the device.",

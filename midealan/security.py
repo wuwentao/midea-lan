@@ -34,6 +34,7 @@ MSGTYPE_HANDSHAKE_REQUEST = 0x0
 MSGTYPE_HANDSHAKE_RESPONSE = 0x1
 MSGTYPE_ENCRYPTED_RESPONSE = 0x3
 MSGTYPE_ENCRYPTED_REQUEST = 0x6
+MSGTYPE_PLAINTEXT = 0xF
 TCP_KEY_RESPONSE_LENGTH = 64
 AES_KEY_LENGTH = 16
 # luaGetCbc derives a 16-byte key and 16-byte IV from a sha256 hex digest:
@@ -379,9 +380,11 @@ class LocalSecurity:
                 "x",
             ),
         )
-        self._tcp_key: bytes
+        self._tcp_key: bytes | None = None
         self._request_count = 0
-        self._response_count = 0
+        # The official SDK resets recvCount to -1 when a TCP key is installed.
+        # That lets the first authenticated response carry counter zero.
+        self._response_count = -1
 
     def aes_decrypt(self, raw: bytes) -> bytearray:
         """Decrypt AES."""
@@ -424,14 +427,27 @@ class LocalSecurity:
             raise DataSignDoesntMatch
         self._tcp_key = strxor(plain, bytes(key))
         self._request_count = 0
-        self._response_count = 0
+        self._response_count = -1
         return self._tcp_key
+
+    def reset_8370_session(self) -> None:
+        """Discard classic-V3 session state before a new TCP handshake."""
+        self._tcp_key = None
+        self._request_count = 0
+        self._response_count = -1
 
     def encode_8370(self, data: bytes, msgtype: int) -> bytes:
         """Encode 8370 data."""
+        if msgtype not in (MSGTYPE_HANDSHAKE_REQUEST, MSGTYPE_ENCRYPTED_REQUEST):
+            raise MessageWrongFormat(
+                f"unexpected outbound 8370 msgtype 0x{msgtype:x}",
+            )
         header = bytearray([HEADER_8370_1ST_BYTE, HEADER_8370_2ND_BYTE])
         size, padding = len(data), 0
-        if msgtype in (MSGTYPE_ENCRYPTED_RESPONSE, MSGTYPE_ENCRYPTED_REQUEST):
+        if msgtype == MSGTYPE_ENCRYPTED_REQUEST:
+            tcp_key = self._tcp_key
+            if tcp_key is None:
+                raise CannotAuthenticate("8370 session key is not established")
             if (size + COUNTER_8370_LENGTH) % AES_BLOCK_SIZE != 0:
                 padding = AES_BLOCK_SIZE - (
                     (size + COUNTER_8370_LENGTH) & AES_BLOCK_MASK
@@ -446,41 +462,77 @@ class LocalSecurity:
         self._request_count += 1
         if self._request_count >= MAX_DOUBLE_BYTE_VALUE:
             self._request_count = 0
-        if msgtype in (MSGTYPE_ENCRYPTED_RESPONSE, MSGTYPE_ENCRYPTED_REQUEST):
+        if msgtype == MSGTYPE_ENCRYPTED_REQUEST:
             sign = sha256(header + data).digest()
-            data = self.aes_cbc_encrypt(raw=data, key=self._tcp_key) + sign
+            data = self.aes_cbc_encrypt(raw=data, key=cast("bytes", tcp_key)) + sign
         return bytes(header + data)
 
     def decode_8370(self, data: bytes) -> tuple[list, bytes]:
-        """Decode 8370 data."""
-        if len(data) < MIN_DECODE_8370_DATA_LENGTH:
-            return [], data
-        header = data[:6]
-        if header[0] != HEADER_8370_1ST_BYTE or header[1] != HEADER_8370_2ND_BYTE:
-            raise MessageWrongFormat("not an 8370 message")
-        size = int.from_bytes(header[2:4], "big") + 8
-        leftover = None
-        if len(data) > size:
-            leftover = data[size:]
-            data = data[:size]
-        elif len(data) < size:
-            return [], data
-        if header[4] != HEADER_8370_4TH_BYTE:
-            raise MessageWrongFormat("missing byte 4")
+        """Decode complete inbound 8370 frames and retain an incomplete tail."""
+        packets: list[bytes] = []
+        while data:
+            if len(data) < MIN_DECODE_8370_DATA_LENGTH:
+                return packets, data
+            header = data[:MIN_DECODE_8370_DATA_LENGTH]
+            if header[0] != HEADER_8370_1ST_BYTE or header[1] != HEADER_8370_2ND_BYTE:
+                raise MessageWrongFormat("not an 8370 message")
+            if header[4] != HEADER_8370_4TH_BYTE:
+                raise MessageWrongFormat("missing byte 4")
+            size = int.from_bytes(header[2:4], "big") + 8
+            if len(data) < size:
+                return packets, data
+            frame = data[:size]
+            data = data[size:]
+            packets.append(self._decode_8370_frame(frame))
+        return packets, b""
+
+    def _decode_8370_frame(self, frame: bytes) -> bytes:
+        """Authenticate and decode one complete inbound 8370 frame."""
+        header = frame[:MIN_DECODE_8370_DATA_LENGTH]
         padding = header[5] >> 4
         msgtype = header[5] & 0xF
-        data = data[6:]
-        if msgtype in (MSGTYPE_ENCRYPTED_RESPONSE, MSGTYPE_ENCRYPTED_REQUEST):
-            sign = data[-SIGNATURE_8370_LENGTH:]
-            data = data[:-SIGNATURE_8370_LENGTH]
-            data = self.aes_cbc_decrypt(raw=data, key=self._tcp_key)
-            if sha256(header + data).digest() != sign:
-                raise DataSignDoesntMatch
-            if padding:
-                data = data[:-padding]
-        self._response_count = int.from_bytes(data[:COUNTER_8370_LENGTH], "big")
-        data = data[COUNTER_8370_LENGTH:]
-        if leftover:
-            packets, incomplete = self.decode_8370(leftover)
-            return [data, *packets], incomplete
-        return [data], b""
+        data = frame[MIN_DECODE_8370_DATA_LENGTH:]
+        if msgtype == MSGTYPE_PLAINTEXT:
+            if padding != 0:
+                raise MessageWrongFormat("invalid plaintext 8370 frame")
+            plain = data[COUNTER_8370_LENGTH:]
+            # The official SDK recognizes type 0xF as plaintext. After key
+            # agreement the only plaintext control value we need is ERROR;
+            # accepting arbitrary appliance payloads here would bypass the
+            # authenticated type-0x3 channel (midea-lan issue #346).
+            if plain != b"ERROR":
+                raise MessageWrongFormat("unexpected plaintext 8370 message")
+            return plain
+        if msgtype != MSGTYPE_ENCRYPTED_RESPONSE:
+            raise MessageWrongFormat(
+                f"unexpected inbound 8370 msgtype 0x{msgtype:x}",
+            )
+        encrypted_length = len(data) - SIGNATURE_8370_LENGTH
+        if encrypted_length < AES_BLOCK_SIZE or encrypted_length % AES_BLOCK_SIZE:
+            raise MessageWrongFormat("invalid encrypted 8370 frame length")
+        if self._tcp_key is None:
+            raise CannotAuthenticate("8370 session key is not established")
+        sign = data[-SIGNATURE_8370_LENGTH:]
+        encrypted = data[:-SIGNATURE_8370_LENGTH]
+        plain = self.aes_cbc_decrypt(raw=encrypted, key=self._tcp_key)
+        if sha256(header + plain).digest() != sign:
+            raise DataSignDoesntMatch
+        if padding:
+            if padding >= len(plain) - COUNTER_8370_LENGTH + 1:
+                raise MessageWrongFormat("invalid 8370 padding")
+            plain = plain[:-padding]
+        response_count = int.from_bytes(
+            plain[:COUNTER_8370_LENGTH],
+            "big",
+        )
+        self._validate_8370_response_count(response_count)
+        return plain[COUNTER_8370_LENGTH:]
+
+    def _validate_8370_response_count(self, response_count: int) -> None:
+        """Reject backward/repeated counters while preserving the SDK rollover."""
+        expected_floor = (self._response_count + 1) % MAX_DOUBLE_BYTE_VALUE
+        rollover = expected_floor == MAX_DOUBLE_BYTE_VALUE - 1 and response_count == 0
+        repeated = response_count == self._response_count
+        if repeated or (response_count < expected_floor and not rollover):
+            raise MessageWrongFormat("replayed 8370 response counter")
+        self._response_count = response_count

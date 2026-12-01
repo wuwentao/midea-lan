@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import re
+import threading
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -41,10 +42,11 @@ from midealan.tls import (
 )
 from tests.tls_test import _DEVICE_ID, _make_bundle, _SimulatedDevice
 
-# A valid 72-byte V3 (8370) handshake reply: 40 leading bytes then 32 bytes of
-# key material at [8:72] that tcp_key() accepts for the shared test token/key.
+# A valid 72-byte V3 (8370) type-0x1 handshake reply. Its 64 bytes at [8:72]
+# are key material that tcp_key() accepts for the shared test token/key.
 _AUTH_RESPONSE = bytes(
-    [0x00] * (8 + 32)
+    [0x83, 0x70, 0x00, 0x40, 0x20, 0x01]
+    + [0x00] * (2 + 32)
     + [
         0xCE,
         0x8C,
@@ -80,6 +82,7 @@ _AUTH_RESPONSE = bytes(
         0x6F,
     ],
 )
+_AUTH_ERROR_RESPONSE = b"\x83\x70\x00\x05\x20\x0f\x00\x00ERROR"
 
 
 class _DictDevice(MideaDevice):
@@ -591,14 +594,31 @@ class TestMideaDevice:
         assert self.device.available is False
 
     @pytest.mark.asyncio
+    async def test_connect_rejects_stream_detached_during_auth(self) -> None:
+        """A concurrent close prevents connect from reporting stale success."""
+        reader, writer = self._stream_mocks()
+
+        async def close_during_auth() -> None:
+            self.device.close_socket()
+
+        with (
+            patch("asyncio.open_connection", AsyncMock(return_value=(reader, writer))),
+            patch.object(self.device, "authenticate", side_effect=close_during_auth),
+        ):
+            assert await self.device.connect() is False
+        assert self.device._reader is None
+        assert self.device._writer is None
+
+    @pytest.mark.asyncio
     async def test_authenticate(self) -> None:
         """Test authenticate: no socket, a truncated reply, then success."""
         reader, writer = self._stream_mocks(
-            # First a short reply (peer closed early) -> IncompleteReadError ->
-            # AuthException; then the full handshake frame -> success.
+            # First a short header (peer closed early) -> AuthException; then
+            # the full handshake frame in header/body reads -> success.
             readexactly_side_effect=[
-                asyncio.IncompleteReadError(partial=b"\x00\x00", expected=72),
-                _AUTH_RESPONSE,
+                asyncio.IncompleteReadError(partial=b"\x00\x00", expected=6),
+                _AUTH_RESPONSE[:6],
+                _AUTH_RESPONSE[6:],
             ],
         )
         self.device._reader = None
@@ -621,10 +641,9 @@ class TestMideaDevice:
         self.device._writer = self._stream_mocks()[1]
 
         # Deliver only the first chunk, then start authenticate and let it reach
-        # the handshake read. readexactly(72) must keep waiting on 40 buffered
-        # bytes; a plain read(72) would return those 40 bytes and finish the
-        # task now (then mis-key or error), so `not task.done()` is what proves
-        # the whole frame is reassembled before use.
+        # the declared-length body read. It must keep waiting on 40 buffered
+        # bytes; a plain read would return them and finish the task now (then
+        # mis-key or error), so `not task.done()` proves reassembly before use.
         reader.feed_data(_AUTH_RESPONSE[:40])
         task = asyncio.create_task(self.device.authenticate())
         for _ in range(10):
@@ -654,10 +673,140 @@ class TestMideaDevice:
             await self.device.authenticate()
 
     @pytest.mark.asyncio
+    async def test_authenticate_plaintext_error_fails_immediately(self) -> None:
+        """A short framed type-0xF ERROR is parsed instead of waiting for 72 bytes."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(_AUTH_ERROR_RESPONSE)
+        self.device._reader = reader
+        self.device._writer = self._stream_mocks()[1]
+
+        with pytest.raises(AuthException):
+            await self.device.authenticate()
+
+    @pytest.mark.asyncio
+    async def test_authenticate_rejects_other_plaintext(self) -> None:
+        """A type-0xF auth frame is valid only when its body is ERROR."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"\x83\x70\x00\x05\x20\x0f\x00\x00NOPE!")
+        self.device._reader = reader
+        self.device._writer = self._stream_mocks()[1]
+
+        with pytest.raises(AuthException):
+            await self.device.authenticate()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "response",
+        [
+            b"\x00\x00\x00\x40\x20\x01",
+            b"\x83\x70\x00\x40\x20\x03",
+            b"\x83\x70\x00\x3f\x20\x01",
+            b"\x83\x70\x00\x40\x21\x01",
+            b"\x83\x70\x00\x40\x20\x11",
+        ],
+    )
+    async def test_authenticate_rejects_invalid_header(self, response: bytes) -> None:
+        """Bad magic, type, declared length, or byte four is an auth failure."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(response)
+        self.device._reader = reader
+        self.device._writer = self._stream_mocks()[1]
+
+        with pytest.raises(AuthException):
+            await self.device.authenticate()
+
+    @pytest.mark.asyncio
+    async def test_recv_8370_auth_frame_without_reader(self) -> None:
+        """The auth-frame reader requires an installed stream reader."""
+        self.device._reader = None
+        with pytest.raises(SocketException):
+            await self.device._recv_8370_auth_frame()
+
+    @pytest.mark.asyncio
+    async def test_authenticate_resets_handshake_counter(self) -> None:
+        """A reconnect emits a counter-zero handshake despite prior traffic."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(_AUTH_RESPONSE)
+        _, writer = self._stream_mocks()
+        self.device._reader = reader
+        self.device._writer = writer
+        self.device._security._request_count = 42
+
+        await self.device.authenticate()
+
+        request = writer.write.call_args.args[0]
+        assert request[6:8] == b"\x00\x00"
+        assert self.device._security._request_count == 0
+
+    @pytest.mark.asyncio
+    async def test_authenticate_rejects_response_from_stale_stream(self) -> None:
+        """A detached stream cannot install its handshake key into a new session."""
+        reader, writer = self._stream_mocks()
+        self.device._reader = reader
+        self.device._writer = writer
+
+        async def detach_stream(_reader: asyncio.StreamReader) -> bytes:
+            self.device._reader = asyncio.StreamReader()
+            return _AUTH_RESPONSE
+
+        with (
+            patch.object(
+                self.device,
+                "_recv_8370_auth_frame",
+                side_effect=detach_stream,
+            ),
+            pytest.raises(AuthException),
+        ):
+            await self.device.authenticate()
+        assert self.device._security._tcp_key is None
+
+    @pytest.mark.asyncio
+    async def test_authenticate_key_install_is_atomic_with_socket_close(self) -> None:
+        """An off-thread close cannot reset then be overwritten by auth."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(_AUTH_RESPONSE)
+        _, writer = self._stream_mocks()
+        self.device._reader = reader
+        self.device._writer = writer
+        close_started = threading.Event()
+        close_finished = threading.Event()
+        close_thread: threading.Thread | None = None
+        original_tcp_key = self.device._security.tcp_key
+
+        def install_while_closing(
+            response: bytes,
+            key: bytes | bytearray | memoryview,
+        ) -> bytes:
+            nonlocal close_thread
+
+            def close_from_executor() -> None:
+                close_started.set()
+                self.device.close_socket()
+                close_finished.set()
+
+            close_thread = threading.Thread(target=close_from_executor)
+            close_thread.start()
+            assert close_started.wait(timeout=1)
+            assert not close_finished.wait(timeout=0.05)
+            return original_tcp_key(response, key)
+
+        with patch.object(
+            self.device._security,
+            "tcp_key",
+            side_effect=install_while_closing,
+        ):
+            await self.device.authenticate()
+
+        assert close_thread is not None
+        await asyncio.to_thread(close_thread.join, 1)
+        assert close_finished.is_set()
+        assert self.device._security._tcp_key is None
+
+    @pytest.mark.asyncio
     async def test_send_message(self) -> None:
         """Test send message."""
         reader, writer = self._stream_mocks(
-            readexactly_side_effect=[_AUTH_RESPONSE],
+            readexactly_side_effect=[_AUTH_RESPONSE[:6], _AUTH_RESPONSE[6:]],
         )
         self.device._reader = reader
         self.device._writer = writer
@@ -799,6 +948,306 @@ class TestMideaDevice:
         cmd.serialize.assert_called_once()
         send_mock.assert_called_once()
         assert send_mock.call_args.kwargs["query"] is True
+
+    def test_set_cloud_send_factory(self) -> None:
+        """set_cloud_send_factory stores the coroutine factory."""
+        assert self.device._cloud_send_factory is None
+        factory = MagicMock()
+        self.device.set_cloud_send_factory(factory)
+        assert self.device._cloud_send_factory is factory
+
+    def test_build_send_cloud_off_loop_raises(self) -> None:
+        """Off-loop with no socket: build_send rejects the cloud send explicitly.
+
+        A device with no open socket has no stream loop either -- connect() and
+        close_socket() set and clear _reader and _stream_loop together -- so an
+        off-loop caller (e.g. set_attribute from an executor thread) has no event
+        loop to run the cloud coroutine on. build_send must raise rather than
+        create a coroutine it cannot await (the socketless cloud-only run mode is
+        a follow-up PR). The factory must never be called, so no un-awaited
+        coroutine is left behind and no command is silently dropped.
+        """
+        cmd = MagicMock()
+        cmd.serialize.return_value = bytearray([0xAA, 0x0C])
+        factory = MagicMock()
+        self.device.set_cloud_send_factory(factory)
+        # _reader is None (default) -> cloud branch; _running_loop None -> off-loop.
+        with (
+            patch("midealan.device._running_loop", return_value=None),
+            patch.object(self.device, "_dispatch_decoded_message") as dispatch_mock,
+            pytest.raises(SocketException),
+        ):
+            self.device.build_send(cmd)
+        factory.assert_not_called()
+        dispatch_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_build_send_cloud_on_loop(self) -> None:
+        """On-loop: build_send fires a task, dispatches the reply, resolves future.
+
+        On the device event loop (the refresh_status path) a running loop exists
+        even with no socket, so the cloud send runs as a fire-and-forget task
+        that dispatches the decoded reply and resolves _cloud_reply_future -- no
+        dependency on _stream_loop (which is None without a socket).
+        """
+        cmd = MagicMock()
+        cmd.serialize.return_value = bytearray([0xAA, 0x0C])
+        reply = bytes([0xAA, 0x1E])
+        factory = AsyncMock(return_value=reply)
+        self.device.set_cloud_send_factory(factory)
+        # _reader is None (default) -> cloud path; _available is irrelevant.
+        with (
+            patch.object(self.device, "send_message") as send_mock,
+            patch.object(self.device, "_dispatch_decoded_message") as dispatch_mock,
+        ):
+            self.device.build_send(cmd)
+            # The future must exist before we yield so _await_query_reply can
+            # pick it up synchronously.
+            future = self.device._cloud_reply_future
+            assert future is not None
+            # Yield inside the patch context so the task runs while
+            # _dispatch_decoded_message is still mocked.
+            await asyncio.sleep(0)
+            factory.assert_called_once_with(bytes([0xAA, 0x0C]))
+            dispatch_mock.assert_called_once_with(reply)
+            assert future.result() == reply
+            send_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_run_cloud_send_and_dispatch_reply(self) -> None:
+        """Helper dispatches a reply frame and resolves the future with it."""
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[bytes | None] = loop.create_future()
+        reply = bytes([0xAA, 0x1E])
+
+        async def _coro() -> bytes | None:
+            return reply
+
+        with patch.object(self.device, "_dispatch_decoded_message") as dispatch_mock:
+            await self.device._run_cloud_send_and_dispatch(
+                _coro(),
+                future,
+                self.device._cloud_send_generation,
+            )
+        dispatch_mock.assert_called_once_with(reply)
+        assert future.result() == reply
+
+    @pytest.mark.asyncio
+    async def test_run_cloud_send_and_dispatch_none(self) -> None:
+        """A None reply dispatches nothing and resolves the future with None."""
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[bytes | None] = loop.create_future()
+
+        async def _coro() -> bytes | None:
+            return None
+
+        with patch.object(self.device, "_dispatch_decoded_message") as dispatch_mock:
+            await self.device._run_cloud_send_and_dispatch(
+                _coro(),
+                future,
+                self.device._cloud_send_generation,
+            )
+        dispatch_mock.assert_not_called()
+        assert future.result() is None
+
+    @pytest.mark.asyncio
+    async def test_run_cloud_send_and_dispatch_error(self) -> None:
+        """A sender error is swallowed, logged, and resolves the future with None.
+
+        The task is fire-and-forget: an exception must not propagate off it (it
+        would otherwise surface as an unretrieved task exception), and the
+        waiter must see the None outcome as an unanswered reply.
+        """
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[bytes | None] = loop.create_future()
+
+        async def _coro() -> bytes | None:
+            error_message = "cloud boom"
+            raise RuntimeError(error_message)
+
+        with patch.object(self.device, "_dispatch_decoded_message") as dispatch_mock:
+            await self.device._run_cloud_send_and_dispatch(
+                _coro(),
+                future,
+                self.device._cloud_send_generation,
+            )
+        dispatch_mock.assert_not_called()
+        assert future.result() is None
+
+    @pytest.mark.asyncio
+    async def test_run_cloud_send_and_dispatch_future_already_done(self) -> None:
+        """A late reply on a cancelled probe future is dropped, not dispatched.
+
+        When a probe attempt times out, _await_query_reply cancels the future.
+        A stale task that finishes afterwards must neither raise
+        InvalidStateError resolving the already-done future nor dispatch its
+        late reply into device state (that attempt was abandoned, and a retry
+        may already own a fresh future).
+        """
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[bytes | None] = loop.create_future()
+        future.cancel()  # waiter already gave up (wait_for timed out)
+        reply = bytes([0xAA, 0x1E])
+
+        async def _coro() -> bytes | None:
+            return reply
+
+        with patch.object(self.device, "_dispatch_decoded_message") as dispatch_mock:
+            # Must not raise on the already-cancelled future, and must not
+            # dispatch the late reply.
+            await self.device._run_cloud_send_and_dispatch(
+                _coro(),
+                future,
+                self.device._cloud_send_generation,
+            )
+        dispatch_mock.assert_not_called()
+        assert future.cancelled()
+
+    @pytest.mark.asyncio
+    async def test_run_cloud_send_and_dispatch_stale_generation(self) -> None:
+        """A reply scheduled before a connection reset is dropped, not dispatched.
+
+        close_socket bumps _cloud_send_generation while a cloud send is still in
+        flight (most notably from the unchecked periodic refresh, whose future is
+        never awaited or cancelled). The late reply must not dispatch into the
+        next connection's state, where it would clear _appliance_query and make
+        the reconnect skip protocol detection.
+        """
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[bytes | None] = loop.create_future()
+        reply = bytes([0xAA, 0x1E])
+
+        async def _coro() -> bytes | None:
+            # The connection is torn down while the cloud round-trip is in
+            # flight; close_socket bumps the generation under the state lock.
+            self.device._cloud_send_generation += 1
+            return reply
+
+        with patch.object(self.device, "_dispatch_decoded_message") as dispatch_mock:
+            # Scheduled at the pre-reset generation; the device's counter has
+            # since moved on, so the reply is recognized as stale.
+            await self.device._run_cloud_send_and_dispatch(_coro(), future, 0)
+        dispatch_mock.assert_not_called()
+        # The waiter still sees the outcome (it resolves with the reply bytes
+        # even though dispatch was skipped -- the send itself succeeded).
+        assert future.result() == reply
+
+    def test_build_send_prefers_lan_when_reader_set(self) -> None:
+        """A device with an open socket uses LAN even if _available is False."""
+        cmd = MagicMock()
+        cmd.serialize.return_value = bytearray([0xAA, 0x0C])
+        factory = MagicMock()
+        self.device.set_cloud_send_factory(factory)
+        # Simulate a socket that is open but check_protocol has not finished yet.
+        self.device._reader = MagicMock()
+        self.device._available = False
+        with patch.object(self.device, "send_message") as send_mock:
+            self.device.build_send(cmd)
+        factory.assert_not_called()
+        send_mock.assert_called_once()
+
+    def test_build_send_prefers_lan_when_available(self) -> None:
+        """A LAN-reachable device with an open socket ignores the cloud factory."""
+        cmd = MagicMock()
+        cmd.serialize.return_value = bytearray([0xAA, 0x0C])
+        factory = MagicMock()
+        self.device.set_cloud_send_factory(factory)
+        # Both _reader set and _available True: unambiguously LAN-reachable.
+        self.device._reader = MagicMock()
+        self.device._available = True
+        with patch.object(self.device, "send_message") as send_mock:
+            self.device.build_send(cmd)
+        factory.assert_not_called()
+        send_mock.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_await_query_reply_cloud_future_reply(self) -> None:
+        """_await_query_reply returns when the cloud future delivers a reply."""
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[bytes | None] = loop.create_future()
+        self.device._reader = None
+        self.device._cloud_reply_future = future
+        # The dispatch task already delivered a reply before the waiter runs.
+        future.set_result(bytes([0xAA, 0x1E]))
+        # Returns normally (a real reply arrived): not SocketException/TimeoutError.
+        await self.device._await_query_reply()
+        # Future consumed; slot cleared.
+        assert self.device._cloud_reply_future is None
+
+    @pytest.mark.asyncio
+    async def test_await_query_reply_cloud_future_none_is_timeout(self) -> None:
+        """A None cloud outcome is treated as a timed-out (unanswered) reply.
+
+        A failed or answer-less cloud send resolves the future with None; the
+        waiter must raise TimeoutError so the probe records the command as
+        unsupported instead of as answered.
+        """
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[bytes | None] = loop.create_future()
+        self.device._reader = None
+        self.device._cloud_reply_future = future
+        # Sent, but the cloud held no synchronous answer (or the send failed).
+        future.set_result(None)
+        with pytest.raises(TimeoutError):
+            await self.device._await_query_reply()
+
+    @pytest.mark.asyncio
+    async def test_await_query_reply_cloud_future_timeout(self) -> None:
+        """_await_query_reply raises TimeoutError when the future never resolves."""
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[bytes | None] = loop.create_future()
+        self.device._reader = None
+        self.device._cloud_reply_future = future
+        with (
+            patch("midealan.device.QUERY_TIMEOUT", 0.001),
+            pytest.raises(TimeoutError),
+        ):
+            await self.device._await_query_reply()
+        # wait_for cancels the pending future on timeout.
+        assert future.cancelled()
+
+    @pytest.mark.asyncio
+    async def test_await_query_reply_cloud_future_already_expired(self) -> None:
+        """Cloud-future path raises TimeoutError when the deadline is already past."""
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[bytes | None] = loop.create_future()
+        self.device._reader = None
+        self.device._cloud_reply_future = future
+        # Make monotonic() return a value past the deadline on the second call.
+        with patch("midealan.device.time") as mock_time:
+            mock_time.monotonic.side_effect = [0.0, 999.0]
+            with pytest.raises(TimeoutError):
+                await self.device._await_query_reply()
+        # The already-expired branch cancels the future before raising.
+        assert future.cancelled()
+
+    @pytest.mark.asyncio
+    async def test_await_query_reply_lan_deadline_already_expired(self) -> None:
+        """LAN loop raises TimeoutError when the deadline is past before the read."""
+        reader, writer = self._stream_mocks(read_side_effect=[bytearray([0x0])])
+        self.device._reader = reader
+        self.device._writer = writer
+        # First monotonic() call sets deadline; second returns a value past it.
+        with patch("midealan.device.time") as mock_time:
+            mock_time.monotonic.side_effect = [0.0, 999.0]
+            with pytest.raises(TimeoutError):
+                await self.device._await_query_reply()
+
+    @pytest.mark.asyncio
+    async def test_build_send_cloud_on_loop_no_reply(self) -> None:
+        """On-loop cloud path, None reply: future resolves None, nothing dispatched."""
+        cmd = MagicMock()
+        cmd.serialize.return_value = bytearray([0xAA, 0x0C])
+        factory = AsyncMock(return_value=None)
+        self.device.set_cloud_send_factory(factory)
+        with patch.object(self.device, "_dispatch_decoded_message") as dispatch_mock:
+            self.device.build_send(cmd)
+            future = self.device._cloud_reply_future
+            assert future is not None
+            # Run the task while the dispatch patch is still active.
+            await asyncio.sleep(0)
+            dispatch_mock.assert_not_called()
+            assert future.result() is None
 
     @pytest.mark.asyncio
     async def test_refresh_status(self) -> None:
@@ -2223,9 +2672,16 @@ class TestMideaDevice:
         self.device._writer = None
         self.device._buffer = b"stale"
         self.device._unsupported_protocol = ["old"]
+        self.device._security._tcp_key = bytes(32)
+        self.device._security._request_count = 9
+        self.device._security._response_count = 8
         self.device.close_socket()
         assert self.device._buffer == b""
         assert self.device._unsupported_protocol == []
+        tcp_key: object = self.device._security._tcp_key
+        assert tcp_key is None
+        assert self.device._security._request_count == 0
+        assert self.device._security._response_count == -1
 
     def test_close_socket_detaches_stream_before_reset_hook(self) -> None:
         """A reset hook cannot queue new work on the connection being closed."""

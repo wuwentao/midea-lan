@@ -115,6 +115,9 @@ class MideaC8Device(MideaDevice):
         self._pending_body: bytes | None = None
         self._pending_count = 0
         self._pending_since = 0.0
+        # True when the setpoint in the pending body is a guess: the appliance
+        # will restore a manual setpoint that has not been reported yet.
+        self._pending_guess = False
         # The appliance goes back to this setpoint when a preset or turbo ends.
         self._manual_setpoint: int | None = None
         # Counter report used as the base to see which counters are growing.
@@ -184,26 +187,41 @@ class MideaC8Device(MideaDevice):
                     attr,
                 )
                 return
-            command, expected = self._build_control(bytes(base), attr, new_value)
-            if command == base:
+            guessed = self._pending_guess
+            command, expected, known = self._build_control(
+                bytes(base),
+                attr,
+                new_value,
+            )
+            # A guessed setpoint cannot show that a temperature is already set.
+            repeated = command == base and not (
+                guessed and attr == DeviceAttributes.target_temperature
+            )
+            if repeated:
                 return
             self.build_send(MessageSet(C8_PROTOCOL_VERSION, command))
             # Recorded only once the send was accepted.
             self._pending_body = expected
+            self._pending_guess = not known
             self._pending_count += 1
             self._pending_since = self._clock()
+            if attr == DeviceAttributes.target_temperature:
+                # A temperature always becomes the manual setpoint the
+                # appliance returns to, even before it replies.
+                self._manual_setpoint = new_value
 
     def _build_control(
         self,
         base: bytes,
         attr: str,
         value: int,
-    ) -> tuple[bytes, bytes]:
+    ) -> tuple[bytes, bytes, bool]:
         """Build a control and the state the appliance takes after it.
 
         Returns
         -------
-            The status body to send and the expected status body.
+            The status body to send, the expected status body, and whether the
+            expected setpoint is known.
 
         """
         command = bytearray(base)
@@ -233,7 +251,7 @@ class MideaC8Device(MideaDevice):
                 command[MODE_BYTE] = MODE_NONE
         if setpoint is not None:
             self._write_setpoint(expected, setpoint)
-        return bytes(command), bytes(expected)
+        return bytes(command), bytes(expected), setpoint is not None
 
     @staticmethod
     def _validate(attr: str, value: bool | float | str) -> int:
@@ -285,28 +303,39 @@ class MideaC8Device(MideaDevice):
             The control still awaiting a reply, or the last reported status.
 
         """
+        self._expire_pending()
         if self._pending_body is not None:
-            if self._clock() - self._pending_since < PENDING_CONTROL_TIMEOUT_S:
-                return self._pending_body
-            self._clear_pending()
+            return self._pending_body
         return self._status_body
+
+    def _expire_pending(self) -> None:
+        """Drop a control that has waited too long for its reply."""
+        if (
+            self._pending_body is not None
+            and self._clock() - self._pending_since >= PENDING_CONTROL_TIMEOUT_S
+        ):
+            self._clear_pending()
 
     def _clear_pending(self) -> None:
         self._pending_body = None
         self._pending_count = 0
+        self._pending_guess = False
 
     def _process_status(self, status_body: bytes, message_type: MessageType) -> None:
         """Store the status and match control replies."""
         self._status_body = status_body
-        manual = not status_body[TURBO_BYTE] & TURBO_ON
-        if manual and status_body[MODE_BYTE] == MODE_NONE:
-            self._manual_setpoint = decode_setpoint(status_body[SETPOINT_CELSIUS_BYTE])
+        self._expire_pending()
         # The appliance enforces its own rules (presets, turbo), so a control is
         # confirmed by its reply and not by comparing values.
         if message_type == MessageType.set and self._pending_count:
             self._pending_count -= 1
             if not self._pending_count:
-                self._pending_body = None
+                self._clear_pending()
+        manual = not status_body[TURBO_BYTE] & TURBO_ON
+        # While controls wait for a reply, a report may predate them: the
+        # setpoint of the last control stays until the last reply arrives.
+        if manual and status_body[MODE_BYTE] == MODE_NONE and not self._pending_count:
+            self._manual_setpoint = decode_setpoint(status_body[SETPOINT_CELSIUS_BYTE])
 
     def _process_counters(self, new_status: dict[str, Any]) -> None:
         """Estimate the total energy and find which counted loads are running."""

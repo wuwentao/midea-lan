@@ -593,6 +593,66 @@ def test_leaving_without_a_known_manual_setpoint() -> None:
     assert _control(device) == (0, 0x84, 0)
     assert device._pending_body is not None
     assert device._pending_body[7] == 0x84
+    # Asking again changes nothing while the reply is pending.
+    device.set_attribute(DeviceAttributes.turbo, False)
+    assert _sent_count(device) == 1
+    assert device._pending_guess
+
+
+def test_unknown_manual_setpoint_does_not_hide_a_temperature() -> None:
+    """The setpoint the appliance returns to is a guess, so -4 may be news."""
+    device = _make_device(STATUS_TURBO)
+    device.set_attribute(DeviceAttributes.turbo, False)
+
+    device.set_attribute(DeviceAttributes.target_temperature, -4)
+
+    assert _sent_count(device) == 2
+    assert _control(device) == (0, 0x84, 0)
+    assert not device._pending_guess
+
+
+def test_manual_setpoint_follows_a_pending_temperature() -> None:
+    """A temperature sent before the reply is the one the appliance returns to."""
+    device = _make_device(STATUS_MANUAL)
+
+    device.set_attribute(DeviceAttributes.target_temperature, 8)
+    device.set_attribute(DeviceAttributes.mode, "beer")
+    device.set_attribute(DeviceAttributes.mode, "none")
+    assert device._pending_body is not None
+    assert device._pending_body[7] == 8
+
+    # The old temperature is not already set, so it is sent.
+    device.set_attribute(DeviceAttributes.target_temperature, 5)
+
+    assert _sent_count(device) == 4
+    assert _control(device)[1] == 5
+
+
+def test_report_before_the_replies_keeps_the_pending_setpoint() -> None:
+    """A report that may predate the controls does not replace their setpoint."""
+    device = _make_device(STATUS_MANUAL)
+    device.set_attribute(DeviceAttributes.target_temperature, 8)
+
+    device.process_message(STATUS_MANUAL)
+    assert device._manual_setpoint == 8
+
+    device.process_message(_sent(device, 0))
+    assert device._manual_setpoint == 8
+    # With nothing pending, a report is the truth again.
+    device.process_message(STATUS_MANUAL)
+    assert device._manual_setpoint == 5
+
+
+def test_report_after_an_expired_control_updates_the_setpoint() -> None:
+    """A control that never got a reply stops holding back reports."""
+    device = _make_device(STATUS_MANUAL)
+    device.set_attribute(DeviceAttributes.target_temperature, 8)
+    _advance(device, 5)
+
+    device.process_message(STATUS_MANUAL)
+
+    assert device._manual_setpoint == 5
+    assert device._pending_body is None
 
 
 def test_replies_end_the_pending_control() -> None:

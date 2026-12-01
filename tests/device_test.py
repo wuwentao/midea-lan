@@ -1692,10 +1692,16 @@ class TestMideaDevice:
                 raise NoSupportedProtocol
 
         with (
+            patch("midealan.device.time") as mock_time,
             patch.object(self.device, "refresh_status", side_effect=flaky),
             patch.object(self.device, "close_socket"),
             patch("midealan.device.asyncio.sleep", new_callable=AsyncMock),
         ):
+            # Pin the clock well past the stale window (_refresh_interval *
+            # CLOUD_STALE_REFRESH_LIMIT = 90s) so staleness is deterministic
+            # regardless of the host's monotonic epoch -- a bare real clock made
+            # this flaky on runners whose monotonic() was below 90.
+            mock_time.monotonic.return_value = 1000.0
             result = await self.device._cloud_probe_protocol()
         assert result is True
         # The failed attempt re-derived availability from the stale reply age.

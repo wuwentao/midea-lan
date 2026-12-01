@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import re
+import threading
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -41,10 +42,11 @@ from midealan.tls import (
 )
 from tests.tls_test import _DEVICE_ID, _make_bundle, _SimulatedDevice
 
-# A valid 72-byte V3 (8370) handshake reply: 40 leading bytes then 32 bytes of
-# key material at [8:72] that tcp_key() accepts for the shared test token/key.
+# A valid 72-byte V3 (8370) type-0x1 handshake reply. Its 64 bytes at [8:72]
+# are key material that tcp_key() accepts for the shared test token/key.
 _AUTH_RESPONSE = bytes(
-    [0x00] * (8 + 32)
+    [0x83, 0x70, 0x00, 0x40, 0x20, 0x01]
+    + [0x00] * (2 + 32)
     + [
         0xCE,
         0x8C,
@@ -80,6 +82,7 @@ _AUTH_RESPONSE = bytes(
         0x6F,
     ],
 )
+_AUTH_ERROR_RESPONSE = b"\x83\x70\x00\x05\x20\x0f\x00\x00ERROR"
 
 
 class _DictDevice(MideaDevice):
@@ -591,14 +594,31 @@ class TestMideaDevice:
         assert self.device.available is False
 
     @pytest.mark.asyncio
+    async def test_connect_rejects_stream_detached_during_auth(self) -> None:
+        """A concurrent close prevents connect from reporting stale success."""
+        reader, writer = self._stream_mocks()
+
+        async def close_during_auth() -> None:
+            self.device.close_socket()
+
+        with (
+            patch("asyncio.open_connection", AsyncMock(return_value=(reader, writer))),
+            patch.object(self.device, "authenticate", side_effect=close_during_auth),
+        ):
+            assert await self.device.connect() is False
+        assert self.device._reader is None
+        assert self.device._writer is None
+
+    @pytest.mark.asyncio
     async def test_authenticate(self) -> None:
         """Test authenticate: no socket, a truncated reply, then success."""
         reader, writer = self._stream_mocks(
-            # First a short reply (peer closed early) -> IncompleteReadError ->
-            # AuthException; then the full handshake frame -> success.
+            # First a short header (peer closed early) -> AuthException; then
+            # the full handshake frame in header/body reads -> success.
             readexactly_side_effect=[
-                asyncio.IncompleteReadError(partial=b"\x00\x00", expected=72),
-                _AUTH_RESPONSE,
+                asyncio.IncompleteReadError(partial=b"\x00\x00", expected=6),
+                _AUTH_RESPONSE[:6],
+                _AUTH_RESPONSE[6:],
             ],
         )
         self.device._reader = None
@@ -621,10 +641,9 @@ class TestMideaDevice:
         self.device._writer = self._stream_mocks()[1]
 
         # Deliver only the first chunk, then start authenticate and let it reach
-        # the handshake read. readexactly(72) must keep waiting on 40 buffered
-        # bytes; a plain read(72) would return those 40 bytes and finish the
-        # task now (then mis-key or error), so `not task.done()` is what proves
-        # the whole frame is reassembled before use.
+        # the declared-length body read. It must keep waiting on 40 buffered
+        # bytes; a plain read would return them and finish the task now (then
+        # mis-key or error), so `not task.done()` proves reassembly before use.
         reader.feed_data(_AUTH_RESPONSE[:40])
         task = asyncio.create_task(self.device.authenticate())
         for _ in range(10):
@@ -654,10 +673,140 @@ class TestMideaDevice:
             await self.device.authenticate()
 
     @pytest.mark.asyncio
+    async def test_authenticate_plaintext_error_fails_immediately(self) -> None:
+        """A short framed type-0xF ERROR is parsed instead of waiting for 72 bytes."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(_AUTH_ERROR_RESPONSE)
+        self.device._reader = reader
+        self.device._writer = self._stream_mocks()[1]
+
+        with pytest.raises(AuthException):
+            await self.device.authenticate()
+
+    @pytest.mark.asyncio
+    async def test_authenticate_rejects_other_plaintext(self) -> None:
+        """A type-0xF auth frame is valid only when its body is ERROR."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"\x83\x70\x00\x05\x20\x0f\x00\x00NOPE!")
+        self.device._reader = reader
+        self.device._writer = self._stream_mocks()[1]
+
+        with pytest.raises(AuthException):
+            await self.device.authenticate()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "response",
+        [
+            b"\x00\x00\x00\x40\x20\x01",
+            b"\x83\x70\x00\x40\x20\x03",
+            b"\x83\x70\x00\x3f\x20\x01",
+            b"\x83\x70\x00\x40\x21\x01",
+            b"\x83\x70\x00\x40\x20\x11",
+        ],
+    )
+    async def test_authenticate_rejects_invalid_header(self, response: bytes) -> None:
+        """Bad magic, type, declared length, or byte four is an auth failure."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(response)
+        self.device._reader = reader
+        self.device._writer = self._stream_mocks()[1]
+
+        with pytest.raises(AuthException):
+            await self.device.authenticate()
+
+    @pytest.mark.asyncio
+    async def test_recv_8370_auth_frame_without_reader(self) -> None:
+        """The auth-frame reader requires an installed stream reader."""
+        self.device._reader = None
+        with pytest.raises(SocketException):
+            await self.device._recv_8370_auth_frame()
+
+    @pytest.mark.asyncio
+    async def test_authenticate_resets_handshake_counter(self) -> None:
+        """A reconnect emits a counter-zero handshake despite prior traffic."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(_AUTH_RESPONSE)
+        _, writer = self._stream_mocks()
+        self.device._reader = reader
+        self.device._writer = writer
+        self.device._security._request_count = 42
+
+        await self.device.authenticate()
+
+        request = writer.write.call_args.args[0]
+        assert request[6:8] == b"\x00\x00"
+        assert self.device._security._request_count == 0
+
+    @pytest.mark.asyncio
+    async def test_authenticate_rejects_response_from_stale_stream(self) -> None:
+        """A detached stream cannot install its handshake key into a new session."""
+        reader, writer = self._stream_mocks()
+        self.device._reader = reader
+        self.device._writer = writer
+
+        async def detach_stream(_reader: asyncio.StreamReader) -> bytes:
+            self.device._reader = asyncio.StreamReader()
+            return _AUTH_RESPONSE
+
+        with (
+            patch.object(
+                self.device,
+                "_recv_8370_auth_frame",
+                side_effect=detach_stream,
+            ),
+            pytest.raises(AuthException),
+        ):
+            await self.device.authenticate()
+        assert self.device._security._tcp_key is None
+
+    @pytest.mark.asyncio
+    async def test_authenticate_key_install_is_atomic_with_socket_close(self) -> None:
+        """An off-thread close cannot reset then be overwritten by auth."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(_AUTH_RESPONSE)
+        _, writer = self._stream_mocks()
+        self.device._reader = reader
+        self.device._writer = writer
+        close_started = threading.Event()
+        close_finished = threading.Event()
+        close_thread: threading.Thread | None = None
+        original_tcp_key = self.device._security.tcp_key
+
+        def install_while_closing(
+            response: bytes,
+            key: bytes | bytearray | memoryview,
+        ) -> bytes:
+            nonlocal close_thread
+
+            def close_from_executor() -> None:
+                close_started.set()
+                self.device.close_socket()
+                close_finished.set()
+
+            close_thread = threading.Thread(target=close_from_executor)
+            close_thread.start()
+            assert close_started.wait(timeout=1)
+            assert not close_finished.wait(timeout=0.05)
+            return original_tcp_key(response, key)
+
+        with patch.object(
+            self.device._security,
+            "tcp_key",
+            side_effect=install_while_closing,
+        ):
+            await self.device.authenticate()
+
+        assert close_thread is not None
+        await asyncio.to_thread(close_thread.join, 1)
+        assert close_finished.is_set()
+        assert self.device._security._tcp_key is None
+
+    @pytest.mark.asyncio
     async def test_send_message(self) -> None:
         """Test send message."""
         reader, writer = self._stream_mocks(
-            readexactly_side_effect=[_AUTH_RESPONSE],
+            readexactly_side_effect=[_AUTH_RESPONSE[:6], _AUTH_RESPONSE[6:]],
         )
         self.device._reader = reader
         self.device._writer = writer
@@ -2223,9 +2372,16 @@ class TestMideaDevice:
         self.device._writer = None
         self.device._buffer = b"stale"
         self.device._unsupported_protocol = ["old"]
+        self.device._security._tcp_key = bytes(32)
+        self.device._security._request_count = 9
+        self.device._security._response_count = 8
         self.device.close_socket()
         assert self.device._buffer == b""
         assert self.device._unsupported_protocol == []
+        tcp_key: object = self.device._security._tcp_key
+        assert tcp_key is None
+        assert self.device._security._request_count == 0
+        assert self.device._security._response_count == -1
 
     def test_close_socket_detaches_stream_before_reset_hook(self) -> None:
         """A reset hook cannot queue new work on the connection being closed."""

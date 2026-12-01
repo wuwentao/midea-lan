@@ -722,6 +722,28 @@ class TestMideaDevice:
         assert self.device._security._request_count == 0
 
     @pytest.mark.asyncio
+    async def test_authenticate_rejects_response_from_stale_stream(self) -> None:
+        """A detached stream cannot install its handshake key into a new session."""
+        reader, writer = self._stream_mocks()
+        self.device._reader = reader
+        self.device._writer = writer
+
+        async def detach_stream(_reader: asyncio.StreamReader) -> bytes:
+            self.device._reader = asyncio.StreamReader()
+            return _AUTH_RESPONSE
+
+        with (
+            patch.object(
+                self.device,
+                "_recv_8370_auth_frame",
+                side_effect=detach_stream,
+            ),
+            pytest.raises(AuthException),
+        ):
+            await self.device.authenticate()
+        assert self.device._security._tcp_key is None
+
+    @pytest.mark.asyncio
     async def test_send_message(self) -> None:
         """Test send message."""
         reader, writer = self._stream_mocks(

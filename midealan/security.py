@@ -529,9 +529,10 @@ class LocalSecurity:
         return plain[COUNTER_8370_LENGTH:]
 
     def _validate_8370_response_count(self, response_count: int) -> None:
-        """Reject a backward or repeated inbound counter like the Midea SDK."""
+        """Reject backward/repeated counters while preserving the SDK rollover."""
         expected_floor = (self._response_count + 1) % MAX_DOUBLE_BYTE_VALUE
         rollover = expected_floor == MAX_DOUBLE_BYTE_VALUE - 1 and response_count == 0
-        if response_count < expected_floor and not rollover:
+        repeated = response_count == self._response_count
+        if repeated or (response_count < expected_floor and not rollover):
             raise MessageWrongFormat("replayed 8370 response counter")
         self._response_count = response_count

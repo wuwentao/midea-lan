@@ -619,6 +619,18 @@ class TestLocalSecurity:
         assert incomplete == b""
         assert self.security._response_count == 0
 
+    def test_decode_8370_rejects_duplicate_at_counter_maximum(self) -> None:
+        """Reject 65534 replay even though the SDK's modulo check misses it."""
+        self._authenticate()
+        self.security._response_count = MAX_DOUBLE_BYTE_VALUE - 1
+        with pytest.raises(MessageWrongFormat, match="replayed"):
+            self.security.decode_8370(
+                self._response_packet(
+                    b"duplicate",
+                    count=MAX_DOUBLE_BYTE_VALUE - 1,
+                ),
+            )
+
     def test_reset_8370_session(self) -> None:
         """Reset removes the key and restores both initial counters."""
         self._authenticate()

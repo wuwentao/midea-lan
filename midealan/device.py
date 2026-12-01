@@ -478,7 +478,9 @@ class MideaDevice:
         # frame and some modules rejected otherwise valid token/key material.
         self._security.reset_8370_session()
         request = self._security.encode_8370(self._token, MSGTYPE_HANDSHAKE_REQUEST)
-        if not self._writer or not self._reader:
+        writer = self._writer
+        reader = self._reader
+        if writer is None or reader is None:
             _LOGGER.debug(
                 "[%s] authenticate failure, device socket is none",
                 self._device_id,
@@ -486,13 +488,15 @@ class MideaDevice:
             # raise exception to connect loop
             raise SocketException
         _LOGGER.debug("[%s] Authentication handshaking", self._device_id)
-        self._writer.write(request)
+        writer.write(request)
         response = b""
         try:
             response = await asyncio.wait_for(
-                self._recv_8370_auth_frame(),
+                self._recv_8370_auth_frame(reader),
                 timeout=SOCKET_TIMEOUT,
             )
+            if self._writer is not writer or self._reader is not reader:
+                raise SocketException("8370 auth response belongs to a stale stream")
             self._security.tcp_key(
                 response[AUTH_KEY_OFFSET:],
                 self._key,
@@ -518,11 +522,15 @@ class MideaDevice:
         )
         _LOGGER.debug("[%s] Authentication success", self._device_id)
 
-    async def _recv_8370_auth_frame(self) -> bytes:
+    async def _recv_8370_auth_frame(
+        self,
+        reader: asyncio.StreamReader | None = None,
+    ) -> bytes:
         """Read and validate one handshake response without consuming a next frame."""
-        if not self._reader:
+        reader = reader or self._reader
+        if reader is None:
             raise SocketException
-        header = await self._reader.readexactly(AUTH_HEADER_LENGTH)
+        header = await reader.readexactly(AUTH_HEADER_LENGTH)
         if header[:2] != bytes((HEADER_8370_1ST_BYTE, HEADER_8370_2ND_BYTE)):
             raise MessageWrongFormat("not an 8370 auth response")
         if header[4] != HEADER_8370_4TH_BYTE or header[5] >> 4 != 0:
@@ -539,7 +547,7 @@ class MideaDevice:
             )
         if frame_length != expected_length:
             raise MessageWrongFormat("unexpected 8370 auth response length")
-        frame = header + await self._reader.readexactly(frame_length - len(header))
+        frame = header + await reader.readexactly(frame_length - len(header))
         if msgtype == MSGTYPE_PLAINTEXT and frame[AUTH_KEY_OFFSET:] != b"ERROR":
             raise MessageWrongFormat("unexpected plaintext 8370 auth response")
         return frame

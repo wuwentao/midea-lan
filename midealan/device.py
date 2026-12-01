@@ -93,6 +93,15 @@ QUERY_PROBE_RETRIES = 2
 # probe (issue #658). A recovered device must not have to wait for a ten-minute
 # backoff -- users reloaded the integration by hand instead.
 MAX_RECONNECT_SLEEP = 60
+# Cloud-only run mode pays a much larger and more variable round-trip than a LAN
+# frame: every query/control is an HTTPS POST to the Midea cloud (the library
+# cloud client bounds each POST with its own retrying ClientTimeout), and the
+# first call additionally pays a one-off lazy cloud-login round-trip. Bounding
+# the reply wait by QUERY_TIMEOUT (tuned for a fast LAN reply) would cancel the
+# reply future while that POST is still in flight and mis-record the protocol as
+# unsupported, so cloud-only mode widens the per-query reply budget to cover a
+# cold login plus a transparent send over a slow network.
+CLOUD_QUERY_TIMEOUT = 40
 # Cloud-only run mode has no socket heartbeat to prove liveness, so availability
 # is derived from how recently a cloud reply arrived. A device is marked
 # unavailable only after this many refresh intervals pass with no reply, which
@@ -320,6 +329,9 @@ class MideaDevice:
         # mode has no socket heartbeat, so availability is derived from this (see
         # _update_cloud_availability); 0.0 means no reply has arrived yet.
         self._last_cloud_reply = 0.0
+        # Per-query reply-wait budget. LAN replies are fast (QUERY_TIMEOUT);
+        # set_cloud_only widens this to CLOUD_QUERY_TIMEOUT for cloud round-trips.
+        self._query_timeout = QUERY_TIMEOUT
 
     def set_cloud_send_factory(
         self,
@@ -353,6 +365,10 @@ class MideaDevice:
         factory installed (for LAN-first routing) is *not* forced cloud-only.
         """
         self._cloud_only = enabled
+        # A cloud round-trip (and the first lazy login) outlasts a LAN reply, so
+        # widen the per-query reply budget in cloud-only mode and restore the LAN
+        # value when it is turned back off.
+        self._query_timeout = CLOUD_QUERY_TIMEOUT if enabled else QUERY_TIMEOUT
 
     def apply_cert_bundle(self, cert_bundle: CertBundle | None) -> None:
         """Provision the udp_version>=4 "TLS" certificate bundle.
@@ -420,6 +436,17 @@ class MideaDevice:
     def available(self) -> bool:
         """Device available."""
         return self._available
+
+    @property
+    def cloud_only(self) -> bool:
+        """Whether the device runs entirely over the cloud (no LAN socket).
+
+        Set via ``set_cloud_only`` for udp_version>=4 "TLS" appliances whose LAN
+        data channel never answers. Exposed so an integration and its debug log
+        can tell a cloud-driven device apart from a LAN one, since the two run on
+        very different latency and failure models.
+        """
+        return self._cloud_only
 
     @property
     def device_id(self) -> int:
@@ -1029,6 +1056,11 @@ class MideaDevice:
                 and (reply_future is None or not reply_future.cancelled())
                 and generation == self._cloud_send_generation
             ):
+                _LOGGER.debug(
+                    "[%s][cloud] reply dispatched (%d bytes)",
+                    self._device_id,
+                    len(reply),
+                )
                 self._dispatch_decoded_message(reply)
                 # A current-generation reply that updated state proves the cloud
                 # link is live; cloud-only availability is derived from this.
@@ -1038,7 +1070,7 @@ class MideaDevice:
             # reply" (handled like a LAN timeout), not propagate off the
             # detached task where no one retrieves it.
             _LOGGER.exception(
-                "[%s] cloud transparent send failed",
+                "[%s][cloud] transparent send failed",
                 self._device_id,
             )
             reply = None
@@ -1077,7 +1109,7 @@ class MideaDevice:
         a None outcome is treated as a timed-out reply (raises TimeoutError), so
         a failed or empty cloud send is never recorded as a received reply.
         """
-        deadline = time.monotonic() + QUERY_TIMEOUT
+        deadline = time.monotonic() + self._query_timeout
         # Cloud-only path: no open socket, but build_send fired a cloud task.
         if not self._reader:
             future = self._cloud_reply_future
@@ -1456,11 +1488,23 @@ class MideaDevice:
                         error_count = 0
                         timeout_count = 0
                         continue
-                _LOGGER.warning(
-                    "[%s] all the query cmds failed %s, please report bug",
-                    self._device_id,
-                    cmds,
-                )
+                if self._cloud_only:
+                    # Over the cloud this is routinely transient: the lazy login
+                    # may not have completed yet, or the cloud briefly returned
+                    # no synchronous answer. _cloud_probe_protocol retries with
+                    # backoff, so log it quietly (and tagged) instead of asking
+                    # the user to report a bug the way the LAN path does.
+                    _LOGGER.debug(
+                        "[%s][cloud] no reply to %s yet; will retry",
+                        self._device_id,
+                        cmds,
+                    )
+                else:
+                    _LOGGER.warning(
+                        "[%s] all the query cmds failed %s, please report bug",
+                        self._device_id,
+                        cmds,
+                    )
                 raise NoSupportedProtocol
 
     def pre_process_message(self, msg: bytearray) -> bool:
@@ -2189,7 +2233,7 @@ class MideaDevice:
                     MAX_RECONNECT_SLEEP,
                 )
                 _LOGGER.warning(
-                    "[%s] Cloud probe failed, sleep %s seconds and retry",
+                    "[%s][cloud] protocol probe failed, sleep %s seconds and retry",
                     self._device_id,
                     sleep_time,
                 )
@@ -2226,11 +2270,22 @@ class MideaDevice:
         """
         if self._cloud_send_factory is None:
             _LOGGER.error(
-                "[%s] cloud-only run mode requires a cloud send factory; "
+                "[%s][cloud] cloud-only run mode requires a cloud send factory; "
                 "the device will not start",
                 self._device_id,
             )
             return
+        # One-off mode marker so a debug log makes it unmistakable that this
+        # device is driven over the cloud (not the LAN), and records the cloud
+        # timing in effect -- the two behave very differently under latency.
+        _LOGGER.debug(
+            "[%s][cloud] cloud-only run mode started "
+            "(refresh %ss, reply timeout %ss, stale after %sx refresh)",
+            self._device_id,
+            self._refresh_interval,
+            self._query_timeout,
+            CLOUD_STALE_REFRESH_LIMIT,
+        )
         while self._is_run:
             # Phase 1: probe the protocol (re-armed by close_socket each pass).
             if not await self._cloud_probe_protocol():
@@ -2250,14 +2305,14 @@ class MideaDevice:
                     await asyncio.sleep(1)
                 except (NoSupportedProtocol, SocketException, OSError):
                     _LOGGER.debug(
-                        "[%s] Cloud refresh error, re-probing",
+                        "[%s][cloud] refresh error, re-probing",
                         self._device_id,
                     )
                     self.close_socket()
                     break
                 except Exception as e:
                     _LOGGER.exception(
-                        "[%s] Unexpected cloud error",
+                        "[%s][cloud] unexpected error",
                         self._device_id,
                         exc_info=e,
                     )

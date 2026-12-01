@@ -14,8 +14,10 @@ from Crypto.Random import get_random_bytes
 from midealan.cloud import DEFAULT_KEYS
 from midealan.const import DeviceType, ProtocolVersion
 from midealan.device import (
+    CLOUD_QUERY_TIMEOUT,
     MAX_RECONNECT_SLEEP,
     MESSAGE_TYPE_INDEX,
+    QUERY_TIMEOUT,
     RESPONSE_TIMEOUT,
     AuthException,
     MessageResult,
@@ -1253,14 +1255,22 @@ class TestMideaDevice:
 
     def test_set_cloud_only_enables(self) -> None:
         """set_cloud_only() opts the device into cloud-only run mode."""
+        # The device starts on the LAN reply budget.
+        assert self.device._query_timeout == QUERY_TIMEOUT
         self.device.set_cloud_only()
         assert self.device._cloud_only is True
+        assert self.device.cloud_only is True
+        # Cloud-only widens the per-query reply budget for slow cloud round-trips.
+        assert self.device._query_timeout == CLOUD_QUERY_TIMEOUT
 
     def test_set_cloud_only_disables(self) -> None:
         """set_cloud_only(enabled=False) clears the cloud-only run-mode flag."""
         self.device.set_cloud_only()
         self.device.set_cloud_only(enabled=False)
         assert self.device._cloud_only is False
+        assert self.device.cloud_only is False
+        # Disabling restores the LAN reply budget.
+        assert self.device._query_timeout == QUERY_TIMEOUT
 
     def test_build_send_cloud_off_loop_cloud_only_marshals(self) -> None:
         """Off-loop + cloud-only: the send is marshalled onto the device loop.
@@ -1706,6 +1716,38 @@ class TestMideaDevice:
                 await self.device.refresh_status(True)  # Timeout
             with pytest.raises(NoSupportedProtocol):
                 await self.device.refresh_status(True)  # Unsupported protocol
+
+    @pytest.mark.asyncio
+    async def test_refresh_status_cloud_only_quiet_on_all_failed(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Cloud-only: an all-failed probe logs quietly, not "please report bug".
+
+        Over the cloud a silent probe is routinely transient (the lazy login may
+        not have completed, or no synchronous answer arrived); _cloud_probe_protocol
+        retries it with backoff. The LAN "please report bug" warning would be
+        misleading, so cloud-only mode logs a tagged debug line instead and still
+        raises NoSupportedProtocol.
+        """
+        self.device._cloud_only = True
+        self.device._appliance_query = False
+        real_cmd = MagicMock()
+        with (
+            patch.object(self.device, "build_query", return_value=[real_cmd]),
+            patch.object(self.device, "build_send", return_value=None),
+            patch.object(
+                self.device,
+                "_probe_query_reply",
+                new=AsyncMock(return_value=(1, False)),
+            ),
+            caplog.at_level(logging.DEBUG, logger="midealan.device"),
+            pytest.raises(NoSupportedProtocol),
+        ):
+            await self.device.refresh_status(True)
+        messages = [r.message for r in caplog.records]
+        assert not [m for m in messages if "please report bug" in m]
+        assert any("[cloud] no reply to" in m for m in messages)
 
     @pytest.mark.asyncio
     async def test_appliance_query_success_does_not_mask_failed_status_queries(

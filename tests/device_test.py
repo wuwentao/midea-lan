@@ -14,8 +14,10 @@ from Crypto.Random import get_random_bytes
 from midealan.cloud import DEFAULT_KEYS
 from midealan.const import DeviceType, ProtocolVersion
 from midealan.device import (
+    CLOUD_QUERY_TIMEOUT,
     MAX_RECONNECT_SLEEP,
     MESSAGE_TYPE_INDEX,
+    QUERY_TIMEOUT,
     RESPONSE_TIMEOUT,
     AuthException,
     MessageResult,
@@ -957,15 +959,15 @@ class TestMideaDevice:
         assert self.device._cloud_send_factory is factory
 
     def test_build_send_cloud_off_loop_raises(self) -> None:
-        """Off-loop with no socket: build_send rejects the cloud send explicitly.
+        """Off-loop, no socket, not cloud-only: build_send rejects the send.
 
-        A device with no open socket has no stream loop either -- connect() and
-        close_socket() set and clear _reader and _stream_loop together -- so an
-        off-loop caller (e.g. set_attribute from an executor thread) has no event
-        loop to run the cloud coroutine on. build_send must raise rather than
-        create a coroutine it cannot await (the socketless cloud-only run mode is
-        a follow-up PR). The factory must never be called, so no un-awaited
-        coroutine is left behind and no command is silently dropped.
+        An off-loop caller (set_attribute from a Home Assistant executor thread)
+        on a device with no open socket has no running loop to run the cloud
+        coroutine on. Unless the device is explicitly in cloud-only run mode
+        (which marshals the send onto its captured loop -- covered separately),
+        build_send must raise rather than create a coroutine it cannot await.
+        The factory must never be called, so no un-awaited coroutine is left
+        behind and no command is silently dropped.
         """
         cmd = MagicMock()
         cmd.serialize.return_value = bytearray([0xAA, 0x0C])
@@ -1249,6 +1251,482 @@ class TestMideaDevice:
             dispatch_mock.assert_not_called()
             assert future.result() is None
 
+    # -- Cloud-only run mode (no LAN socket) -------------------------------
+
+    def test_set_cloud_only_enables(self) -> None:
+        """set_cloud_only() opts the device into cloud-only run mode."""
+        # The device starts on the LAN reply budget.
+        assert self.device._query_timeout == QUERY_TIMEOUT
+        self.device.set_cloud_only()
+        assert self.device._cloud_only is True
+        assert self.device.cloud_only is True
+        # Cloud-only widens the per-query reply budget for slow cloud round-trips.
+        assert self.device._query_timeout == CLOUD_QUERY_TIMEOUT
+
+    def test_set_cloud_only_disables(self) -> None:
+        """set_cloud_only(enabled=False) clears the cloud-only run-mode flag."""
+        self.device.set_cloud_only()
+        self.device.set_cloud_only(enabled=False)
+        assert self.device._cloud_only is False
+        assert self.device.cloud_only is False
+        # Disabling restores the LAN reply budget.
+        assert self.device._query_timeout == QUERY_TIMEOUT
+
+    def test_build_send_cloud_off_loop_cloud_only_marshals(self) -> None:
+        """Off-loop + cloud-only: the send is marshalled onto the device loop.
+
+        A synchronous set_attribute from a Home Assistant executor thread has no
+        running loop, but a cloud-only device captured one in open(). build_send
+        must schedule the cloud send there via run_coroutine_threadsafe (with a
+        None reply future, since a set awaits no reply) instead of raising, and
+        must not block the executor thread on the result.
+        """
+        cmd = MagicMock()
+        cmd.serialize.return_value = bytearray([0xAA, 0x0C])
+        factory = MagicMock()
+        self.device.set_cloud_send_factory(factory)
+        self.device.set_cloud_only()
+        self.device._is_run = True  # open() is running; a late set is accepted
+        loop = MagicMock()
+        self.device._loop = loop
+        self.device._cloud_send_generation = 7
+        with (
+            patch("midealan.device._running_loop", return_value=None),
+            patch(
+                "midealan.device.asyncio.run_coroutine_threadsafe",
+            ) as marshal_mock,
+        ):
+            self.device.build_send(cmd)
+        # Scheduled onto the captured device loop, not rejected.
+        marshal_mock.assert_called_once()
+        scheduled_coro, target_loop = marshal_mock.call_args.args
+        assert target_loop is loop
+        # Close the coroutine the mock discarded so it is never awaited.
+        scheduled_coro.close()
+        # The factory was invoked once to build the cloud coroutine.
+        factory.assert_called_once_with(bytes([0xAA, 0x0C]))
+
+    def test_build_send_cloud_off_loop_cloud_only_no_loop_raises(self) -> None:
+        """Cloud-only but no captured loop: still rejected (nowhere to marshal).
+
+        open() captures the loop; if it never ran there is nothing to marshal
+        onto, so build_send raises rather than drop the command.
+        """
+        cmd = MagicMock()
+        cmd.serialize.return_value = bytearray([0xAA, 0x0C])
+        factory = MagicMock()
+        self.device.set_cloud_send_factory(factory)
+        self.device.set_cloud_only()
+        self.device._is_run = True  # running, so only the missing loop rejects
+        self.device._loop = None
+        with (
+            patch("midealan.device._running_loop", return_value=None),
+            pytest.raises(SocketException),
+        ):
+            self.device.build_send(cmd)
+        factory.assert_not_called()
+
+    def test_build_send_cloud_off_loop_cloud_only_closed_raises(self) -> None:
+        """Cloud-only but already closed (_is_run False): the off-loop set is rejected.
+
+        After close() the captured loop is still set but the device is no longer
+        running, so a late set_attribute from an executor thread must not be
+        marshalled onto a stopping loop -- build_send raises instead.
+        """
+        cmd = MagicMock()
+        cmd.serialize.return_value = bytearray([0xAA, 0x0C])
+        factory = MagicMock()
+        self.device.set_cloud_send_factory(factory)
+        self.device.set_cloud_only()
+        self.device._loop = MagicMock()  # open() captured a loop...
+        self.device._is_run = False  # ...but close() already stopped the device
+        with (
+            patch("midealan.device._running_loop", return_value=None),
+            patch(
+                "midealan.device.asyncio.run_coroutine_threadsafe",
+            ) as marshal_mock,
+            pytest.raises(SocketException),
+        ):
+            self.device.build_send(cmd)
+        marshal_mock.assert_not_called()
+        factory.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_run_cloud_send_and_dispatch_none_future_dispatches(self) -> None:
+        """An off-loop set (reply_future=None) still dispatches a decoded reply.
+
+        A set marshalled across threads passes no reply future (it awaits no
+        synchronous answer); any decoded frame is still dispatched and marks the
+        cloud link live, and the None future resolve is skipped without error.
+        """
+        reply = bytes([0xAA, 0x1E])
+
+        async def _coro() -> bytes | None:
+            return reply
+
+        with (
+            patch.object(self.device, "_dispatch_decoded_message") as dispatch_mock,
+            patch.object(self.device, "_mark_cloud_reply") as mark_mock,
+        ):
+            await self.device._run_cloud_send_and_dispatch(
+                _coro(),
+                None,
+                self.device._cloud_send_generation,
+            )
+        dispatch_mock.assert_called_once_with(reply)
+        mark_mock.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_run_cloud_send_and_dispatch_none_future_none_reply(self) -> None:
+        """Off-loop set with no cloud answer dispatches nothing and does not crash."""
+
+        async def _coro() -> bytes | None:
+            return None
+
+        with patch.object(self.device, "_dispatch_decoded_message") as dispatch_mock:
+            await self.device._run_cloud_send_and_dispatch(
+                _coro(),
+                None,
+                self.device._cloud_send_generation,
+            )
+        dispatch_mock.assert_not_called()
+
+    def test_mark_cloud_reply_records_timestamp(self) -> None:
+        """_mark_cloud_reply stamps the monotonic clock for availability tracking."""
+        assert self.device._last_cloud_reply == 0.0
+        with patch("midealan.device.time") as mock_time:
+            mock_time.monotonic.return_value = 123.0
+            self.device._mark_cloud_reply()
+        assert self.device._last_cloud_reply == 123.0
+
+    def test_update_cloud_availability_disabled_refresh_is_noop(self) -> None:
+        """With refresh disabled (interval<=0) availability is left untouched."""
+        self.device._refresh_interval = 0
+        self.device._available = True
+        with patch.object(self.device, "set_available") as set_mock:
+            self.device._update_cloud_availability()
+        set_mock.assert_not_called()
+
+    def test_update_cloud_availability_marks_available_on_fresh_reply(self) -> None:
+        """A recent cloud reply flips an unavailable device back to available."""
+        self.device._refresh_interval = 30
+        self.device._available = False
+        self.device._last_cloud_reply = 9.0
+        with (
+            patch("midealan.device.time") as mock_time,
+            patch.object(self.device, "set_available") as set_mock,
+        ):
+            mock_time.monotonic.return_value = 10.0
+            self.device._update_cloud_availability()
+        set_mock.assert_called_once_with(True)
+
+    def test_update_cloud_availability_marks_unavailable_when_stale(self) -> None:
+        """No reply within CLOUD_STALE_REFRESH_LIMIT intervals marks it unavailable."""
+        self.device._refresh_interval = 30
+        self.device._available = True
+        self.device._last_cloud_reply = 0.0
+        with (
+            patch("midealan.device.time") as mock_time,
+            patch.object(self.device, "set_available") as set_mock,
+        ):
+            mock_time.monotonic.return_value = 1000.0
+            self.device._update_cloud_availability()
+        set_mock.assert_called_once_with(False)
+
+    def test_update_cloud_availability_no_transition_is_quiet(self) -> None:
+        """A steady availability state publishes no repeated notification."""
+        self.device._refresh_interval = 30
+        self.device._available = True
+        self.device._last_cloud_reply = 9.0
+        with (
+            patch("midealan.device.time") as mock_time,
+            patch.object(self.device, "set_available") as set_mock,
+        ):
+            mock_time.monotonic.return_value = 10.0
+            self.device._update_cloud_availability()
+        set_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_supervise_delegates_to_cloud_when_cloud_only(self) -> None:
+        """A cloud-only device's _supervise delegates and skips the connect loop."""
+        self.device._cloud_only = True
+        self.device._is_run = True
+        with (
+            patch.object(
+                self.device,
+                "_cloud_supervise",
+                new_callable=AsyncMock,
+            ) as cloud_mock,
+            patch.object(
+                self.device,
+                "_connect_loop",
+                new_callable=AsyncMock,
+            ) as connect_mock,
+        ):
+            await self.device._supervise()
+        cloud_mock.assert_awaited_once_with()
+        connect_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cloud_supervise_missing_factory_returns(self) -> None:
+        """Cloud-only with no factory logs an error and never starts probing."""
+        self.device._cloud_send_factory = None
+        self.device._is_run = True
+        with patch.object(
+            self.device,
+            "_cloud_probe_protocol",
+            new_callable=AsyncMock,
+        ) as probe_mock:
+            await self.device._cloud_supervise()
+        probe_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cloud_supervise_probes_then_refreshes(self) -> None:
+        """Happy path: probe succeeds, device marked up, then periodic refresh."""
+        self.device._cloud_send_factory = MagicMock()
+        self.device._is_run = True
+
+        async def stop_sleep(_seconds: float) -> None:
+            # Simulate close() landing during the first Phase 2 tick.
+            self.device._is_run = False
+
+        with (
+            patch.object(
+                self.device,
+                "_cloud_probe_protocol",
+                new_callable=AsyncMock,
+                return_value=True,
+            ) as probe_mock,
+            patch.object(self.device, "set_available") as set_mock,
+            patch.object(
+                self.device,
+                "_check_refresh",
+                new_callable=AsyncMock,
+            ) as refresh_mock,
+            patch.object(self.device, "_update_cloud_availability") as avail_mock,
+            patch("midealan.device.asyncio.sleep", side_effect=stop_sleep),
+        ):
+            await self.device._cloud_supervise()
+        probe_mock.assert_awaited_once_with()
+        set_mock.assert_called_once_with(True)
+        refresh_mock.assert_awaited_once()
+        avail_mock.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_cloud_supervise_stops_when_probe_aborted(self) -> None:
+        """If close() aborts the probe backoff, the supervisor exits without serving."""
+        self.device._cloud_send_factory = MagicMock()
+        self.device._is_run = True
+        with (
+            patch.object(
+                self.device,
+                "_cloud_probe_protocol",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
+            patch.object(self.device, "set_available") as set_mock,
+            patch.object(
+                self.device,
+                "_check_refresh",
+                new_callable=AsyncMock,
+            ) as refresh_mock,
+        ):
+            await self.device._cloud_supervise()
+        set_mock.assert_not_called()
+        refresh_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cloud_supervise_stops_if_closed_after_probe(self) -> None:
+        """A close() between a successful probe and serving exits cleanly."""
+        self.device._cloud_send_factory = MagicMock()
+        self.device._is_run = True
+
+        async def probe_then_stop() -> bool:
+            self.device._is_run = False  # close() right after the probe answered
+            return True
+
+        with (
+            patch.object(
+                self.device,
+                "_cloud_probe_protocol",
+                side_effect=probe_then_stop,
+            ),
+            patch.object(self.device, "set_available") as set_mock,
+            patch.object(
+                self.device,
+                "_check_refresh",
+                new_callable=AsyncMock,
+            ) as refresh_mock,
+        ):
+            await self.device._cloud_supervise()
+        set_mock.assert_not_called()
+        refresh_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cloud_supervise_reprobes_on_refresh_error(self) -> None:
+        """A transport error during cloud refresh re-arms the probe and loops back."""
+        self.device._cloud_send_factory = MagicMock()
+        self.device._is_run = True
+        probe_results = [True, False]
+
+        async def probe() -> bool:
+            return probe_results.pop(0)
+
+        with (
+            patch.object(
+                self.device,
+                "_cloud_probe_protocol",
+                side_effect=probe,
+            ) as probe_mock,
+            patch.object(self.device, "set_available"),
+            patch.object(
+                self.device,
+                "_check_refresh",
+                new_callable=AsyncMock,
+                side_effect=SocketException,
+            ),
+            patch.object(self.device, "_update_cloud_availability") as avail_mock,
+            patch.object(self.device, "close_socket") as close_mock,
+        ):
+            await self.device._cloud_supervise()
+        assert probe_mock.await_count == 2
+        close_mock.assert_called_once_with()
+        # The error raised before the availability update was reached.
+        avail_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cloud_supervise_reprobes_on_unexpected_error(self) -> None:
+        """Unexpected cloud-refresh error is logged and triggers a re-probe."""
+        self.device._cloud_send_factory = MagicMock()
+        self.device._is_run = True
+        probe_results = [True, False]
+
+        async def probe() -> bool:
+            return probe_results.pop(0)
+
+        with (
+            patch.object(
+                self.device,
+                "_cloud_probe_protocol",
+                side_effect=probe,
+            ) as probe_mock,
+            patch.object(self.device, "set_available"),
+            patch.object(
+                self.device,
+                "_check_refresh",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("boom"),
+            ),
+            patch.object(self.device, "close_socket") as close_mock,
+        ):
+            await self.device._cloud_supervise()
+        assert probe_mock.await_count == 2
+        close_mock.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_cloud_probe_protocol_success(self) -> None:
+        """A probe that answers immediately returns True without backoff."""
+        self.device._is_run = True
+        with (
+            patch.object(
+                self.device,
+                "refresh_status",
+                new_callable=AsyncMock,
+            ) as refresh_mock,
+            patch.object(self.device, "close_socket") as close_mock,
+        ):
+            result = await self.device._cloud_probe_protocol()
+        assert result is True
+        refresh_mock.assert_awaited_once_with(check_protocol=True)
+        close_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cloud_probe_protocol_retries_then_succeeds(self) -> None:
+        """A failed probe backs off in 1 s increments, then a later probe answers."""
+        self.device._is_run = True
+        attempts = 0
+
+        async def flaky(*, check_protocol: bool) -> None:
+            nonlocal attempts
+            assert check_protocol is True
+            attempts += 1
+            if attempts == 1:
+                raise NoSupportedProtocol
+
+        sleeps: list[float] = []
+
+        async def record_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        with (
+            patch.object(self.device, "refresh_status", side_effect=flaky),
+            patch.object(self.device, "close_socket") as close_mock,
+            patch("midealan.device.asyncio.sleep", side_effect=record_sleep),
+        ):
+            result = await self.device._cloud_probe_protocol()
+        assert result is True
+        # Re-armed once after the failure; first backoff = 5 s, slept as 5x1 s.
+        close_mock.assert_called_once_with()
+        assert sleeps == [1, 1, 1, 1, 1]
+
+    @pytest.mark.asyncio
+    async def test_cloud_probe_protocol_marks_unavailable_when_stale(self) -> None:
+        """A cloud outage during the (re-)probe flips availability on reply age.
+
+        With no socket, close_socket() cannot change availability, so the probe
+        re-derives it from reply freshness each failed attempt: a device that was
+        available stays unavailable once its last reply ages past the limit,
+        instead of being reported available through the whole outage.
+        """
+        self.device._is_run = True
+        self.device._available = True  # was up before the outage
+        self.device._last_cloud_reply = 0.0  # ...but no recent reply -> stale
+        self.device._refresh_interval = 30
+        attempts = 0
+
+        async def flaky(*, check_protocol: bool) -> None:
+            nonlocal attempts
+            assert check_protocol is True
+            attempts += 1
+            if attempts == 1:
+                raise NoSupportedProtocol
+
+        with (
+            patch("midealan.device.time") as mock_time,
+            patch.object(self.device, "refresh_status", side_effect=flaky),
+            patch.object(self.device, "close_socket"),
+            patch("midealan.device.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            # Pin the clock well past the stale window (_refresh_interval *
+            # CLOUD_STALE_REFRESH_LIMIT = 90s) so staleness is deterministic
+            # regardless of the host's monotonic epoch -- a bare real clock made
+            # this flaky on runners whose monotonic() was below 90.
+            mock_time.monotonic.return_value = 1000.0
+            result = await self.device._cloud_probe_protocol()
+        assert result is True
+        # The failed attempt re-derived availability from the stale reply age.
+        assert self.device._available is False
+
+    @pytest.mark.asyncio
+    async def test_cloud_probe_protocol_aborts_on_close(self) -> None:
+        """close() during the backoff stops the retries and returns False."""
+        self.device._is_run = True
+
+        async def always_fail(*, check_protocol: bool) -> None:
+            assert check_protocol is True
+            raise TimeoutError
+
+        async def stop_sleep(_seconds: float) -> None:
+            self.device._is_run = False  # close() during the first backoff sleep
+
+        with (
+            patch.object(self.device, "refresh_status", side_effect=always_fail),
+            patch.object(self.device, "close_socket"),
+            patch("midealan.device.asyncio.sleep", side_effect=stop_sleep),
+        ):
+            result = await self.device._cloud_probe_protocol()
+        assert result is False
+
     @pytest.mark.asyncio
     async def test_refresh_status(self) -> None:
         """Test refresh status."""
@@ -1303,6 +1781,38 @@ class TestMideaDevice:
                 await self.device.refresh_status(True)  # Timeout
             with pytest.raises(NoSupportedProtocol):
                 await self.device.refresh_status(True)  # Unsupported protocol
+
+    @pytest.mark.asyncio
+    async def test_refresh_status_cloud_only_quiet_on_all_failed(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Cloud-only: an all-failed probe logs quietly, not "please report bug".
+
+        Over the cloud a silent probe is routinely transient (the lazy login may
+        not have completed, or no synchronous answer arrived); _cloud_probe_protocol
+        retries it with backoff. The LAN "please report bug" warning would be
+        misleading, so cloud-only mode logs a tagged debug line instead and still
+        raises NoSupportedProtocol.
+        """
+        self.device._cloud_only = True
+        self.device._appliance_query = False
+        real_cmd = MagicMock()
+        with (
+            patch.object(self.device, "build_query", return_value=[real_cmd]),
+            patch.object(self.device, "build_send", return_value=None),
+            patch.object(
+                self.device,
+                "_probe_query_reply",
+                new=AsyncMock(return_value=(1, False)),
+            ),
+            caplog.at_level(logging.DEBUG, logger="midealan.device"),
+            pytest.raises(NoSupportedProtocol),
+        ):
+            await self.device.refresh_status(True)
+        messages = [r.message for r in caplog.records]
+        assert not [m for m in messages if "please report bug" in m]
+        assert any("[cloud] no reply to" in m for m in messages)
 
     @pytest.mark.asyncio
     async def test_appliance_query_success_does_not_mask_failed_status_queries(

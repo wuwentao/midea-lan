@@ -505,7 +505,7 @@ class MideaCloud:
     async def get_cloud_keys(self, appliance_id: int) -> dict[int, dict[str, Any]]:
         """Get keys for device."""
         result = {}
-        for method in [1, 2]:
+        for method in [1, 2, 0]:
             udp_id = self._security.get_udp_id(appliance_id, method)
             data = self._make_general_data()
             # The MSmartHome ("SmartHome") cloud rejects getToken with
@@ -1002,7 +1002,7 @@ class MeijuCloud(MideaCloud):
         homes = await self.list_home()
         result: dict[int, dict[str, Any]] = {}
         for home_id in homes or {}:
-            for method in [1, 2]:
+            for method in [1, 2, 0]:
                 udp_id = self._security.get_udp_id(appliance_id, method)
                 data = self._make_general_data()
                 data.update(
@@ -1863,7 +1863,7 @@ class TSmartLifeCloud(SmartHomeCloud):
         answer v2, not something the live verification itself exercised.)
         """
         result: dict[int, dict[str, Any]] = {}
-        for method in [1, 2]:
+        for method in [1, 2, 0]:
             udp_id = self._security.get_udp_id(appliance_id, method)
             data = self._make_general_data()
             data.update({"udpid": udp_id, "applianceCodes": [str(appliance_id)]})

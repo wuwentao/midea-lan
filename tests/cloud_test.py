@@ -254,17 +254,45 @@ class CloudTest(IsolatedAsyncioTestCase):
                             },
                         ],
                     },
+                    {
+                        "tokenlist": [
+                            {
+                                "udpId": UDP_IDS[1],
+                                "token": "method1_token",
+                                "key": "method1_key",
+                            },
+                        ],
+                    },
+                    {
+                        "tokenlist": [
+                            {
+                                "udpId": UDP_IDS[2],
+                                "token": "method2_token",
+                                "key": "method2_key",
+                            },
+                        ],
+                    },
+                    None,
                 ],
             ),
         ) as api_request:
             result = await cloud.get_cloud_keys(100)
 
         assert result == {
+            1: {"token": "method1_token", "key": "method1_key"},
+            2: {"token": "method2_token", "key": "method2_key"},
             0: {"token": "method0_token", "key": "method0_key"},
         }
         assert [
             call.kwargs["data"]["udpid"] for call in api_request.await_args_list
-        ] == [UDP_IDS[1], UDP_IDS[2], UDP_IDS[0]]
+        ] == [
+            UDP_IDS[1],
+            UDP_IDS[2],
+            UDP_IDS[0],
+            UDP_IDS[1],
+            UDP_IDS[2],
+            UDP_IDS[0],
+        ]
 
     async def test_get_default_cloud(self) -> None:
         """Test get default cloud name."""
@@ -666,6 +694,59 @@ class CloudTest(IsolatedAsyncioTestCase):
             UDP_IDS[0],
         ]
         assert all("homegroupId" not in p for _url, p in v1)
+
+    async def test_meijucloud_method0_v2_keeps_v1_primary_methods(self) -> None:
+        """A v2 method 0 result must not hide v1 methods 1 and 2."""
+        cloud = get_midea_cloud(
+            "美的美居",
+            session=Mock(),
+            account="account",
+            password="password",
+        )
+        assert isinstance(cloud, MeijuCloud)
+
+        def _token_response(method: int, source: str) -> dict:
+            return {
+                "tokenlist": [
+                    {
+                        "udpId": UDP_IDS[method],
+                        "token": f"{source}_method{method}_token",
+                        "key": f"{source}_method{method}_key",
+                    },
+                ],
+            }
+
+        with patch.object(
+            cloud,
+            "_api_request",
+            AsyncMock(
+                side_effect=[
+                    {"homeList": [{"homegroupId": "1", "name": "home"}]},
+                    None,
+                    None,
+                    _token_response(0, "v2"),
+                    _token_response(1, "v1"),
+                    _token_response(2, "v1"),
+                    _token_response(0, "v1"),
+                ],
+            ),
+        ) as api_request:
+            result = await cloud.get_cloud_keys(100)
+
+        assert result == {
+            1: {"token": "v1_method1_token", "key": "v1_method1_key"},
+            2: {"token": "v1_method2_token", "key": "v1_method2_key"},
+            0: {"token": "v2_method0_token", "key": "v2_method0_key"},
+        }
+        assert [call.kwargs["endpoint"] for call in api_request.await_args_list] == [
+            "/v1/homegroup/list/get",
+            "/v2/iot/secure/getToken",
+            "/v2/iot/secure/getToken",
+            "/v2/iot/secure/getToken",
+            "/v1/iot/secure/getToken",
+            "/v1/iot/secure/getToken",
+            "/v1/iot/secure/getToken",
+        ]
 
     async def test_meijucloud_get_keys_no_home(self) -> None:
         """Test MeijuCloud get_cloud_keys when the home list is unavailable."""

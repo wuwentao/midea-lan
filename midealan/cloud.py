@@ -705,6 +705,22 @@ class MideaCloud:
             return cast("dict", response[device_id])
         return None
 
+    async def get_account_device_info(
+        self,
+        device_id: int,
+    ) -> dict[str, Any] | None:
+        """Get an account-owned device, distinguishing lookup failure.
+
+        Returns ``None`` only after a successful appliance-list request proves
+        the device is absent. A failed request raises ``CloudError`` so callers
+        do not misreport a transient cloud failure as missing account binding.
+        """
+        appliances = await self.list_appliances(home_id=None)
+        if appliances is None:
+            msg = "Unable to verify appliance ownership"
+            raise CloudError(msg)
+        return appliances.get(int(device_id))
+
     def set_access_token(self, access_token: str) -> None:
         """Use an externally obtained access token instead of logging in."""
         self._access_token = access_token
@@ -1141,6 +1157,24 @@ class MeijuCloud(MideaCloud):
             if model is None or len(model) == 0:
                 device_info["model"] = device_info["sn8"]
             return device_info
+        return None
+
+    async def get_account_device_info(
+        self,
+        device_id: int,
+    ) -> dict[str, Any] | None:
+        """Get an account-owned Meiju device across all homes."""
+        homes = await self.list_home()
+        if homes is None:
+            msg = "Unable to verify appliance ownership"
+            raise CloudError(msg)
+        for home_id in homes:
+            appliances = await self.list_appliances(home_id=str(home_id))
+            if appliances is None:
+                msg = "Unable to verify appliance ownership"
+                raise CloudError(msg)
+            if device_info := appliances.get(int(device_id)):
+                return device_info
         return None
 
     async def download_lua(

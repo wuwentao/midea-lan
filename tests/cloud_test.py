@@ -963,6 +963,59 @@ class CloudTest(IsolatedAsyncioTestCase):
         device = await cloud.get_device_info(99)
         assert device is None
 
+    async def test_meijucloud_get_account_device_info(self) -> None:
+        """Distinguish Meiju membership absence from cloud lookup failure."""
+        cloud = get_midea_cloud(
+            "美的美居",
+            session=Mock(),
+            account="account",
+            password="password",
+        )
+        with (
+            patch.object(
+                cloud,
+                "list_home",
+                new_callable=AsyncMock,
+                side_effect=[
+                    None,
+                    {1: "Home"},
+                    {1: "Home"},
+                    {1: "Home", 2: "Other"},
+                ],
+            ),
+            patch.object(
+                cloud,
+                "list_appliances",
+                new_callable=AsyncMock,
+                side_effect=[None, {}, {}, {1: {"name": "Device"}}],
+            ),
+        ):
+            with pytest.raises(CloudError, match="verify appliance ownership"):
+                await cloud.get_account_device_info(1)
+            with pytest.raises(CloudError, match="verify appliance ownership"):
+                await cloud.get_account_device_info(1)
+            assert await cloud.get_account_device_info(1) is None
+            assert await cloud.get_account_device_info(1) == {"name": "Device"}
+
+    async def test_get_account_device_info(self) -> None:
+        """Distinguish account membership absence from cloud lookup failure."""
+        cloud = get_midea_cloud(
+            "SmartHome",
+            session=Mock(),
+            account="account",
+            password="password",
+        )
+        with patch.object(
+            cloud,
+            "list_appliances",
+            new_callable=AsyncMock,
+            side_effect=[None, {}, {1: {"name": "Device"}}],
+        ):
+            with pytest.raises(CloudError, match="verify appliance ownership"):
+                await cloud.get_account_device_info(1)
+            assert await cloud.get_account_device_info(1) is None
+            assert await cloud.get_account_device_info(1) == {"name": "Device"}
+
     async def test_meijucloud_download_lua(self) -> None:
         """Test MeijuCloud download_lua."""
         session = Mock()

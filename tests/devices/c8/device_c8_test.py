@@ -611,6 +611,20 @@ def test_unknown_manual_setpoint_reply_uses_the_reported_temperature() -> None:
     assert device._manual_setpoint == 5
 
 
+def test_unknown_manual_setpoint_echo_waits_for_a_report() -> None:
+    """A command echo cannot reveal an unknown restored setpoint."""
+    device = _make_device(STATUS_TURBO)
+    device.set_attribute(DeviceAttributes.turbo, False)
+
+    status = device.process_message(_sent(device))
+
+    assert status == {}
+    assert device._pending_body is None
+    assert device._status_body is None
+    assert device._manual_setpoint is None
+    assert device._needs_fresh_status
+
+
 def test_unknown_manual_setpoint_does_not_hide_a_temperature() -> None:
     """The setpoint the appliance returns to is a guess, so -4 may be news."""
     device = _make_device(STATUS_TURBO)
@@ -722,6 +736,21 @@ def test_command_echo_or_result_confirms_pending(resulting_state: bool) -> None:
     assert device._manual_setpoint == 5
 
 
+def test_turbo_off_echo_publishes_the_predicted_result() -> None:
+    """A turbo-off echo confirms the known restored manual setpoint."""
+    device = _make_device(STATUS_MANUAL, STATUS_TURBO)
+    device.set_attribute(DeviceAttributes.turbo, False)
+
+    status = device.process_message(_sent(device))
+
+    assert status[DeviceAttributes.target_temperature] == 5
+    assert device._status_body is not None
+    assert device._status_body[7] == 5
+    assert device._manual_setpoint == 5
+    device.set_attribute(DeviceAttributes.target_temperature, -4)
+    assert _sent_count(device) == 2
+
+
 def test_late_expired_reply_does_not_confirm_a_new_control() -> None:
     """A reply from an expired generation cannot clear the current request."""
     device = _make_device(STATUS_MANUAL)
@@ -812,6 +841,24 @@ def test_late_set_replies_stay_invalid_until_a_fresh_report() -> None:
 
     assert _sent_count(device) == 3
     assert not device._needs_fresh_status
+
+
+def test_late_set_reply_is_rejected_after_a_fresh_report() -> None:
+    """An old set reply cannot replace a newer queried control base."""
+    device = _make_device(STATUS_MANUAL)
+    device.set_attribute(DeviceAttributes.target_temperature, 8)
+    old_reply = _sent(device)
+    _advance(device, 5)
+    device.set_attribute(DeviceAttributes.target_temperature, 9)
+    device.process_message(STATUS_MANUAL)
+
+    status = device.process_message(old_reply)
+
+    assert status == {}
+    assert device.attributes[DeviceAttributes.target_temperature] == 5
+    assert device._status_body == STATUS_MANUAL[10:-1]
+    device.set_attribute(DeviceAttributes.target_temperature, 8)
+    assert _sent_count(device) == 2
 
 
 def test_failed_send_records_nothing() -> None:

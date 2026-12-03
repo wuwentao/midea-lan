@@ -23,6 +23,7 @@ from .message import (
     TURBO_BYTE,
     TURBO_ON,
     TURBO_SETPOINT,
+    C8StatusBody,
     MessageC8Response,
     MessageQueryBase,
     MessageQueryCounters,
@@ -158,9 +159,17 @@ class MideaC8Device(MideaDevice):
         _LOGGER.debug("[%s] Received: %s", self.device_id, message)
         new_status: dict[str, Any] = {}
         with self._lock:
+            attributes = message.attributes
             if message.status_body is not None:
-                self._process_status(message.status_body, message.message_type)
-            for name, value in message.attributes.items():
+                accepted = self._process_status(
+                    message.status_body,
+                    message.message_type,
+                )
+                if accepted is None:
+                    attributes = {}
+                elif accepted != message.status_body:
+                    attributes = C8StatusBody(bytearray(accepted)).attributes
+            for name, value in attributes.items():
                 self._attributes[name] = value
                 new_status[name] = value
             if DeviceAttributes.fan in message.attributes:
@@ -351,24 +360,36 @@ class MideaC8Device(MideaDevice):
             )
         )
 
-    def _process_status(self, status_body: bytes, message_type: MessageType) -> None:
-        """Store the status and match control replies."""
+    def _process_status(
+        self,
+        status_body: bytes,
+        message_type: MessageType,
+    ) -> bytes | None:
+        """Match a control reply and return the status safe to publish."""
         # A reply may echo the command or report the state that command causes.
         # Matching in send order keeps a late expired reply from confirming a
         # newer control.
         matched = False
+        accepted: bytes | None = None
         complete = len(status_body) == STATUS_BODY_LENGTH
         if complete and message_type == MessageType.set and self._pending_replies:
             command, expected, setpoint_unknown = self._pending_replies[0]
-            matched = self._matches_control(
+            command_echo = self._matches_control(
                 status_body,
                 command,
-                setpoint_unknown,
-            ) or self._matches_control(
-                status_body,
-                expected,
-                setpoint_unknown,
+                False,
             )
+            resulting_state = (
+                not command_echo
+                and self._matches_control(
+                    status_body,
+                    expected,
+                    setpoint_unknown,
+                )
+                if setpoint_unknown
+                else self._matches_control(status_body, expected, False)
+            )
+            matched = command_echo or resulting_state
             if matched:
                 self._pending_replies.pop(0)
                 self._pending_count = len(self._pending_replies)
@@ -376,28 +397,49 @@ class MideaC8Device(MideaDevice):
                     self._pending_since = self._clock()
                 else:
                     self._clear_pending()
+                if resulting_state:
+                    accepted = status_body
+                elif not setpoint_unknown:
+                    # An echo confirms delivery, but the predicted result is
+                    # the state after presets or turbo finish.
+                    accepted = expected
         expired = False if matched else self._expire_pending()
         # The report that triggers expiration may itself predate the control,
         # and late set replies remain ambiguous afterward. A later query or
         # push establishes a fresh control base.
-        accepted = complete and (
-            matched
-            or not expired
-            and (not self._needs_fresh_status or message_type != MessageType.set)
-        )
-        if accepted:
-            self._status_body = status_body
+        if complete and message_type != MessageType.set and not expired:
+            accepted = status_body
+        elif (
+            complete
+            and message_type == MessageType.set
+            and not matched
+            and not self._pending_replies
+            and self._status_body is None
+            and not self._needs_fresh_status
+            and not expired
+        ):
+            # Some appliances send a set-shaped status on connection. It is
+            # safe only before a control base or pending generation exists.
+            accepted = status_body
+        if accepted is not None:
+            self._status_body = accepted
             self._needs_fresh_status = False
-        manual = not status_body[TURBO_BYTE] & TURBO_ON
+        elif matched and not self._pending_count:
+            # An echo with an unknown restored setpoint confirms the command,
+            # but only a later query or push can reveal the resulting state.
+            self._status_body = None
+            self._manual_setpoint = None
+            self._needs_fresh_status = True
         # While controls wait for a reply, a report may predate them: the
         # setpoint of the last control stays until the last reply arrives.
         if (
-            accepted
-            and manual
-            and status_body[MODE_BYTE] == MODE_NONE
+            accepted is not None
+            and not accepted[TURBO_BYTE] & TURBO_ON
+            and accepted[MODE_BYTE] == MODE_NONE
             and not self._pending_count
         ):
-            self._manual_setpoint = decode_setpoint(status_body[SETPOINT_CELSIUS_BYTE])
+            self._manual_setpoint = decode_setpoint(accepted[SETPOINT_CELSIUS_BYTE])
+        return accepted
 
     def _process_counters(self, new_status: dict[str, Any]) -> None:
         """Estimate the total energy and find which counted loads are running."""

@@ -113,8 +113,10 @@ class MideaC8Device(MideaDevice):
         # next control is built from the state the previous one leads to, and
         # not from the older reported state.
         self._pending_body: bytes | None = None
+        self._pending_replies: list[tuple[bytes, bytes, bool]] = []
         self._pending_count = 0
         self._pending_since = 0.0
+        self._needs_fresh_status = False
         # True when the setpoint in the pending body is a guess: the appliance
         # will restore a manual setpoint that has not been reported yet.
         self._pending_guess = False
@@ -145,6 +147,8 @@ class MideaC8Device(MideaDevice):
         with self._lock:
             self._status_body = None
             self._clear_pending()
+            self._needs_fresh_status = False
+            self._manual_setpoint = None
             self._counters_base = None
             self._loads_pushed_at = None
 
@@ -203,7 +207,8 @@ class MideaC8Device(MideaDevice):
             # Recorded only once the send was accepted.
             self._pending_body = expected
             self._pending_guess = not known
-            self._pending_count += 1
+            self._pending_replies.append((command, expected, not known))
+            self._pending_count = len(self._pending_replies)
             self._pending_since = self._clock()
             if attr == DeviceAttributes.target_temperature:
                 # A temperature always becomes the manual setpoint the
@@ -304,37 +309,94 @@ class MideaC8Device(MideaDevice):
 
         """
         self._expire_pending()
-        if self._pending_body is not None:
+        if self._pending_body is not None and not self._needs_fresh_status:
             return self._pending_body
-        return self._status_body
+        return None if self._needs_fresh_status else self._status_body
 
-    def _expire_pending(self) -> None:
-        """Drop a control that has waited too long for its reply."""
+    def _expire_pending(self) -> bool:
+        """Invalidate state after a control has waited too long for its reply."""
         if (
             self._pending_body is not None
             and self._clock() - self._pending_since >= PENDING_CONTROL_TIMEOUT_S
         ):
             self._clear_pending()
+            # Reports received while the control was pending may predate it.
+            # Require a new status before composing another full-body control.
+            self._status_body = None
+            self._manual_setpoint = None
+            self._needs_fresh_status = True
+            return True
+        return False
 
     def _clear_pending(self) -> None:
         self._pending_body = None
+        self._pending_replies.clear()
         self._pending_count = 0
         self._pending_guess = False
 
+    @staticmethod
+    def _matches_control(
+        status_body: bytes,
+        control_body: bytes,
+        setpoint_unknown: bool,
+    ) -> bool:
+        """Return whether a reply has the control state sent or expected."""
+        return (
+            status_body[TURBO_BYTE] & TURBO_ON == control_body[TURBO_BYTE] & TURBO_ON
+            and status_body[MODE_BYTE] == control_body[MODE_BYTE]
+            and (
+                setpoint_unknown
+                or status_body[SETPOINT_CELSIUS_BYTE]
+                == control_body[SETPOINT_CELSIUS_BYTE]
+            )
+        )
+
     def _process_status(self, status_body: bytes, message_type: MessageType) -> None:
         """Store the status and match control replies."""
-        self._status_body = status_body
-        self._expire_pending()
-        # The appliance enforces its own rules (presets, turbo), so a control is
-        # confirmed by its reply and not by comparing values.
-        if message_type == MessageType.set and self._pending_count:
-            self._pending_count -= 1
-            if not self._pending_count:
-                self._clear_pending()
+        # A reply may echo the command or report the state that command causes.
+        # Matching in send order keeps a late expired reply from confirming a
+        # newer control.
+        matched = False
+        complete = len(status_body) == STATUS_BODY_LENGTH
+        if complete and message_type == MessageType.set and self._pending_replies:
+            command, expected, setpoint_unknown = self._pending_replies[0]
+            matched = self._matches_control(
+                status_body,
+                command,
+                setpoint_unknown,
+            ) or self._matches_control(
+                status_body,
+                expected,
+                setpoint_unknown,
+            )
+            if matched:
+                self._pending_replies.pop(0)
+                self._pending_count = len(self._pending_replies)
+                if self._pending_replies:
+                    self._pending_since = self._clock()
+                else:
+                    self._clear_pending()
+        expired = False if matched else self._expire_pending()
+        # The report that triggers expiration may itself predate the control,
+        # and late set replies remain ambiguous afterward. A later query or
+        # push establishes a fresh control base.
+        accepted = complete and (
+            matched
+            or not expired
+            and (not self._needs_fresh_status or message_type != MessageType.set)
+        )
+        if accepted:
+            self._status_body = status_body
+            self._needs_fresh_status = False
         manual = not status_body[TURBO_BYTE] & TURBO_ON
         # While controls wait for a reply, a report may predate them: the
         # setpoint of the last control stays until the last reply arrives.
-        if manual and status_body[MODE_BYTE] == MODE_NONE and not self._pending_count:
+        if (
+            accepted
+            and manual
+            and status_body[MODE_BYTE] == MODE_NONE
+            and not self._pending_count
+        ):
             self._manual_setpoint = decode_setpoint(status_body[SETPOINT_CELSIUS_BYTE])
 
     def _process_counters(self, new_status: dict[str, Any]) -> None:

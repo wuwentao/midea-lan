@@ -1097,7 +1097,12 @@ class NewProtocolMessageBody(MessageBody):
 class MessageResponse(MessageBase):
     """Message response."""
 
-    def __init__(self, message: bytearray) -> None:
+    def __init__(
+        self,
+        message: bytearray,
+        *,
+        allow_empty_body: bool = False,
+    ) -> None:
         """Initialize message response."""
         super().__init__()
         if message is None or len(message) < self.HEADER_LENGTH + 1:
@@ -1108,7 +1113,10 @@ class MessageResponse(MessageBase):
         self.device_type = DeviceType(self._header[2])
         body = message[self.HEADER_LENGTH : -1]
         self._body = MessageBody(body)
-        self.body_type = self._body.body_type
+        # Opted-in parsers use their own length guards for checksum-only frames.
+        # Other parsers retain the existing missing-body failure behavior.
+        if body or not allow_empty_body:
+            self.body_type = self._body.body_type
 
     @property
     def header(self) -> bytearray:

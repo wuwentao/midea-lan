@@ -284,7 +284,7 @@ class MessageC8Response(MessageResponse):
 
     def __init__(self, message: bytes) -> None:
         """Initialize C8 message response."""
-        super().__init__(bytearray(message))
+        super().__init__(bytearray(message), allow_empty_body=True)
         self.attributes: dict[str, C8Value] = {}
         # Complete status body, the base of the next control message.
         self.status_body: bytes | None = None

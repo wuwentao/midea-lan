@@ -337,6 +337,7 @@ def test_raw_sensors() -> None:
 @pytest.mark.parametrize(
     ("body_type", "message_type", "length"),
     [
+        (None, MessageType.query, 0),
         (0x20, MessageType.notify1, 90),
         (0x22, MessageType.query, 90),
         (0x20, MessageType.query, 31),
@@ -351,9 +352,13 @@ def test_raw_sensors() -> None:
         (0x99, MessageType.query, 40),
     ],
 )
-def test_ignored_reports(body_type: int, message_type: int, length: int) -> None:
+def test_ignored_reports(
+    body_type: int | None,
+    message_type: int,
+    length: int,
+) -> None:
     """Unexpected message types, short bodies and unknown bodies are ignored."""
-    body = bytes([body_type]) + bytes(length - 1)
+    body = b"" if body_type is None else bytes([body_type]) + bytes(length - 1)
     message = MessageC8Response(report(body, message_type))
 
     assert message.attributes == {}

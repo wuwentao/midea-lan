@@ -8,6 +8,7 @@ from midealan.const import ProtocolVersion
 from midealan.devices import device_selector
 from midealan.devices.c8 import DeviceAttributes, MideaAppliance, MideaC8Device
 from midealan.exceptions import SocketException, ValueOutOfRange, ValueWrongType
+from midealan.message import MessageType
 
 from .message_c8_test import (
     COUNTERS_DEFROST,
@@ -599,6 +600,17 @@ def test_leaving_without_a_known_manual_setpoint() -> None:
     assert device._pending_guess
 
 
+def test_unknown_manual_setpoint_reply_uses_the_reported_temperature() -> None:
+    """A turbo-off reply can reveal a previously unknown manual setpoint."""
+    device = _make_device(STATUS_TURBO)
+    device.set_attribute(DeviceAttributes.turbo, False)
+
+    device.process_message(report(STATUS_MANUAL[10:-1], MessageType.set))
+
+    assert device._pending_body is None
+    assert device._manual_setpoint == 5
+
+
 def test_unknown_manual_setpoint_does_not_hide_a_temperature() -> None:
     """The setpoint the appliance returns to is a guess, so -4 may be news."""
     device = _make_device(STATUS_TURBO)
@@ -644,11 +656,14 @@ def test_report_before_the_replies_keeps_the_pending_setpoint() -> None:
 
 
 def test_report_after_an_expired_control_updates_the_setpoint() -> None:
-    """A control that never got a reply stops holding back reports."""
+    """The next report after expiration establishes the current setpoint."""
     device = _make_device(STATUS_MANUAL)
     device.set_attribute(DeviceAttributes.target_temperature, 8)
     _advance(device, 5)
 
+    device.process_message(STATUS_MANUAL)
+    manual_setpoint = device._manual_setpoint
+    assert manual_setpoint is None
     device.process_message(STATUS_MANUAL)
 
     assert device._manual_setpoint == 5
@@ -670,8 +685,72 @@ def test_replies_end_the_pending_control() -> None:
     assert device._pending_body is None
 
 
-def test_control_without_reply_expires() -> None:
-    """A lost reply does not keep an old control as the base."""
+def test_reply_at_timeout_preserves_the_ordered_queue() -> None:
+    """A delayed first reply gives the remaining replies a new deadline."""
+    device = _make_device(STATUS_MANUAL)
+    device.set_attribute(DeviceAttributes.target_temperature, 8)
+    device.set_attribute(DeviceAttributes.target_temperature, 9)
+    first_reply = _sent(device, 0)
+    second_reply = _sent(device, 1)
+    _advance(device, 5)
+
+    device.process_message(first_reply)
+
+    assert device._pending_count == 1
+    pending = device._pending_body
+    assert pending is not None
+    assert pending[7] == 9
+
+    device.process_message(second_reply)
+
+    assert device._pending_body is None
+    assert device._manual_setpoint == 9
+
+
+@pytest.mark.parametrize("resulting_state", [False, True])
+def test_command_echo_or_result_confirms_pending(resulting_state: bool) -> None:
+    """The appliance may reply with the command or the state it produces."""
+    device = _make_device(STATUS_MANUAL)
+    device.set_attribute(DeviceAttributes.mode, "red_wine")
+    expected = device._pending_body
+    assert expected is not None
+    reply = report(expected, MessageType.set) if resulting_state else _sent(device)
+
+    device.process_message(reply)
+
+    assert device._pending_body is None
+    assert device._manual_setpoint == 5
+
+
+def test_late_expired_reply_does_not_confirm_a_new_control() -> None:
+    """A reply from an expired generation cannot clear the current request."""
+    device = _make_device(STATUS_MANUAL)
+    device.set_attribute(DeviceAttributes.target_temperature, 8)
+    old_reply = _sent(device)
+    _advance(device, 5)
+    # Expiration invalidates reports that may predate the old control.
+    device.set_attribute(DeviceAttributes.target_temperature, 9)
+    assert _sent_count(device) == 1
+    device.process_message(STATUS_MANUAL)
+    device.set_attribute(DeviceAttributes.target_temperature, 9)
+    new_reply = _sent(device)
+
+    device.process_message(old_reply)
+
+    assert device._pending_count == 1
+    pending = device._pending_body
+    assert pending is not None
+    assert pending[7] == 9
+    assert device._manual_setpoint == 9
+
+    device.process_message(new_reply)
+
+    assert device._pending_body is None
+    assert device._manual_setpoint == 9
+
+
+def test_control_without_reply_requires_a_fresh_status() -> None:
+    """A stale report is not reused after an unconfirmed control expires."""
     device = _make_device(STATUS_MANUAL)
 
     device.set_attribute(DeviceAttributes.target_temperature, 8)
@@ -679,7 +758,60 @@ def test_control_without_reply_expires() -> None:
     _advance(device, 5)
     device.set_attribute(DeviceAttributes.turbo, True)
 
+    assert _sent_count(device) == 1
+    assert device._status_body is None
+    assert device._manual_setpoint is None
+
+    device.process_message(STATUS_BEER)
+    device.set_attribute(DeviceAttributes.turbo, True)
+
+    assert _sent_count(device) == 2
     assert _control(device) == (1, 0x84, 0x08)
+
+
+def test_mismatched_reply_at_timeout_does_not_become_the_control_base() -> None:
+    """An ambiguous late set reply cannot establish the current state."""
+    device = _make_device(STATUS_MANUAL)
+    device.set_attribute(DeviceAttributes.target_temperature, 8)
+    mismatched = bytearray(STATUS_MANUAL[10:-1])
+    mismatched[7] = 9
+    _advance(device, 5)
+
+    device.process_message(report(bytes(mismatched), MessageType.set))
+
+    assert device._pending_body is None
+    assert device._status_body is None
+    assert device._manual_setpoint is None
+
+
+def test_late_set_replies_stay_invalid_until_a_fresh_report() -> None:
+    """Expired controls cannot be confirmed later by an ambiguous set reply."""
+    device = _make_device(STATUS_MANUAL)
+    device.set_attribute(DeviceAttributes.target_temperature, 8)
+    device.set_attribute(DeviceAttributes.target_temperature, 9)
+    old_reply = _sent(device, 0)
+    _advance(device, 5)
+
+    device.set_attribute(DeviceAttributes.target_temperature, 7)
+    device.process_message(old_reply)
+    device.set_attribute(DeviceAttributes.target_temperature, 8)
+
+    assert _sent_count(device) == 2
+    assert device._status_body is None
+    assert device._needs_fresh_status
+
+    short_status = report(STATUS_MANUAL[10 : 10 + 32])
+    device.process_message(short_status)
+    device.process_message(old_reply)
+
+    assert device._status_body is None
+    assert device._needs_fresh_status
+
+    device.process_message(STATUS_MANUAL)
+    device.set_attribute(DeviceAttributes.target_temperature, 8)
+
+    assert _sent_count(device) == 3
+    assert not device._needs_fresh_status
 
 
 def test_failed_send_records_nothing() -> None:
@@ -704,8 +836,23 @@ def test_disconnect_discards_connection_state() -> None:
 
     assert _sent_count(device) == 1
     assert device._pending_body is None
+    assert not device._needs_fresh_status
+    assert device._manual_setpoint is None
     assert device._counters_base is None
     assert device._loads_pushed_at is None
+
+
+def test_reconnect_does_not_reuse_a_hidden_manual_setpoint() -> None:
+    """A manual temperature may change while the connection is closed."""
+    device = _make_device(STATUS_MANUAL)
+    device.close_socket()
+    device.process_message(STATUS_TURBO)
+
+    device.set_attribute(DeviceAttributes.turbo, False)
+    device.set_attribute(DeviceAttributes.target_temperature, 5)
+
+    assert _sent_count(device) == 2
+    assert not device._pending_guess
 
 
 def test_counters_around_a_defrost() -> None:

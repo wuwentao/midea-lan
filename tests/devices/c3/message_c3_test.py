@@ -1334,7 +1334,7 @@ class TestMessageC3Response:
         assert hasattr(response, "total_electricity0")
         assert response.total_electricity0 == 10
         assert hasattr(response, "instant_power0")
-        assert response.instant_power0 == 500
+        assert response.instant_power0 == 5000  # raw 500 x 10 W
         assert hasattr(response, "compressor_on")
         assert response.compressor_on is True
         assert hasattr(response, "dc_bus_voltage")
@@ -3702,3 +3702,71 @@ def test_settings_wait_and_native_routes() -> None:
     for attr, value in invalid_settings:
         with pytest.raises(ValueError, match=r"."):
             d.set_attribute(attr, value)
+
+
+class TestC3InstantPowerWatts:
+    """instant_power0 is reported in W although the wire value is in 10 W units.
+
+    On a 171H120F the X10 query and the 0x04/0x05 UP_UNITPARA notify carry the
+    electrical input power as a raw u16 in units of 10 W (0.01 kW). A live unit
+    in heating mode read raw 74 at idle and raw 199 to 223 under load, while
+    its own total_energy_consumption counter rose about 2 kWh per hour, so the
+    values only make sense as 740 W and 1990 to 2230 W.
+    """
+
+    def test_captured_notify_power_is_in_watts(self) -> None:
+        """Test the Hyundai notify capture (33 Hz, raw 257) decodes to 2570 W."""
+        response = MessageC3Response(
+            bytes(
+                TestC3UnitParaNotify.HEADER + TestC3UnitParaNotify.BODY + bytes([0x00]),
+            ),
+        )
+
+        assert response.body_type == ListTypes.X05
+        assert hasattr(response, "comp_run_freq")
+        assert response.comp_run_freq == 33
+        assert response.instant_power0 == 2570
+
+    def test_captured_query_power_is_in_watts(self) -> None:
+        """Test the Galmet X10 capture (17 Hz, raw 205) decodes to 2050 W."""
+        response = MessageC3Response(
+            bytes(
+                TestC3LoadOutputHighByte.HEADER
+                + TestC3LoadOutputHighByte.BODY
+                + bytes([0x00]),
+            ),
+        )
+
+        assert response.body_type == ListTypes.X10
+        assert hasattr(response, "comp_run_freq")
+        assert response.comp_run_freq == 17
+        assert response.instant_power0 == 2050
+
+    def test_notify_and_query_use_the_same_unit(self) -> None:
+        """Test one raw value decodes identically in both bodies."""
+        raw = 0x00DE  # 222, the reading seen at roughly 2 kWh per hour
+        query = bytearray(TestC3LoadOutputHighByte.BODY)
+        query[1 + 82 : 1 + 84] = raw.to_bytes(2, "big")
+        notify = bytearray(TestC3UnitParaNotify.BODY)
+        notify[1 + 48 : 1 + 50] = raw.to_bytes(2, "big")
+
+        from_query = MessageC3Response(
+            bytes(TestC3LoadOutputHighByte.HEADER + query + bytes([0x00])),
+        )
+        from_notify = MessageC3Response(
+            bytes(TestC3UnitParaNotify.HEADER + notify + bytes([0x00])),
+        )
+
+        assert from_query.instant_power0 == 2220
+        assert from_notify.instant_power0 == 2220
+
+    def test_zero_power_stays_zero(self) -> None:
+        """Test an idle reading of zero is not offset by the scaling."""
+        body = bytearray(TestC3UnitParaNotify.BODY)
+        body[1 + 48 : 1 + 50] = bytes(2)
+
+        response = MessageC3Response(
+            bytes(TestC3UnitParaNotify.HEADER + body + bytes([0x00])),
+        )
+
+        assert response.instant_power0 == 0

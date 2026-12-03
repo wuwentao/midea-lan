@@ -1912,7 +1912,12 @@ class C3UnitParaBody(MessageBody):
             + (body[data_offset + 80] << 8)
             + (body[data_offset + 81])
         )
-        self.instant_power0 = (body[data_offset + 82] << 8) + (body[data_offset + 83])
+        # The lua reports instantPower0 as a raw u16 with no unit. On a real
+        # 171H120F the raw value is in units of 10 W (0.01 kW), the same vendor
+        # scale the 17100007 0x2F12 path applies for its tag 4. Expose watts.
+        self.instant_power0 = (
+            (body[data_offset + 82] << 8) + (body[data_offset + 83])
+        ) * WATTS_PER_ENERGY_UNIT
         self.instant_renew_power0 = (body[data_offset + 84] << 8) + (
             body[data_offset + 85]
         )
@@ -2022,7 +2027,12 @@ class C3UnitParaUpBody(MessageBody):
         # lua (heatElecTotConsum0 / heatTotCapacity0 overlap SysHeatDay*), and
         # on a real unit heatElecTotConsum0 reads 0 here while the X10 query
         # reports 2249 at the same moment. Not decoded.
-        self.instant_power0 = (body[data_offset + 48] << 8) + (body[data_offset + 49])
+        # The lua reports instantPower0 as a raw u16 with no unit. On a real
+        # 171H120F the raw value is in units of 10 W (0.01 kW), the same vendor
+        # scale the 17100007 0x2F12 path applies for its tag 4. Expose watts.
+        self.instant_power0 = (
+            (body[data_offset + 48] << 8) + (body[data_offset + 49])
+        ) * WATTS_PER_ENERGY_UNIT
         self.instant_renew_power0 = (body[data_offset + 50] << 8) + (
             body[data_offset + 51]
         )

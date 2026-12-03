@@ -3723,6 +3723,7 @@ class TestC3InstantPowerWatts:
         )
 
         assert response.body_type == ListTypes.X05
+        assert hasattr(response, "comp_run_freq")
         assert response.comp_run_freq == 33
         assert response.instant_power0 == 2570
 
@@ -3737,6 +3738,7 @@ class TestC3InstantPowerWatts:
         )
 
         assert response.body_type == ListTypes.X10
+        assert hasattr(response, "comp_run_freq")
         assert response.comp_run_freq == 17
         assert response.instant_power0 == 2050
 

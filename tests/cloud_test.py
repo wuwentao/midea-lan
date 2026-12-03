@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from typing import ClassVar
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import call as mock_call
 
 import pytest
 from aiohttp import ClientConnectionError, ClientSession, ClientTimeout, web
@@ -982,13 +983,13 @@ class CloudTest(IsolatedAsyncioTestCase):
                     {1: "Home"},
                     {1: "Home", 2: "Other"},
                 ],
-            ),
+            ) as list_home,
             patch.object(
                 cloud,
                 "list_appliances",
                 new_callable=AsyncMock,
                 side_effect=[None, {}, {}, {1: {"name": "Device"}}],
-            ),
+            ) as list_appliances,
         ):
             with pytest.raises(CloudError, match="verify appliance ownership"):
                 await cloud.get_account_device_info(1)
@@ -996,6 +997,17 @@ class CloudTest(IsolatedAsyncioTestCase):
                 await cloud.get_account_device_info(1)
             assert await cloud.get_account_device_info(1) is None
             assert await cloud.get_account_device_info(1) == {"name": "Device"}
+            list_home.assert_has_awaits(
+                [mock_call(), mock_call(), mock_call(), mock_call()],
+            )
+            list_appliances.assert_has_awaits(
+                [
+                    mock_call(home_id="1"),
+                    mock_call(home_id="1"),
+                    mock_call(home_id="1"),
+                    mock_call(home_id="2"),
+                ],
+            )
 
     async def test_get_account_device_info(self) -> None:
         """Distinguish account membership absence from cloud lookup failure."""
@@ -1010,11 +1022,18 @@ class CloudTest(IsolatedAsyncioTestCase):
             "list_appliances",
             new_callable=AsyncMock,
             side_effect=[None, {}, {1: {"name": "Device"}}],
-        ):
+        ) as list_appliances:
             with pytest.raises(CloudError, match="verify appliance ownership"):
                 await cloud.get_account_device_info(1)
             assert await cloud.get_account_device_info(1) is None
             assert await cloud.get_account_device_info(1) == {"name": "Device"}
+            list_appliances.assert_has_awaits(
+                [
+                    mock_call(home_id=None),
+                    mock_call(home_id=None),
+                    mock_call(home_id=None),
+                ],
+            )
 
     async def test_meijucloud_download_lua(self) -> None:
         """Test MeijuCloud download_lua."""

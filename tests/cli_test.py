@@ -297,7 +297,6 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         cert_bundle = object()
         mock_device_instance = MagicMock()
         mock_device_instance.connect = AsyncMock(return_value=True)
-        mock_device_instance.complete_pending_write = AsyncMock()
         mock_device_instance.refresh_status = AsyncMock()
         with (
             patch("midealan.cli.discover", return_value={3: tls_device}),
@@ -336,7 +335,6 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         cert_bundle = object()
         mock_device_instance = MagicMock()
         mock_device_instance.connect = AsyncMock(return_value=True)
-        mock_device_instance.complete_pending_write = AsyncMock()
         mock_device_instance.refresh_status = AsyncMock()
         with (
             patch("midealan.cli.discover", return_value=devices),
@@ -1129,7 +1127,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         """Test set attribute."""
         mock_device_instance = MagicMock()
         mock_device_instance.connect = AsyncMock(return_value=True)
-        mock_device_instance.complete_pending_write = AsyncMock()
+        mock_device_instance.async_set_attribute = AsyncMock()
         mock_device_instance.refresh_status = AsyncMock()
         # A LAN device: set_attribute derives the run mode from device.cloud_only
         # (not the raw flag), so it must be a real bool here, else the truthy
@@ -1149,11 +1147,13 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             patch("midealan.cli.asyncio.sleep", new_callable=AsyncMock),
         ):
             await self.cli.set_attribute()
-            mock_device_instance.set_attribute.assert_not_called()
+            mock_device_instance.async_set_attribute.assert_not_awaited()
 
             await self.cli.set_attribute()
-            mock_device_instance.set_attribute.assert_called_once_with("power", False)
-            mock_device_instance.complete_pending_write.assert_awaited_once_with()
+            mock_device_instance.async_set_attribute.assert_awaited_once_with(
+                "power",
+                False,
+            )
             mock_device_instance.reset_mock()
 
             self.namespace.attribute = "mode"
@@ -1161,8 +1161,10 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             self.namespace.attr_type = "int"
 
             await self.cli.set_attribute()
-            mock_device_instance.set_attribute.assert_called_once_with("mode", 2)
-            mock_device_instance.complete_pending_write.assert_awaited_once_with()
+            mock_device_instance.async_set_attribute.assert_awaited_once_with(
+                "mode",
+                2,
+            )
             mock_device_instance.reset_mock()
 
             self.namespace.attribute = "attr"
@@ -1170,8 +1172,10 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             self.namespace.attr_type = "str"
 
             await self.cli.set_attribute()
-            mock_device_instance.set_attribute.assert_called_once_with("attr", "string")
-            mock_device_instance.complete_pending_write.assert_awaited_once_with()
+            mock_device_instance.async_set_attribute.assert_awaited_once_with(
+                "attr",
+                "string",
+            )
 
     async def test_set_attribute_cloud_only_opens_and_closes(self) -> None:
         """Cloud-only set_attribute brackets the set with open()/close()."""
@@ -1179,6 +1183,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         mock_device_instance = MagicMock()
         mock_device_instance.open = AsyncMock()
         mock_device_instance.close = AsyncMock()
+        mock_device_instance.async_set_attribute = AsyncMock()
         mock_device_instance.refresh_status = AsyncMock()
         # set_attribute derives the run mode from the discovered device.
         mock_device_instance.cloud_only = True
@@ -1195,7 +1200,10 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         # close() cancels the cloud supervisor. The LAN close_socket() path is
         # not taken for a cloud-only device.
         mock_device_instance.open.assert_awaited_once()
-        mock_device_instance.set_attribute.assert_called_once_with("power", False)
+        mock_device_instance.async_set_attribute.assert_awaited_once_with(
+            "power",
+            False,
+        )
         mock_device_instance.close.assert_awaited_once()
         mock_device_instance.close_socket.assert_not_called()
 

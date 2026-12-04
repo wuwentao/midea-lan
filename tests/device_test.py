@@ -3113,11 +3113,6 @@ class TestMideaDevice:
         assert self.device._refresh_task is None
         refresh_mock.assert_not_called()
 
-    @pytest.mark.asyncio
-    async def test_complete_pending_write_is_noop_by_default(self) -> None:
-        """Devices without a multi-message write need no completion work."""
-        await self.device.complete_pending_write()
-
     def test_queue_refresh_marshals_from_an_executor_thread(self) -> None:
         """An off-loop recovery refresh is handed to the owning loop."""
         loop = MagicMock()

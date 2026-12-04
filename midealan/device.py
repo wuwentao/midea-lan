@@ -2432,8 +2432,17 @@ class MideaDevice:
         """Set attribute."""
         raise NotImplementedError
 
-    async def complete_pending_write(self) -> None:
-        """Complete a device-specific write exchange for one-shot callers."""
+    async def async_set_attribute(
+        self,
+        attr: str,
+        value: bool | float | str,
+    ) -> None:
+        """Set an attribute from an asyncio caller.
+
+        Device families with an asynchronous transaction override this method;
+        the default keeps existing synchronous device implementations intact.
+        """
+        await asyncio.to_thread(self.set_attribute, attr, value)
 
     def get_attribute(self, attr: str) -> bool | int | str | list[int] | None:
         """Get attribute."""

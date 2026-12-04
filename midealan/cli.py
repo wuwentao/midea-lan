@@ -813,15 +813,10 @@ class MideaCLI:
                 device.device_id,
                 device.device_type,
             )
-            # set_attribute is synchronous; run it off the event loop so the
-            # cloud coro factory can bridge back via run_coroutine_threadsafe
-            # without occupying the loop thread (which would deadlock).
-            await asyncio.to_thread(
-                device.set_attribute,
+            await device.async_set_attribute(
                 self.namespace.attribute,
                 self._cast_attr_value(),
             )
-            await device_list[0].complete_pending_write()
             await device_list[0].refresh_status(True)
             _LOGGER.info("New device status:\n%s", device_list[0].attributes)
         finally:

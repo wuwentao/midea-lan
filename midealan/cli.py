@@ -801,11 +801,7 @@ class MideaCLI:
             # when a cloud login succeeded, so this never opens a cloud path for
             # a device that fell back to the LAN (or vice versa).
             if device.cloud_only:
-                # Start the service task so the device captures this event loop
-                # (open() records self._loop). The off-loop set below then
-                # marshals its cloud send back onto that loop via
-                # run_coroutine_threadsafe; a LAN device instead has its socket
-                # already open from discover()'s connect().
+                # Start the service task so cloud sends use this event loop.
                 await device.open()
             _LOGGER.info(
                 "Setting attribute %s for %s [%s]",

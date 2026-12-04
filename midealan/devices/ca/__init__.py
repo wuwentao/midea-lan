@@ -26,6 +26,7 @@ from .message import (
     CA_MODE_BODY_LENGTHS,
     CA_MODE_BYTE_OFFSET,
     CA_MODE_MASKS,
+    CA_MODE_MIN_BODY_LENGTH,
     MessageCAResponse,
     MessageQuery,
     build_ca_mode_body,
@@ -358,14 +359,23 @@ class MideaCADevice(MideaDevice):
         )
         try:
             if self._is_run:
-                return await asyncio.wait_for(asyncio.shield(future), QUERY_TIMEOUT)
-            await self._await_query_reply()
-            return await asyncio.wait_for(asyncio.shield(future), 0)
+                body = await asyncio.wait_for(
+                    asyncio.shield(future),
+                    QUERY_TIMEOUT,
+                )
+            else:
+                await self._await_query_reply()
+                body = await asyncio.wait_for(asyncio.shield(future), 0)
         except (TimeoutError, asyncio.CancelledError) as exc:
             self.close_socket()
             raise CAModeStatusUnavailableError(
                 "[ca] mode status query timed out",
             ) from exc
+        if len(body) < CA_MODE_MIN_BODY_LENGTH:
+            raise CAModeStatusUnavailableError(
+                "[ca] mode status response is incomplete",
+            )
+        return body
 
     def _register_mode_query(self, future: asyncio.Future[bytes]) -> None:
         """Register a mode query after its frame reaches the stream."""

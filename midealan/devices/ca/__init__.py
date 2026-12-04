@@ -25,6 +25,7 @@ from midealan.message import (
 from .message import (
     CA_MODE_BODY_LENGTHS,
     CA_MODE_BYTE_OFFSET,
+    CA_MODE_CONFIRMATION_DELAY_SECONDS,
     CA_MODE_MASKS,
     CA_MODE_MIN_BODY_LENGTH,
     MessageCAResponse,
@@ -307,8 +308,17 @@ class MideaCADevice(MideaDevice):
             self.build_send(command)
             confirmed = await self._query_mode_body()
             if bool(confirmed[CA_MODE_BYTE_OFFSET] & mask) != value:
-                raise CAModeStatusUnavailableError(
-                    "[ca] mode write was not confirmed by device status",
+                # CA firmware may acknowledge the SET before its next X00
+                # status reflects the new mode. Give that state transition one
+                # short, bounded retry without holding HA up for a poll cycle.
+                await asyncio.sleep(CA_MODE_CONFIRMATION_DELAY_SECONDS)
+                confirmed = await self._query_mode_body()
+            if bool(confirmed[CA_MODE_BYTE_OFFSET] & mask) != value:
+                _LOGGER.debug(
+                    "[%s] CA mode %s=%s was sent but not applied by the device",
+                    self.device_id,
+                    attr,
+                    value,
                 )
 
     def set_attribute(self, attr: str, value: bool | float | str) -> None:

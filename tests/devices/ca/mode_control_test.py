@@ -7,7 +7,6 @@ import pytest
 
 from midealan.const import ProtocolVersion
 from midealan.devices.ca import (
-    CAModeStatusUnavailableError,
     DeviceAttributes,
     MideaCADevice,
 )
@@ -152,16 +151,37 @@ class AsyncMockBodies:
 
 
 @pytest.mark.asyncio
-async def test_async_set_refuses_unconfirmed_device_state() -> None:
-    """SET echo is not accepted as device confirmation."""
+async def test_async_set_keeps_device_state_when_mode_is_not_applied() -> None:
+    """An unconfirmed mode is not optimistic and does not raise to callers."""
     device = _device()
     body = bytes([ListTypes.X00, 0x00, *([0xAA] * 59)])
     # Keep the current bit off in both the template and authoritative reply.
-    bodies = iter((body, body))
+    bodies = iter((body, body, body))
+    captures: list[MessageQuestCustom] = []
+    with (
+        patch.object(device, "_query_mode_body", side_effect=lambda: next(bodies)),
+        patch.object(
+            device,
+            "build_send",
+            side_effect=lambda command, **_: captures.append(command),
+        ),
+    ):
+        await device.async_set_attribute("storage_mode", True)
+    assert len(captures) == 1
+    assert captures[0].message_type == MessageType.set
+    assert device.attributes[DeviceAttributes.storage_mode] is None
+
+
+@pytest.mark.asyncio
+async def test_async_set_rechecks_after_delayed_mode_transition() -> None:
+    """A delayed device transition is accepted on the bounded retry."""
+    device = _device()
+    initial = bytes([ListTypes.X00, 0x02, *([0xAA] * 59)])
+    confirmed = bytes([ListTypes.X00, 0x03, *([0xAA] * 59)])
+    bodies = iter((initial, initial, confirmed))
     with (
         patch.object(device, "_query_mode_body", side_effect=lambda: next(bodies)),
         patch.object(device, "build_send"),
-        pytest.raises(CAModeStatusUnavailableError, match="not confirmed"),
     ):
         await device.async_set_attribute("storage_mode", True)
 

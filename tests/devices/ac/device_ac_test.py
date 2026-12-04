@@ -648,6 +648,14 @@ class TestMideaACDevice:
         assert self.device.attributes[DeviceAttributes.power] is expected_power
         assert self.device.attributes[DeviceAttributes.mode] == expected_mode
 
+    def test_explicit_power_off_cancels_pending_mode(self) -> None:
+        """A deliberate turn-off must override the pending mode intent."""
+        with patch.object(self.device, "build_send"):
+            self.device.set_attribute(DeviceAttributes.mode.value, 2)
+            assert self.device._pending_mode_state
+            self.device.set_attribute(DeviceAttributes.power.value, False)
+        assert not self.device._pending_mode_state
+
     def test_customize_temperature_limits(self) -> None:
         """Test customize min/max temperature limits."""
         self.device.set_customize('{"min_temperature": 17, "max_temperature": 28}')

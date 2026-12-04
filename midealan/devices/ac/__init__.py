@@ -1781,6 +1781,8 @@ class MideaACDevice(MideaDevice):
             DeviceAttributes.defrosting,
             DeviceAttributes.compressor_power,
         ]:
+            if attr == DeviceAttributes.power and not bool(value):
+                self._pending_mode_state.clear()
             if attr == DeviceAttributes.prompt_tone:
                 self._attributes[DeviceAttributes.prompt_tone] = value
                 self.update_all({DeviceAttributes.prompt_tone.value: value})

@@ -2540,6 +2540,13 @@ class TestMideaACDevice:
         status = device.process_message(self._response(a5, message_type=4))
         assert status[DeviceAttributes.realtime_power] == 2010
 
+        group41_running = bytearray.fromhex(
+            "c121014100000001da055250424109000000000001a6",
+        )
+        group41_running[4] = 57
+        device.process_message(self._response(group41_running))
+        assert device.attributes[DeviceAttributes.realtime_power] == 2010
+
         c0_off = bytearray.fromhex(
             "c00085147f7f003f00000066410900730000000000000030fa",
         )

@@ -801,8 +801,7 @@ class MideaACDevice(MideaDevice):
                     "outdoor_coil_temperature",
                     "discharge_pipe_temperature",
                 ):
-                    if hasattr(message, attribute):
-                        delattr(message, attribute)
+                    delattr(message, attribute)
         elif self._a5_power_seen and body_type == ListTypes.C1:
             # Once a device proves it reports outdoor power in A5, its C1 group
             # 0x44 zero must not replace that value. Group 0x41 frequency zero

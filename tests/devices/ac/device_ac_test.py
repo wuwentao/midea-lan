@@ -576,6 +576,33 @@ class TestMideaACDevice:
             assert temp_message.mode == 2
             assert temp_message.target_temperature == 21
 
+    def test_stale_mode_status_does_not_overwrite_pending_mode(self) -> None:
+        """Keep the requested mode when an older status arrives first."""
+        self.device._attributes[DeviceAttributes.power] = False
+        self.device._attributes[DeviceAttributes.mode] = 0
+        with (
+            patch.object(self.device, "build_send"),
+            patch(
+                "midealan.devices.ac.MessageACResponse",
+            ) as response,
+        ):
+            response.return_value.used_subprotocol = False
+            response.return_value.fresh_air_power = False
+            response.return_value.fresh_air_fan_speed = 0
+            response.return_value.power = False
+            response.return_value.mode = 0
+            self.device.set_attribute(DeviceAttributes.mode.value, 2)
+            self.device.process_message(b"")
+
+        assert self.device.attributes[DeviceAttributes.power] is True
+        assert self.device.attributes[DeviceAttributes.mode] == 2
+        with patch.object(self.device, "build_send") as build_send:
+            self.device.set_target_temperature(21, None)
+            message = build_send.call_args[0][0]
+        assert message.power is True
+        assert message.mode == 2
+        assert message.target_temperature == 21
+
     def test_customize_temperature_limits(self) -> None:
         """Test customize min/max temperature limits."""
         self.device.set_customize('{"min_temperature": 17, "max_temperature": 28}')

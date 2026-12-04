@@ -793,9 +793,11 @@ class MideaACDevice(MideaDevice):
             # Reuse validated notify1/A5 telemetry for every AC identity.
             self._a5_power_seen = True
         elif self._a5_power_seen and body_type == ListTypes.C1:
-            # Once a device proves it reports outdoor power in A5, its C1 group
-            # 0x44 zero must not replace that value. Group 0x41 frequency zero
-            # still marks the shared outdoor compressor as stopped.
+            # Keep A5 outdoor-unit power when C1 group 0x44 reports zero. The
+            # original Q1A capture in issue #318 showed that group returning
+            # zero on every integration poll. Group 0x41 frequency zero still
+            # marks the shared outdoor compressor as stopped; a C0 indoor-unit
+            # power-off must not clear it while another split may still run.
             if getattr(message, "compressor_frequency", None) == 0:
                 message.realtime_power = 0
             elif hasattr(message, "realtime_power"):

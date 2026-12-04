@@ -603,6 +603,51 @@ class TestMideaACDevice:
         assert message.mode == 2
         assert message.target_temperature == 21
 
+    @pytest.mark.parametrize(
+        (
+            "reported_power",
+            "reported_mode",
+            "elapsed",
+            "expected_power",
+            "expected_mode",
+        ),
+        [
+            (True, 2, 0.0, True, 2),
+            (False, 0, 6.0, False, 0),
+        ],
+    )
+    def test_pending_mode_status_confirmation_and_timeout(
+        self,
+        reported_power: bool,
+        reported_mode: int,
+        elapsed: float,
+        expected_power: bool,
+        expected_mode: int,
+    ) -> None:
+        """Confirm matching status or accept device state after timeout."""
+        self.device._attributes[DeviceAttributes.power] = False
+        self.device._attributes[DeviceAttributes.mode] = 0
+        with (
+            patch.object(self.device, "build_send"),
+            patch(
+                "midealan.devices.ac.MessageACResponse",
+            ) as response,
+        ):
+            response.return_value.used_subprotocol = False
+            response.return_value.fresh_air_power = False
+            response.return_value.fresh_air_fan_speed = 0
+            response.return_value.power = reported_power
+            response.return_value.mode = reported_mode
+            with patch(
+                "midealan.devices.ac.time.monotonic",
+                side_effect=[0.0, elapsed, elapsed],
+            ):
+                self.device.set_attribute(DeviceAttributes.mode.value, 2)
+                self.device.process_message(b"")
+
+        assert self.device.attributes[DeviceAttributes.power] is expected_power
+        assert self.device.attributes[DeviceAttributes.mode] == expected_mode
+
     def test_customize_temperature_limits(self) -> None:
         """Test customize min/max temperature limits."""
         self.device.set_customize('{"min_temperature": 17, "max_temperature": 28}')

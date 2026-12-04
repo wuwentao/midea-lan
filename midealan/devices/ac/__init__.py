@@ -234,6 +234,7 @@ AC_MODEL_CAPABILITIES = {
 # replace that value with None and then suppress subsequent C0 temperatures.
 # https://github.com/wuwentao/midea_ac_lan/issues/893
 NEW_PROTOCOL_TEMPERATURE_MODELS = frozenset({"22013279"})
+A5_POWER_MODELS = frozenset({("00000Q1A", 0)})
 
 STALE_C0_TEMPERATURE_ATTRIBUTES = (
     DeviceAttributes.target_temperature,
@@ -790,7 +791,18 @@ class MideaACDevice(MideaDevice):
         body_type = getattr(message, "body_type", None)
 
         if body_type == ListTypes.A5 and hasattr(message, "realtime_power"):
-            self._a5_power_seen = True
+            if self._model_key in A5_POWER_MODELS:
+                self._a5_power_seen = True
+            else:
+                for attribute in (
+                    "compressor_frequency",
+                    "realtime_power",
+                    "indoor_coil_temperature",
+                    "outdoor_coil_temperature",
+                    "discharge_pipe_temperature",
+                ):
+                    if hasattr(message, attribute):
+                        delattr(message, attribute)
         elif self._a5_power_seen and body_type == ListTypes.C1:
             # Once a device proves it reports outdoor power in A5, its C1 group
             # 0x44 zero must not replace that value. Group 0x41 frequency zero

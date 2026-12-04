@@ -177,8 +177,12 @@ class DeviceAttributes(StrEnum):
     indoor_fan_speed = "indoor_fan_speed"
     target_indoor_fan_speed = "target_indoor_fan_speed"
     water_pump_running = "water_pump_running"
-    # group 5: defrost state
+    # group 5: defrost state and compressor runtime
     defrosting = "defrosting"
+    defrost_phase = "defrost_phase"
+    compressor_cumulative_hours = "compressor_cumulative_hours"
+    outdoor_fan_target_speed = "outdoor_fan_target_speed"
+    compressor_current_runtime = "compressor_current_runtime"
     # group 7: real time compressor power
     compressor_power = "compressor_power"
 
@@ -411,6 +415,10 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.target_indoor_fan_speed: None,
                 DeviceAttributes.water_pump_running: None,
                 DeviceAttributes.defrosting: None,
+                DeviceAttributes.defrost_phase: None,
+                DeviceAttributes.compressor_cumulative_hours: None,
+                DeviceAttributes.outdoor_fan_target_speed: None,
+                DeviceAttributes.compressor_current_runtime: None,
                 DeviceAttributes.compressor_power: None,
             },
         )
@@ -1762,6 +1770,10 @@ class MideaACDevice(MideaDevice):
             DeviceAttributes.target_indoor_fan_speed,
             DeviceAttributes.water_pump_running,
             DeviceAttributes.defrosting,
+            DeviceAttributes.defrost_phase,
+            DeviceAttributes.compressor_cumulative_hours,
+            DeviceAttributes.outdoor_fan_target_speed,
+            DeviceAttributes.compressor_current_runtime,
             DeviceAttributes.compressor_power,
         ]:
             if attr == DeviceAttributes.prompt_tone:

@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 from enum import IntEnum
 from types import MappingProxyType
 
-from midealan.const import MAX_BYTE_VALUE, DeviceType
+from midealan.const import MAX_BYTE_VALUE, MAX_DOUBLE_BYTE_VALUE, DeviceType
 from midealan.crc8 import calculate
 from midealan.message import (
     ListTypes,
@@ -138,6 +138,17 @@ XC1_SUBBODY_TYPE_INDEX = 3
 XC1_HUMIDITY_INDEX = 4
 # Group 5 byte 10 is non-zero while the outdoor unit is defrosting (heat mode).
 XC1_DEFROST_INDEX = 10
+# Extended Q11 group 5 body, including its inner checksum.
+XC1_GROUP_FIVE_DIAGNOSTIC_HEADER = b"\xc1\x21\x01\x45"
+XC1_GROUP_FIVE_DIAGNOSTIC_LENGTH = 22
+XC1_GROUP_FIVE_FAN_TARGET_INDEX = 8
+XC1_GROUP_FIVE_DEFROST_PHASES = frozenset({0, 1, 2, 3})
+XC1_GROUP_FIVE_CURRENT_RUNTIME_INDEX = 13
+XC1_GROUP_FIVE_CURRENT_RUNTIME_STEP_S = 64
+XC1_GROUP_FIVE_RUNTIME_START = 14
+XC1_GROUP_FIVE_RUNTIME_END = 16
+# Neither endpoint has been validated as a usable hours reading.
+XC1_GROUP_FIVE_UNVERIFIED_HOURS = frozenset({0, MAX_DOUBLE_BYTE_VALUE})
 XC1_CONSUMPTION_MIN_LENGTH = 19
 XC1_OPERATING_TIME_MIN_LENGTH = 19
 
@@ -2412,6 +2423,30 @@ class GroupBody(MessageBody):
             self.indoor_humidity = body[4] if body[4] != 0 else None
             if len(body) > XC1_DEFROST_INDEX:
                 self.defrosting = body[XC1_DEFROST_INDEX] != 0
+            if len(body) == XC1_GROUP_FIVE_DIAGNOSTIC_LENGTH and body.startswith(
+                XC1_GROUP_FIVE_DIAGNOSTIC_HEADER,
+            ):
+                # The plugin reports a fan target, including zero during defrost.
+                self.outdoor_fan_target_speed = (
+                    body[XC1_GROUP_FIVE_FAN_TARGET_INDEX] * XC1_FAN_SPEED_FACTOR
+                )
+                # Q11 engineCurWorkedTime: unsigned 64-second steps, modulo 256.
+                self.compressor_current_runtime = (
+                    body[XC1_GROUP_FIVE_CURRENT_RUNTIME_INDEX]
+                    * XC1_GROUP_FIVE_CURRENT_RUNTIME_STEP_S
+                )
+                # Q11 plugin 3.7.261105: defrostingStep and engineTotalWorkedTime.
+                phase = body[XC1_DEFROST_INDEX]
+                hours = int.from_bytes(
+                    body[XC1_GROUP_FIVE_RUNTIME_START:XC1_GROUP_FIVE_RUNTIME_END],
+                    "little",
+                )
+                self.defrost_phase = (
+                    phase if phase in XC1_GROUP_FIVE_DEFROST_PHASES else None
+                )
+                self.compressor_cumulative_hours = (
+                    None if hours in XC1_GROUP_FIVE_UNVERIFIED_HOURS else hours
+                )
 
     def _parse_group_one(self, body: bytearray) -> None:
         """Parse group 1 data: compressor and refrigerant circuit.
@@ -2614,6 +2649,10 @@ class MessageACResponse(MessageResponse):
     power_on_timer: int
     power_off_timer: int
     self_clean_active: bool
+    defrost_phase: int | None
+    compressor_cumulative_hours: int | None
+    outdoor_fan_target_speed: int
+    compressor_current_runtime: int
 
     def __init__(
         self,

@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from midealan.const import DeviceType, ProtocolVersion
+from midealan.crc8 import calculate
 from midealan.devices.ac import (
     CAPABILITY_QUERY_RETRY_INTERVAL,
     DeviceAttributes,
@@ -106,6 +107,10 @@ class TestMideaACDevice:
         assert self.device.temperature_step == 1
         assert self.device.fresh_air_fan_speeds is not None
         assert DeviceAttributes.compressor_frequency in self.device.attributes
+        assert self.device.attributes[DeviceAttributes.defrost_phase] is None
+        assert (
+            self.device.attributes[DeviceAttributes.compressor_cumulative_hours] is None
+        )
         assert not self.device.fresh_air_exhaust_fan_speeds
 
     @staticmethod
@@ -1863,10 +1868,65 @@ class TestMideaACDevice:
                 DeviceAttributes.target_indoor_fan_speed,
                 DeviceAttributes.water_pump_running,
                 DeviceAttributes.defrosting,
+                DeviceAttributes.defrost_phase,
+                DeviceAttributes.compressor_cumulative_hours,
+                DeviceAttributes.outdoor_fan_target_speed,
+                DeviceAttributes.compressor_current_runtime,
                 DeviceAttributes.compressor_power,
             ]:
                 self.device.set_attribute(attr.value, 1)
             mock_build_send.assert_not_called()
+
+    def test_c1_group5_diagnostics_invalid_values_clear_device_state(self) -> None:
+        """A short reply preserves diagnostics, explicit unknowns clear them."""
+        frame = bytearray.fromhex(
+            "aa20ac00000000000203c1210145004aae356400000000501a1200cc9c0001820f",
+        )
+        device = self._make_device("00000Q11", 0)
+        device.process_message(bytes(frame))
+
+        short = frame[:21]
+        short.append(calculate(short[10:]))
+        short[1] = len(short)
+        short.append(MessageBase.checksum(short[1:]))
+        reported = device.process_message(bytes(short))
+        assert DeviceAttributes.defrost_phase not in reported
+        assert DeviceAttributes.compressor_cumulative_hours not in reported
+        assert DeviceAttributes.outdoor_fan_target_speed not in reported
+        assert DeviceAttributes.compressor_current_runtime not in reported
+        assert device.attributes[DeviceAttributes.compressor_current_runtime] == 5120
+        assert device.attributes[DeviceAttributes.outdoor_fan_target_speed] == 800
+        assert device.attributes[DeviceAttributes.defrost_phase] == 0
+        assert device.attributes[DeviceAttributes.compressor_cumulative_hours] == 4634
+
+        frame[18] = 0xFF  # All fan bytes are numeric until a sentinel is documented.
+        frame[20] = 0xFF
+        frame[24:26] = bytes.fromhex("ffff")
+        frame[-2] = calculate(frame[10:-2])
+        frame[-1] = MessageBase.checksum(frame[1:-1])
+        reported = device.process_message(bytes(frame))
+        assert reported[DeviceAttributes.defrosting] is True
+        assert reported[DeviceAttributes.outdoor_fan_target_speed] == 2040
+        assert reported[DeviceAttributes.defrost_phase] is None
+        assert reported[DeviceAttributes.compressor_cumulative_hours] is None
+        assert device.attributes[DeviceAttributes.defrost_phase] is None
+        assert device.attributes[DeviceAttributes.compressor_cumulative_hours] is None
+
+    def test_c1_group5_current_runtime_wraps(self) -> None:
+        """Report each step across the device counter wrap."""
+        frame = bytearray.fromhex(
+            "aa20ac00000000000203c1210145004aae356400000000501a1200cc9c0001820f",
+        )
+        device = self._make_device("00000Q11", 0)
+        attr = DeviceAttributes.compressor_current_runtime
+        for raw, seconds in ((0xFE, 16256), (0xFF, 16320), (0x00, 0), (0x01, 64)):
+            frame[23] = raw
+            frame[-2] = calculate(frame[10:-2])
+            frame[-1] = MessageBase.checksum(frame[1:-1])
+            report = device.process_message(bytes(frame))
+
+            assert report[attr] == seconds
+            assert device.attributes[attr] == seconds
 
     @staticmethod
     def _c0_with_timers(on_slot: int, off_slot: int, minutes: int) -> bytearray:

@@ -49,6 +49,10 @@ class TestMideaX9BDevice:
         """The MideaAppliance alias resolves to the device class."""
         assert issubclass(MideaAppliance, MideaX9BDevice)
 
+    def test_power_save_silence_expected(self) -> None:
+        """0x9B opts into power-save silence handling (issue #307)."""
+        assert self.device._power_save_silence_expected() is True
+
     def test_initial_attributes(self) -> None:
         """All decoder attributes start as None."""
         assert "work_mode" in self.device.attributes

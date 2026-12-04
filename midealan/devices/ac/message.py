@@ -377,6 +377,7 @@ class CapabilityTag(IntEnum):
     # Live self-clean status. Reported in B0 (set echo) and B1 (query) bodies.
     # The same tag in a B5 capability body only advertises support, not state.
     self_clean = 0x0039
+    unknown_40 = 0x0040
     child_prevent_cold_wind = 0x003A
     error_code = 0x003F
     mode_query = 0x0041

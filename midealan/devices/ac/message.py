@@ -2673,7 +2673,6 @@ class MessageACResponse(MessageResponse):
         message: bytearray,
         power_analysis_method: int = 3,
         new_protocol_temperature: bool = False,
-        parse_a5_power: bool = False,
     ) -> None:
         """Initialize AC message response."""
         super().__init__(message)
@@ -2701,11 +2700,9 @@ class MessageACResponse(MessageResponse):
                 )
             else:
                 self.set_body(XA1Body(super().body))
-        # dataType 0x04 and messageBytes[0] 0xA5 (00000Q1A subtype 0)
+        # dataType 0x04 and messageBytes[0] 0xA5
         elif (
-            parse_a5_power
-            and self.message_type == MessageType.notify1
-            and self.body_type == ListTypes.A5
+            self.message_type == MessageType.notify1 and self.body_type == ListTypes.A5
         ):
             if len(super().body) < A5_MIN_BODY_LENGTH:
                 _LOGGER.debug(
@@ -2759,22 +2756,3 @@ class MessageACResponse(MessageResponse):
             self.set_body(SubProtocolBody(super().body))
 
         self.set_attr()
-        if parse_a5_power:
-            self._apply_a5_power_precedence()
-
-    def _apply_a5_power_precedence(self) -> None:
-        """Keep the A5 realtime power when C1 0x44 would overwrite it.
-
-        C1 group 0x44 reports realtime_power=0 on 00000Q1A. The integration
-        polls that group every refresh cycle, so without this guard it would
-        replace the A5 value with 0. Group 0x41 resets the value to 0 when the
-        compressor stops. Do not clear on C0 indoor-unit power-off: in a
-        multi-split the other indoor unit can keep the shared outdoor unit
-        running.
-        """
-        if self.body_type == ListTypes.C1:
-            if getattr(self, "compressor_frequency", None) == 0:
-                self.realtime_power = 0
-            elif hasattr(self, "realtime_power"):
-                # Group 0x44 carries the zero that would override A5 power.
-                del self.realtime_power

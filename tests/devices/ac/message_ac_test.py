@@ -3898,10 +3898,7 @@ class TestMessageACResponseA5:
 
     def test_a5_power_parsed(self) -> None:
         """Test A5 power/temperature decoding on a live heating frame."""
-        response = MessageACResponse(
-            self.a5_header + self.a5_heat,
-            parse_a5_power=True,
-        )
+        response = MessageACResponse(self.a5_header + self.a5_heat)
         assert response.compressor_frequency == 57
         assert response.realtime_power == 2010
         assert response.indoor_coil_temperature == 33.5
@@ -3910,61 +3907,44 @@ class TestMessageACResponseA5:
 
     def test_a5_power_off_is_zero(self) -> None:
         """Test A5 reports 0 W while the compressor is off."""
-        response = MessageACResponse(
-            self.a5_header + self.a5_off,
-            parse_a5_power=True,
-        )
+        response = MessageACResponse(self.a5_header + self.a5_off)
         assert response.compressor_frequency == 0
         assert response.realtime_power == 0
 
-    def test_a5_power_disabled_by_default(self) -> None:
-        """Test A5 is ignored unless the model opts in."""
-        response = MessageACResponse(self.a5_header + self.a5_heat)
-        assert not hasattr(response, "realtime_power")
-
-    def test_c1_group44_does_not_override_a5_power(self) -> None:
-        """Test C1 0x44 zero realtime_power is dropped for A5 models."""
-        response = MessageACResponse(
-            self.query_header + self.c1_group44,
-            parse_a5_power=True,
-        )
+    def test_a5_is_only_parsed_from_notify1(self) -> None:
+        """Test A5 payloads on other message types are not interpreted."""
+        response = MessageACResponse(self.query_header + self.a5_heat)
         assert not hasattr(response, "realtime_power")
 
     def test_c1_group41_running_does_not_set_power(self) -> None:
         """Test C1 0x41 running status does not fabricate realtime power."""
         body = bytearray(self.c1_group41_off)
         body[4] = 57
-        response = MessageACResponse(
-            self.query_header + body,
-            parse_a5_power=True,
-        )
+        response = MessageACResponse(self.query_header + body)
         assert response.compressor_frequency == 57
         assert not hasattr(response, "realtime_power")
 
-    def test_c1_group41_zero_resets_a5_power(self) -> None:
-        """Test C1 0x41 resets realtime_power when the compressor stops."""
-        response = MessageACResponse(
-            self.query_header + self.c1_group41_off,
-            parse_a5_power=True,
-        )
+    def test_c1_group44_power_is_parsed_normally(self) -> None:
+        """Test C1 group 0x44 remains available to ordinary AC models."""
+        response = MessageACResponse(self.query_header + self.c1_group44)
         assert response.realtime_power == 0
+
+    def test_c1_group41_zero_has_no_message_power(self) -> None:
+        """Test C1 0x41 exposes compressor stop without synthesized power."""
+        response = MessageACResponse(self.query_header + self.c1_group41_off)
+        assert response.compressor_frequency == 0
+        assert not hasattr(response, "realtime_power")
 
     def test_c0_power_off_does_not_reset_a5_power(self) -> None:
         """Test C0 indoor-unit power-off leaves the shared A5 power alone."""
-        response = MessageACResponse(
-            self.query_header + self.c0_off,
-            parse_a5_power=True,
-        )
+        response = MessageACResponse(self.query_header + self.c0_off)
         assert not hasattr(response, "realtime_power")
 
     def test_a5_dispatcher_short_body_skipped(self) -> None:
         """Test the notify1 A5 dispatcher skips a body below the minimum."""
         body = bytearray(A5_MIN_BODY_LENGTH - 1)
         body[0] = ListTypes.A5
-        response = MessageACResponse(
-            self.a5_header + body,
-            parse_a5_power=True,
-        )
+        response = MessageACResponse(self.a5_header + body)
         assert not hasattr(response, "realtime_power")
         assert not hasattr(response, "compressor_frequency")
         assert not hasattr(response, "indoor_coil_temperature")
@@ -3987,10 +3967,7 @@ class TestMessageACResponseA5:
         body = bytearray(self.a5_heat)
         body[1] = 57
         body[3] = 58
-        response = MessageACResponse(
-            self.a5_header + body,
-            parse_a5_power=True,
-        )
+        response = MessageACResponse(self.a5_header + body)
         assert not hasattr(response, "realtime_power")
         assert not hasattr(response, "compressor_frequency")
         assert not hasattr(response, "indoor_coil_temperature")

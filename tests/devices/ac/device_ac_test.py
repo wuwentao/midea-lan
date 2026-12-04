@@ -2508,23 +2508,36 @@ class TestMideaACDevice:
         # Other valid capabilities should still be set
         assert self.device._customize_capabilities.get("other_capability") is True
 
-    def test_a5_power_model_gate(self) -> None:
-        """Test the A5 decoder is enabled only for the verified model."""
-        assert self._make_device("00000Q1A", 0)._a5_power_model
-        assert not self._make_device("00000Q11", 0)._a5_power_model
-
-    def test_a5_power_survives_c1_group44_and_resets(self) -> None:
-        """Test A5 power wins over C1 0x44 and resets when the compressor stops."""
-        device = self._make_device("00000Q1A", 0)
+    def test_a5_power_is_not_limited_by_model_or_subtype(self) -> None:
+        """Test any AC device can accept a valid notify1 A5 body."""
+        device = self._make_device("00000Q11", 3)
         a5 = bytearray.fromhex(
             "a539003900000000da07000000000000030050004b000075231900000000006692",
         )
         status = device.process_message(self._response(a5, message_type=4))
         assert status[DeviceAttributes.realtime_power] == 2010
 
+    def test_a5_power_survives_c1_group44_and_resets(self) -> None:
+        """Test A5 power precedence is activated by a valid A5 body."""
+        device = self._make_device("00000Q11", 3)
         group44 = bytearray.fromhex(
             "c1210144005eb8004b6200000000000000000000017a",
         )
+        device.process_message(self._response(group44))
+        assert device.attributes[DeviceAttributes.realtime_power] == 0
+
+        a5 = bytearray.fromhex(
+            "a539003900000000da07000000000000030050004b000075231900000000006692",
+        )
+        status = device.process_message(self._response(a5, message_type=4))
+        assert status[DeviceAttributes.realtime_power] == 2010
+
+        c0_off = bytearray.fromhex(
+            "c00085147f7f003f00000066410900730000000000000030fa",
+        )
+        device.process_message(self._response(c0_off))
+        assert device.attributes[DeviceAttributes.realtime_power] == 2010
+
         device.process_message(self._response(group44))
         assert device.attributes[DeviceAttributes.realtime_power] == 2010
 

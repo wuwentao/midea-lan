@@ -235,11 +235,6 @@ AC_MODEL_CAPABILITIES = {
 # https://github.com/wuwentao/midea_ac_lan/issues/893
 NEW_PROTOCOL_TEMPERATURE_MODELS = frozenset({"22013279"})
 
-# 00000Q1A subtype 0 sends the outdoor-unit input power in a notify1/A5 frame
-# while its C1 group 0x44 realtime_power field is always zero. Only enable the
-# A5 decoder for the exact model/subtype pair verified on hardware.
-A5_POWER_MODELS = frozenset({("00000Q1A", 0)})
-
 STALE_C0_TEMPERATURE_ATTRIBUTES = (
     DeviceAttributes.target_temperature,
     DeviceAttributes.indoor_temperature,
@@ -420,7 +415,6 @@ class MideaACDevice(MideaDevice):
             },
         )
         self._model_key = (str(self.model), int(self.subtype))
-        self._a5_power_model = self._model_key in A5_POWER_MODELS
         self._model_capabilities = AC_MODEL_CAPABILITIES.get(
             self._model_key,
             DEFAULT_AC_MODEL_CAPABILITIES,
@@ -429,6 +423,7 @@ class MideaACDevice(MideaDevice):
             dict.fromkeys(self._model_capabilities.attributes),
         )
         self._fresh_air_version: DeviceAttributes | None = None
+        self._a5_power_seen = False
         self._pending_self_clean: tuple[bool, float] | None = None
         # Set once a B0/B1/B5 body reports the countdown timers.
         self._timers_in_new_protocol = False
@@ -787,13 +782,23 @@ class MideaACDevice(MideaDevice):
             bytearray(msg),
             power_analysis_method=self._power_analysis_method,
             new_protocol_temperature=self._uses_new_protocol_temperature,
-            parse_a5_power=self._a5_power_model,
         )
         self._fix_c0_temperature(message)
         _LOGGER.debug("[%s] Received: %s", self.device_id, message)
         new_status = {}
         has_fresh_air = False
         body_type = getattr(message, "body_type", None)
+
+        if body_type == ListTypes.A5 and hasattr(message, "realtime_power"):
+            self._a5_power_seen = True
+        elif self._a5_power_seen and body_type == ListTypes.C1:
+            # Once a device proves it reports outdoor power in A5, its C1 group
+            # 0x44 zero must not replace that value. Group 0x41 frequency zero
+            # still marks the shared outdoor compressor as stopped.
+            if getattr(message, "compressor_frequency", None) == 0:
+                message.realtime_power = 0
+            elif hasattr(message, "realtime_power"):
+                del message.realtime_power
 
         if getattr(message, "has_new_protocol_temperature", False):
             self._prefer_new_protocol_temperature = True

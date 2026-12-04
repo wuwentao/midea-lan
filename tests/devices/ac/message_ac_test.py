@@ -3876,7 +3876,7 @@ class TestMessageSetAnion:
 
 
 class TestMessageACResponseA5:
-    """Test the A5 outdoor-unit telemetry decoder for 00000Q1A subtype 0."""
+    """Test the AC A5 outdoor-unit telemetry decoder."""
 
     a5_header = bytearray([0xAA, 0, 0xAC, 0, 0, 0, 0, 0, 0x02, 0x04])
     query_header = bytearray([0xAA, 0, 0xAC, 0, 0, 0, 0, 0, 0x02, 0x03])

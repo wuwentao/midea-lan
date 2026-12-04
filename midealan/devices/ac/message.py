@@ -48,12 +48,14 @@ BB_SN8_FLAG_INDEX = 80
 BB_OUTDOOR_TEMPERATURE_HIGH_INDEX = 6
 
 A0_A1_C0_MIN_BODY_LENGTH = 18
-# 00000Q1A subtype 0 sends a notify1/A5 frame with the outdoor-unit telemetry.
-# Captured on a live unit: byte 1 is the compressor frequency (byte 3 echoes
-# it), bytes 8-9 little-endian are the whole outdoor-unit input power in W,
-# bytes 23-24 are the coil temperatures T2/T3 as (byte - 50) / 2 and byte 25
-# is the discharge-pipe temperature. The power field holds a ~470 W offset when
-# the compressor is off, so it is reported as 0 W when the frequency is 0.
+# The notify1/A5 layout was captured from 00000Q1A subtype 0 in issue #318.
+# It is decoded for every AC identity after the framing checks below: byte 1 is
+# the compressor frequency (byte 3 echoes it), bytes 8-9 little-endian are the
+# whole outdoor-unit input power in W, bytes 23-24 are the coil temperatures
+# T2/T3 as (byte - 50) / 2 and byte 25 is the discharge-pipe temperature. The
+# power field holds a ~470 W offset when the compressor is off, so it is
+# reported as 0 W when the frequency is 0. Add an identity restriction only if
+# a future device report demonstrates an incompatible A5 layout.
 A5_MIN_BODY_LENGTH = 27
 A5_FREQUENCY_OFFSET = 1
 A5_FREQUENCY_ECHO_OFFSET = 3
@@ -1679,7 +1681,7 @@ class XA0Body(MessageBody):
 
 
 class A5Body(MessageBody):
-    """AC A5 outdoor-unit telemetry body (00000Q1A subtype 0)."""
+    """AC A5 outdoor-unit telemetry body."""
 
     def __init__(self, body: bytearray) -> None:
         """Initialize AC A5 message body."""
@@ -2661,7 +2663,7 @@ class MessageACResponse(MessageResponse):
     power_on_timer: int
     power_off_timer: int
     self_clean_active: bool
-    # Populated by A5Body for 00000Q1A subtype 0.
+    # Populated by A5Body for a validated notify1/A5 payload.
     compressor_frequency: int
     realtime_power: int
     indoor_coil_temperature: float

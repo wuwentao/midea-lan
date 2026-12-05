@@ -197,13 +197,20 @@ async def test_async_set_ignores_disconnect_before_write() -> None:
         await device.async_set_attribute("storage_mode", True)
 
 
+@pytest.mark.parametrize("existing_query", [False, True])
 @pytest.mark.asyncio
-async def test_query_timeout_closes_connection_and_clears_waiter() -> None:
+async def test_query_timeout_closes_connection_and_clears_waiter(
+    existing_query: bool,
+) -> None:
     """A missed uncorrelated X00 reply resets the transport and its FIFO."""
     device = _device()
     future = asyncio.get_running_loop().create_future()
-    device._ca_x00_queries.append(future)
+    device._is_run = True
+    if existing_query:
+        device._ca_x00_queries.append(future)
     with (
+        patch.object(asyncio.get_running_loop(), "create_future", return_value=future),
+        patch.object(device, "build_send", side_effect=lambda _, **kw: kw["on_sent"]()),
         patch("midealan.devices.ca.asyncio.wait_for", side_effect=TimeoutError),
         patch.object(
             device,
@@ -221,13 +228,20 @@ async def test_query_timeout_closes_connection_and_clears_waiter() -> None:
     assert future.cancelled()
 
 
+@pytest.mark.parametrize("existing_query", [False, True])
 @pytest.mark.asyncio
-async def test_query_cancellation_propagates_and_closes_connection() -> None:
+async def test_query_cancellation_propagates_and_closes_connection(
+    existing_query: bool,
+) -> None:
     """Caller cancellation is preserved and clears the uncorrelated waiter."""
     device = _device()
     future = asyncio.get_running_loop().create_future()
-    device._ca_x00_queries.append(future)
+    device._is_run = True
+    if existing_query:
+        device._ca_x00_queries.append(future)
     with (
+        patch.object(asyncio.get_running_loop(), "create_future", return_value=future),
+        patch.object(device, "build_send", side_effect=lambda _, **kw: kw["on_sent"]()),
         patch(
             "midealan.devices.ca.asyncio.wait_for",
             side_effect=asyncio.CancelledError,

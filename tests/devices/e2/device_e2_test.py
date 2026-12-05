@@ -18,6 +18,7 @@ from midealan.devices.e2.message import (
     MessageSet,
     NewProtocolSet,
 )
+from midealan.message import ListTypes
 
 
 class TestMideaE2Device:
@@ -192,6 +193,126 @@ class TestMideaE2Device:
             message = mock_build_send.call_args[0][0]
         assert isinstance(message, MessagePower)
         assert message.power is True
+
+    def test_power_on_temperature_refresh_is_opt_in_for_verified_identity(self) -> None:
+        """Refresh the plugin target only for the opted-in verified device."""
+        device = self._device(
+            '{"old_protocol": false, "power_on_temperature_refresh": true}',
+            subtype=E2SubType.T255,
+            model="510003BJ",
+        )
+        device._attributes[DeviceAttributes.power] = False
+        device._attributes[DeviceAttributes.target_temperature] = 60.0
+
+        with patch.object(device, "build_send") as mock_build_send:
+            device.set_attribute(DeviceAttributes.power.value, True)
+
+        messages = [call.args[0] for call in mock_build_send.call_args_list]
+        assert len(messages) == 3
+        assert isinstance(messages[0], MessagePower)
+        assert messages[0].power is True
+        assert messages[0]._body == bytearray([0x01])
+        assert messages[0].body_type == ListTypes.X01
+        assert all(isinstance(message, NewProtocolSet) for message in messages[1:])
+        assert [message.target_temperature for message in messages[1:]] == [61.0, 60.0]
+        assert [message._body for message in messages[1:]] == [
+            bytearray([0x07, 61]),
+            bytearray([0x07, 60]),
+        ]
+        assert all(message.body_type == ListTypes.X14 for message in messages[1:])
+
+    @pytest.mark.parametrize(
+        ("model", "subtype", "old_protocol", "power", "expected_count"),
+        [
+            ("other", E2SubType.T255, False, False, 1),
+            ("510003BJ", 1, False, False, 1),
+            ("510003BJ", E2SubType.T255, True, False, 1),
+            ("510003BJ", E2SubType.T255, False, True, 1),
+            ("510003BJ", E2SubType.T255, False, False, 3),
+        ],
+    )
+    def test_power_on_temperature_refresh_scope_and_state(
+        self,
+        model: str,
+        subtype: int,
+        old_protocol: bool,
+        power: bool,
+        expected_count: int,
+    ) -> None:
+        """Keep the opt-in sequence scoped to a real new-protocol power-on."""
+        device = self._device(
+            '{"old_protocol": '
+            + ("true" if old_protocol else "false")
+            + ', "power_on_temperature_refresh": true}',
+            subtype=subtype,
+            model=model,
+        )
+        device._attributes[DeviceAttributes.power] = power
+        device._attributes[DeviceAttributes.target_temperature] = 75.0
+
+        with patch.object(device, "build_send") as mock_build_send:
+            device.set_attribute(DeviceAttributes.power.value, True)
+
+        assert mock_build_send.call_count == expected_count
+        if expected_count == 3:
+            messages = [call.args[0] for call in mock_build_send.call_args_list]
+            assert [message.target_temperature for message in messages[1:]] == [
+                74.0,
+                75.0,
+            ]
+        else:
+            assert isinstance(mock_build_send.call_args.args[0], MessagePower)
+
+    def test_power_on_temperature_refresh_invalid_customize_value_is_disabled(
+        self,
+    ) -> None:
+        """A string value must not accidentally enable the workaround."""
+        device = self._device(
+            '{"old_protocol": false, "power_on_temperature_refresh": "false"}',
+            subtype=E2SubType.T255,
+            model="510003BJ",
+        )
+        with patch.object(device, "build_send") as mock_build_send:
+            device.set_attribute(DeviceAttributes.power.value, True)
+        mock_build_send.assert_called_once()
+        assert isinstance(mock_build_send.call_args.args[0], MessagePower)
+
+    @pytest.mark.parametrize("target", [None, "60", float("nan")])
+    def test_power_on_temperature_refresh_skips_invalid_target(
+        self,
+        target: float | str | None,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Power on still works when no valid target can be refreshed."""
+        device = self._device(
+            '{"old_protocol": false, "power_on_temperature_refresh": true}',
+            subtype=E2SubType.T255,
+            model="510003BJ",
+        )
+        device._attributes[DeviceAttributes.target_temperature] = target
+
+        with patch.object(device, "build_send") as mock_build_send:
+            device.set_attribute(DeviceAttributes.power.value, True)
+
+        mock_build_send.assert_called_once()
+        assert isinstance(mock_build_send.call_args.args[0], MessagePower)
+        assert "Cannot refresh target temperature after power-on" in caplog.text
+
+    def test_power_on_temperature_refresh_skips_unchanged_clamped_target(self) -> None:
+        """Do not send a refresh when an invalid step cannot change the target."""
+        device = self._device(
+            '{"old_protocol": false, "temperature_step": -1, '
+            '"power_on_temperature_refresh": true}',
+            subtype=E2SubType.T255,
+            model="510003BJ",
+        )
+        device._attributes[DeviceAttributes.target_temperature] = 30.0
+
+        with patch.object(device, "build_send") as mock_build_send:
+            device.set_attribute(DeviceAttributes.power.value, True)
+
+        mock_build_send.assert_called_once()
+        assert isinstance(mock_build_send.call_args.args[0], MessagePower)
 
     def test_set_attribute_sends_literal_temperature_by_default(self) -> None:
         """Target temperature is sent literally, matching the literal read."""

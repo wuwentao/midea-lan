@@ -198,6 +198,26 @@ async def test_async_set_ignores_disconnect_before_write() -> None:
 
 
 @pytest.mark.asyncio
+async def test_query_timeout_does_not_close_connection_or_leave_waiter() -> None:
+    """A missed status reply does not trigger reconnect backoff or poison FIFO."""
+    device = _device()
+    future = asyncio.get_running_loop().create_future()
+    device._ca_x00_queries.append(future)
+    with (
+        patch("midealan.devices.ca.asyncio.wait_for", side_effect=TimeoutError),
+        patch.object(device, "close_socket") as close,
+        pytest.raises(
+            CAModeStatusUnavailableError,
+            match="status query timed out",
+        ),
+    ):
+        await device._query_mode_body()
+    close.assert_not_called()
+    assert not device._ca_x00_queries
+    assert future.cancelled()
+
+
+@pytest.mark.asyncio
 async def test_async_set_serializes_concurrent_mode_commands() -> None:
     """Overlapping mode changes run as separate ordered transactions."""
     device = _device()

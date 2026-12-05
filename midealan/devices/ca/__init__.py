@@ -352,7 +352,10 @@ class MideaCADevice(MideaDevice):
             try:
                 await asyncio.wait_for(asyncio.shield(future), QUERY_TIMEOUT)
             except (TimeoutError, asyncio.CancelledError):
-                self.close_socket()
+                if self._ca_x00_queries and self._ca_x00_queries[0] is future:
+                    self._ca_x00_queries.popleft()
+                if not future.done():
+                    future.cancel()
                 raise CAModeStatusUnavailableError(
                     "[ca] mode status query timed out",
                 ) from None
@@ -375,7 +378,10 @@ class MideaCADevice(MideaDevice):
                 await self._await_query_reply()
                 body = await asyncio.wait_for(asyncio.shield(future), 0)
         except (TimeoutError, asyncio.CancelledError) as exc:
-            self.close_socket()
+            if future in self._ca_x00_queries:
+                self._ca_x00_queries.remove(future)
+            if not future.done():
+                future.cancel()
             raise CAModeStatusUnavailableError(
                 "[ca] mode status query timed out",
             ) from exc

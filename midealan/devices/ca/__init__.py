@@ -13,7 +13,7 @@ from midealan.device import (
     MideaDevice,
     MideaDeviceInitKwargs,
 )
-from midealan.exceptions import ValueWrongType
+from midealan.exceptions import SocketException, ValueWrongType
 from midealan.message import (
     ListTypes,
     MessageQuestCustom,
@@ -25,7 +25,6 @@ from midealan.message import (
 from .message import (
     CA_MODE_BODY_LENGTHS,
     CA_MODE_BYTE_OFFSET,
-    CA_MODE_CONFIRMATION_DELAY_SECONDS,
     CA_MODE_MASKS,
     CA_MODE_MIN_BODY_LENGTH,
     MessageCAResponse,
@@ -86,11 +85,7 @@ class DeviceAttributes(StrEnum):
 
 
 class CAModeStatusUnavailableError(RuntimeError):
-    """A CA mode write needs a complete status or did not confirm."""
-
-
-class CAModeWritePendingError(CAModeStatusUnavailableError):
-    """Compatibility name for callers that handled the old pending state."""
+    """A CA mode write could not obtain a complete status template."""
 
 
 class MideaCADevice(MideaDevice):
@@ -281,7 +276,7 @@ class MideaCADevice(MideaDevice):
         return dict(status)
 
     async def async_set_attribute(self, attr: str, value: bool | float | str) -> None:
-        """Set a CA mode through one ordered asyncio transaction."""
+        """Send a CA mode change built from the latest complete status."""
         if self.toshiba_protocol:
             self.reject_toshiba_write()
         mask = CA_MODE_MASKS.get(attr)
@@ -290,7 +285,16 @@ class MideaCADevice(MideaDevice):
         if not isinstance(value, bool):
             raise ValueWrongType("[ca] Expected bool")
         async with self._ca_mode_lock, self._refresh_lock:
-            body = await self._query_mode_body()
+            try:
+                body = await self._query_mode_body()
+            except (CAModeStatusUnavailableError, SocketException):
+                _LOGGER.debug(
+                    "[%s] CA mode %s=%s not sent without current device status",
+                    self.device_id,
+                    attr,
+                    value,
+                )
+                return
             if bool(body[CA_MODE_BYTE_OFFSET] & mask) == value:
                 return
             target_length = None
@@ -305,17 +309,11 @@ class MideaCADevice(MideaDevice):
                 MessageType.set,
                 bytearray(build_ca_mode_body(body, mask, value, target_length)),
             )
-            self.build_send(command)
-            confirmed = await self._query_mode_body()
-            if bool(confirmed[CA_MODE_BYTE_OFFSET] & mask) != value:
-                # CA firmware may acknowledge the SET before its next X00
-                # status reflects the new mode. Give that state transition one
-                # short, bounded retry without holding HA up for a poll cycle.
-                await asyncio.sleep(CA_MODE_CONFIRMATION_DELAY_SECONDS)
-                confirmed = await self._query_mode_body()
-            if bool(confirmed[CA_MODE_BYTE_OFFSET] & mask) != value:
+            try:
+                self.build_send(command)
+            except SocketException:
                 _LOGGER.debug(
-                    "[%s] CA mode %s=%s was sent but not applied by the device",
+                    "[%s] CA mode %s=%s not sent after the connection closed",
                     self.device_id,
                     attr,
                     value,

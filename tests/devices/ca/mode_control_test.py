@@ -7,11 +7,12 @@ import pytest
 
 from midealan.const import ProtocolVersion
 from midealan.devices.ca import (
+    CAModeStatusUnavailableError,
     DeviceAttributes,
     MideaCADevice,
 )
 from midealan.devices.ca.message import build_ca_mode_body
-from midealan.exceptions import ValueWrongType
+from midealan.exceptions import SocketException, ValueWrongType
 from midealan.message import ListTypes, MessageQuestCustom, MessageType
 
 MODE_LENGTHS = (31, 40, 61, 120, 138)
@@ -73,10 +74,7 @@ async def test_async_set_attribute_sends_exact_mode_frame(
     original_mode = 0xA0 if enabled else 0xA0 | mask
     confirmed_mode = original_mode | mask if enabled else original_mode & ~mask
     captures: list[MessageQuestCustom] = []
-    bodies = [
-        bytes([ListTypes.X00, original_mode, *range(2, 61)]),
-        bytes([ListTypes.X00, confirmed_mode, *range(2, 61)]),
-    ]
+    bodies = [bytes([ListTypes.X00, original_mode, *range(2, 61)])]
 
     async def query_body() -> bytes:
         return bodies.pop(0)
@@ -135,7 +133,7 @@ async def test_async_set_uses_protocol_specific_lua_length(
 
 
 class AsyncMockBodies:
-    """Return a setup body, then the same body with the requested mode bit."""
+    """Return a setup body and count template queries."""
 
     def __init__(self, body: bytes) -> None:
         """Initialize the body sequence."""
@@ -143,23 +141,19 @@ class AsyncMockBodies:
         self.calls = 0
 
     async def __call__(self) -> bytes:
-        """Return the initial or enabled body."""
+        """Return the complete template body."""
         self.calls += 1
-        if self.calls == 1:
-            return self.body
-        return build_ca_mode_body(self.body, 0x01, True)
+        return self.body
 
 
 @pytest.mark.asyncio
-async def test_async_set_keeps_device_state_when_mode_is_not_applied() -> None:
-    """An unconfirmed mode is not optimistic and does not raise to callers."""
+async def test_async_set_returns_after_sending_without_confirmation() -> None:
+    """A mode write relies on normal status updates instead of extra queries."""
     device = _device()
     body = bytes([ListTypes.X00, 0x00, *([0xAA] * 59)])
-    # Keep the current bit off in both the template and authoritative reply.
-    bodies = iter((body, body, body))
     captures: list[MessageQuestCustom] = []
     with (
-        patch.object(device, "_query_mode_body", side_effect=lambda: next(bodies)),
+        patch.object(device, "_query_mode_body", return_value=body) as query,
         patch.object(
             device,
             "build_send",
@@ -169,19 +163,36 @@ async def test_async_set_keeps_device_state_when_mode_is_not_applied() -> None:
         await device.async_set_attribute("storage_mode", True)
     assert len(captures) == 1
     assert captures[0].message_type == MessageType.set
+    query.assert_awaited_once_with()
     assert device.attributes[DeviceAttributes.storage_mode] is None
 
 
+@pytest.mark.parametrize(
+    "error",
+    [CAModeStatusUnavailableError("status unavailable"), SocketException()],
+)
 @pytest.mark.asyncio
-async def test_async_set_rechecks_after_delayed_mode_transition() -> None:
-    """A delayed device transition is accepted on the bounded retry."""
+async def test_async_set_ignores_unavailable_template(
+    error: CAModeStatusUnavailableError | SocketException,
+) -> None:
+    """A missing template leaves the request unsent without failing the caller."""
     device = _device()
-    initial = bytes([ListTypes.X00, 0x02, *([0xAA] * 59)])
-    confirmed = bytes([ListTypes.X00, 0x03, *([0xAA] * 59)])
-    bodies = iter((initial, initial, confirmed))
     with (
-        patch.object(device, "_query_mode_body", side_effect=lambda: next(bodies)),
-        patch.object(device, "build_send"),
+        patch.object(device, "_query_mode_body", side_effect=error),
+        patch.object(device, "build_send") as send,
+    ):
+        await device.async_set_attribute("storage_mode", True)
+    send.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_async_set_ignores_disconnect_before_write() -> None:
+    """A connection loss after the template query does not fail the caller."""
+    device = _device()
+    body = bytes([ListTypes.X00, 0x00, *([0xAA] * 59)])
+    with (
+        patch.object(device, "_query_mode_body", return_value=body),
+        patch.object(device, "build_send", side_effect=SocketException),
     ):
         await device.async_set_attribute("storage_mode", True)
 

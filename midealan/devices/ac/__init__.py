@@ -177,8 +177,12 @@ class DeviceAttributes(StrEnum):
     indoor_fan_speed = "indoor_fan_speed"
     target_indoor_fan_speed = "target_indoor_fan_speed"
     water_pump_running = "water_pump_running"
-    # group 5: defrost state
+    # group 5: defrost state and compressor runtime
     defrosting = "defrosting"
+    defrost_phase = "defrost_phase"
+    compressor_cumulative_hours = "compressor_cumulative_hours"
+    outdoor_fan_target_speed = "outdoor_fan_target_speed"
+    compressor_current_runtime = "compressor_current_runtime"
     # group 7: real time compressor power
     compressor_power = "compressor_power"
 
@@ -328,6 +332,13 @@ class MideaACDevice(MideaDevice):
         100: "100",
     }
 
+    _defrost_phases: ClassVar[dict[int, str]] = {
+        0: "inactive",
+        1: "starting",
+        2: "active",
+        3: "ending",
+    }
+
     def __init__(
         self,
         *,
@@ -411,6 +422,12 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.target_indoor_fan_speed: None,
                 DeviceAttributes.water_pump_running: None,
                 DeviceAttributes.defrosting: None,
+                # Optional C1-45 diagnostics use the response layout, not the
+                # model/subtype, to identify support; silent devices stay None.
+                DeviceAttributes.defrost_phase: None,
+                DeviceAttributes.compressor_cumulative_hours: None,
+                DeviceAttributes.outdoor_fan_target_speed: None,
+                DeviceAttributes.compressor_current_runtime: None,
                 DeviceAttributes.compressor_power: None,
             },
         )
@@ -874,6 +891,9 @@ class MideaACDevice(MideaDevice):
                 # rate_select
                 elif attr == DeviceAttributes.rate_select:
                     self._attributes[attr] = self._rate_select_map().get(value)
+                # Expose the Lua defrostingStep values as stable semantic states.
+                elif attr == DeviceAttributes.defrost_phase:
+                    self._attributes[attr] = MideaACDevice._defrost_phases.get(value)
                 else:
                     self._attributes[attr] = value
                 new_status[str(attr)] = self._attributes[attr]
@@ -1762,6 +1782,10 @@ class MideaACDevice(MideaDevice):
             DeviceAttributes.target_indoor_fan_speed,
             DeviceAttributes.water_pump_running,
             DeviceAttributes.defrosting,
+            DeviceAttributes.defrost_phase,
+            DeviceAttributes.compressor_cumulative_hours,
+            DeviceAttributes.outdoor_fan_target_speed,
+            DeviceAttributes.compressor_current_runtime,
             DeviceAttributes.compressor_power,
         ]:
             if attr == DeviceAttributes.prompt_tone:

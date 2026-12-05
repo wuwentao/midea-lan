@@ -2484,6 +2484,96 @@ class TestMessageACResponse:
         assert hasattr(response, "defrosting")
         assert response.defrosting is defrosting
 
+    @pytest.mark.parametrize(
+        ("phase", "hours_word", "expected_phase", "expected_hours"),
+        [
+            (0, 0x0000, 0, None),
+            (1, 0x0001, 1, 1),
+            (2, 0x00FF, 2, 255),
+            (3, 0x0100, 3, 256),
+            (4, 0xFFFE, None, 65534),
+            (0xFF, 0xFFFF, None, None),
+        ],
+    )
+    def test_message_query_c1_0x45_diagnostic_boundaries(
+        self,
+        phase: int,
+        hours_word: int,
+        expected_phase: int | None,
+        expected_hours: int | None,
+    ) -> None:
+        """Keep unsupported field values separate from the legacy boolean."""
+        self.header[9] = 0x03
+        body = bytearray.fromhex("c1210145004aae356400000000501a1200cc9c000182")
+        body[10] = phase
+        body[14:16] = hours_word.to_bytes(2, "little")
+        body[-1] = calculate(body[:-1])
+
+        response = MessageACResponse(self.header + body + bytes(1))
+
+        assert response.defrosting is bool(phase)
+        assert response.defrost_phase == expected_phase
+        assert response.compressor_cumulative_hours == expected_hours
+
+    @pytest.mark.parametrize(
+        ("header", "body_length", "message_type"),
+        [
+            ("c1210145", 11, 0x03),  # Defrost byte is present, hours are not.
+            ("c1210145", 15, 0x03),  # Only the low hours byte is present.
+            ("c1210145", 16, 0x03),  # Both hours bytes, but a truncated body.
+            ("c1210145", 23, 0x03),  # Unverified longer layout.
+            ("c1020145", 22, 0x03),  # C1-02 service protocol, not group data.
+            ("c1020145", 80, 0x03),  # Long service response layout.
+            ("c1010145", 22, 0x03),  # Different C1 selector.
+            ("c1210245", 22, 0x03),  # Different C1 format byte.
+            ("c1210144", 22, 0x03),  # Different C1 group.
+            ("c1210145", 22, 0x04),  # Not a query response.
+        ],
+    )
+    def test_message_query_c1_0x45_diagnostics_require_verified_layout(
+        self,
+        header: str,
+        body_length: int,
+        message_type: int,
+    ) -> None:
+        """Do not publish extended fields from short or unrelated responses."""
+        self.header[9] = message_type
+        body = bytearray(max(23, body_length))
+        body[:4] = bytes.fromhex(header)
+        body[4] = 55
+        body[10] = 2
+        body[14] = 0x1A
+
+        body = body[:body_length]
+        if body_length >= 22:
+            # Keep CRC valid so these cases exercise the layout guard itself.
+            body[-1] = calculate(body[:-1])
+        response = MessageACResponse(self.header + body + bytes(1))
+
+        assert not hasattr(response, "defrost_phase")
+        assert not hasattr(response, "compressor_cumulative_hours")
+        assert not hasattr(response, "outdoor_fan_target_speed")
+        assert not hasattr(response, "compressor_current_runtime")
+        if header.endswith("45") and message_type == 0x03:
+            assert response.defrosting is True
+            assert response.indoor_humidity == 55
+
+    def test_message_query_c1_0x45_diagnostics_require_valid_crc(self) -> None:
+        """Ignore corrupt compact diagnostic bodies with a matching header."""
+        self.header[9] = 0x03
+        body = bytearray.fromhex("c1210145004aae356400000000501a1200cc9c000182")
+        body[-1] ^= 0x01
+
+        response = MessageACResponse(self.header + body + bytes(1))
+
+        for attr in (
+            "defrost_phase",
+            "compressor_cumulative_hours",
+            "outdoor_fan_target_speed",
+            "compressor_current_runtime",
+        ):
+            assert not hasattr(response, attr)
+
     def test_message_query_c1_0x45_short_body_no_defrost(self) -> None:
         """Test Message parse query C1 0x45 without the defrost byte."""
         self.header[9] = 0x03

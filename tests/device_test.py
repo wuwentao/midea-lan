@@ -821,6 +821,14 @@ class TestMideaDevice:
         self.device._device_protocol_version = ProtocolVersion.V2
         self.device.send_message(bytes([0x0] * 20))
 
+    def test_send_message_v2_forwards_on_sent(self) -> None:
+        """V2 transport receives the send acknowledgement callback."""
+        on_sent = MagicMock()
+        with patch.object(self.device, "send_message_v2") as send_v2:
+            self.device._device_protocol_version = ProtocolVersion.V2
+            self.device.send_message(b"frame", on_sent=on_sent)
+        send_v2.assert_called_once_with(b"frame", query=False, on_sent=on_sent)
+
     def test_send_message_v2_socket_none(self) -> None:
         """Test send_message_v2 raises SocketException when the stream is gone."""
         self.device._writer = None
@@ -970,6 +978,22 @@ class TestMideaDevice:
         cmd.serialize.assert_called_once()
         send_mock.assert_called_once()
         assert send_mock.call_args.kwargs["query"] is True
+
+    def test_build_send_forwards_on_sent(self) -> None:
+        """build_send passes acknowledgements through to the transport."""
+        cmd = MagicMock()
+        cmd.serialize.return_value = bytes([0x01, 0x02])
+        on_sent = MagicMock()
+        with patch.object(self.device, "send_message") as send_mock:
+            self.device.build_send(cmd, on_sent=on_sent)
+        assert send_mock.call_args.kwargs["on_sent"] is on_sent
+
+    @pytest.mark.asyncio
+    async def test_async_set_attribute_uses_default_sync_setter(self) -> None:
+        """The base async setter delegates legacy devices to an executor."""
+        with patch.object(self.device, "set_attribute") as setter:
+            await self.device.async_set_attribute("power", True)
+        setter.assert_called_once_with("power", True)
 
     def test_set_cloud_send_factory(self) -> None:
         """set_cloud_send_factory stores the coroutine factory."""

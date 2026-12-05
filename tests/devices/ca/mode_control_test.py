@@ -112,6 +112,16 @@ def test_mode_body_supports_all_lua_lengths(body_length: int) -> None:
     assert result[2:] == body[2:]
 
 
+def test_mode_body_rejects_short_template_and_pads_short_target() -> None:
+    """Reject incomplete status and zero-fill an explicitly longer Lua body."""
+    with pytest.raises(ValueError, match="at least"):
+        build_ca_mode_body(bytes(30), 0x01, True)
+    result = build_ca_mode_body(bytes(31), 0x01, True, target_length=40)
+    assert len(result) == 40
+    assert result[1] == 0x01
+    assert result[31:] == bytes(9)
+
+
 @pytest.mark.parametrize(
     ("protocol_code", "expected_length"),
     [(5, 31), (16, 40), (21, 61)],

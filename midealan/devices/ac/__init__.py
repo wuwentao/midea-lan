@@ -215,10 +215,22 @@ class ACModelCapabilities:
 
 
 DEFAULT_AC_MODEL_CAPABILITIES = ACModelCapabilities()
+Q11_GROUP_FIVE_ATTRIBUTES = frozenset(
+    {
+        DeviceAttributes.defrost_phase,
+        DeviceAttributes.compressor_cumulative_hours,
+        DeviceAttributes.outdoor_fan_target_speed,
+        DeviceAttributes.compressor_current_runtime,
+    },
+)
 # These BB fields use model-specific offsets and command payloads observed on
 # exact model/subtype pairs. Keep unrelated devices hidden from attributes and
 # commands whose bytes may have a different meaning on other firmware.
 AC_MODEL_CAPABILITIES = {
+    ("00000Q11", 0): ACModelCapabilities(attributes=Q11_GROUP_FIVE_ATTRIBUTES),
+    ("00000Q11", 44204): ACModelCapabilities(
+        attributes=Q11_GROUP_FIVE_ATTRIBUTES,
+    ),
     ("23096633", 1): ACModelCapabilities(
         attributes=frozenset(
             {
@@ -415,10 +427,6 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.target_indoor_fan_speed: None,
                 DeviceAttributes.water_pump_running: None,
                 DeviceAttributes.defrosting: None,
-                DeviceAttributes.defrost_phase: None,
-                DeviceAttributes.compressor_cumulative_hours: None,
-                DeviceAttributes.outdoor_fan_target_speed: None,
-                DeviceAttributes.compressor_current_runtime: None,
                 DeviceAttributes.compressor_power: None,
             },
         )

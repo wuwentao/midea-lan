@@ -2649,6 +2649,8 @@ class MessageACResponse(MessageResponse):
     power_on_timer: int
     power_off_timer: int
     self_clean_active: bool
+    defrosting: bool
+    indoor_humidity: int | None
     defrost_phase: int | None
     compressor_cumulative_hours: int | None
     outdoor_fan_target_speed: int

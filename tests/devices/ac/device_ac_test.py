@@ -107,10 +107,6 @@ class TestMideaACDevice:
         assert self.device.temperature_step == 1
         assert self.device.fresh_air_fan_speeds is not None
         assert DeviceAttributes.compressor_frequency in self.device.attributes
-        assert self.device.attributes[DeviceAttributes.defrost_phase] is None
-        assert (
-            self.device.attributes[DeviceAttributes.compressor_cumulative_hours] is None
-        )
         assert not self.device.fresh_air_exhaust_fan_speeds
 
     @staticmethod
@@ -1263,6 +1259,10 @@ class TestMideaACDevice:
         """Test diagnostics and commands require an exact model/subtype pair."""
         device = self._make_device(model, subtype)
 
+        assert DeviceAttributes.defrost_phase not in device.attributes
+        assert DeviceAttributes.compressor_cumulative_hours not in device.attributes
+        assert DeviceAttributes.outdoor_fan_target_speed not in device.attributes
+        assert DeviceAttributes.compressor_current_runtime not in device.attributes
         assert DeviceAttributes.fresh_air_exhaust_power not in device.attributes
         queries = device.build_query()
         assert isinstance(queries[0], StateQuery)
@@ -1279,6 +1279,19 @@ class TestMideaACDevice:
                 True,
             )
             build_send.assert_not_called()
+
+    @pytest.mark.parametrize("subtype", [0, 44204])
+    def test_q11_group5_attributes_require_verified_subtype(self, subtype: int) -> None:
+        """Expose the Q11 group 5 diagnostics only on verified subtypes."""
+        device = self._make_device("00000Q11", subtype)
+
+        for attr in (
+            DeviceAttributes.defrost_phase,
+            DeviceAttributes.compressor_cumulative_hours,
+            DeviceAttributes.outdoor_fan_target_speed,
+            DeviceAttributes.compressor_current_runtime,
+        ):
+            assert device.attributes[attr] is None
 
     @pytest.mark.parametrize(
         ("decimal", "expected_temperature"),

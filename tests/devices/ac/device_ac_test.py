@@ -1256,13 +1256,9 @@ class TestMideaACDevice:
         [("unknown", 1), ("23096633", 8), ("22390001", 1)],
     )
     def test_model_attribute_gating(self, model: str, subtype: int) -> None:
-        """Test diagnostics and commands require an exact model/subtype pair."""
+        """Test BB fresh-air commands require an exact model/subtype pair."""
         device = self._make_device(model, subtype)
 
-        assert DeviceAttributes.defrost_phase not in device.attributes
-        assert DeviceAttributes.compressor_cumulative_hours not in device.attributes
-        assert DeviceAttributes.outdoor_fan_target_speed not in device.attributes
-        assert DeviceAttributes.compressor_current_runtime not in device.attributes
         assert DeviceAttributes.fresh_air_exhaust_power not in device.attributes
         queries = device.build_query()
         assert isinstance(queries[0], StateQuery)
@@ -1280,10 +1276,25 @@ class TestMideaACDevice:
             )
             build_send.assert_not_called()
 
-    @pytest.mark.parametrize("subtype", [0, 44204])
-    def test_q11_group5_attributes_require_verified_subtype(self, subtype: int) -> None:
-        """Expose the Q11 group 5 diagnostics only on verified subtypes."""
-        device = self._make_device("00000Q11", subtype)
+    @pytest.mark.parametrize(
+        ("model", "subtype"),
+        [
+            ("00000Q11", 0),
+            ("00000Q11", 44204),
+            ("00000Q11", 8),
+            ("00000Q13", 0),
+            ("00000Q1F", 8),
+            ("20601026", 1),
+            ("unknown", 1),
+        ],
+    )
+    def test_group5_attributes_are_optional_for_all_models(
+        self,
+        model: str,
+        subtype: int,
+    ) -> None:
+        """Offer diagnostics without requiring an exact model/subtype pair."""
+        device = self._make_device(model, subtype)
 
         for attr in (
             DeviceAttributes.defrost_phase,
@@ -1292,6 +1303,15 @@ class TestMideaACDevice:
             DeviceAttributes.compressor_current_runtime,
         ):
             assert device.attributes[attr] is None
+
+        frame = bytes.fromhex(
+            "aa20ac00000000000203c1210145004aae356400000000501a1200cc9c0001820f",
+        )
+        report = device.process_message(frame)
+        assert report[DeviceAttributes.defrost_phase] == 0
+        assert report[DeviceAttributes.compressor_cumulative_hours] == 4634
+        assert report[DeviceAttributes.outdoor_fan_target_speed] == 800
+        assert report[DeviceAttributes.compressor_current_runtime] == 5120
 
     @pytest.mark.parametrize(
         ("decimal", "expected_temperature"),
@@ -1881,22 +1901,14 @@ class TestMideaACDevice:
                 DeviceAttributes.target_indoor_fan_speed,
                 DeviceAttributes.water_pump_running,
                 DeviceAttributes.defrosting,
-                DeviceAttributes.compressor_power,
-            ]:
-                self.device.set_attribute(attr.value, 1)
-            mock_build_send.assert_not_called()
-
-        # Use a verified Q11 fixture so these attributes are present and the
-        # read-only guard, rather than attribute membership, is exercised.
-        q11_device = self._make_device("00000Q11", 0)
-        with patch.object(q11_device, "build_send") as mock_build_send:
-            for attr in [
                 DeviceAttributes.defrost_phase,
                 DeviceAttributes.compressor_cumulative_hours,
                 DeviceAttributes.outdoor_fan_target_speed,
                 DeviceAttributes.compressor_current_runtime,
+                DeviceAttributes.compressor_power,
             ]:
-                q11_device.set_attribute(attr.value, 1)
+                assert attr in self.device.attributes
+                self.device.set_attribute(attr.value, 1)
             mock_build_send.assert_not_called()
 
     def test_c1_group5_diagnostics_invalid_values_clear_device_state(self) -> None:
@@ -1904,7 +1916,7 @@ class TestMideaACDevice:
         frame = bytearray.fromhex(
             "aa20ac00000000000203c1210145004aae356400000000501a1200cc9c0001820f",
         )
-        device = self._make_device("00000Q11", 0)
+        device = self._make_device("unknown", 1)
         device.process_message(bytes(frame))
 
         short = frame[:21]

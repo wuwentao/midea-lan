@@ -138,7 +138,9 @@ XC1_SUBBODY_TYPE_INDEX = 3
 XC1_HUMIDITY_INDEX = 4
 # Group 5 byte 10 is non-zero while the outdoor unit is defrosting (heat mode).
 XC1_DEFROST_INDEX = 10
-# Extended Q11 group 5 body, including its inner checksum.
+# Compact group 5 layout captured on Q11, including its inner checksum.
+# Q-family and generic AC 24 Lua share this query. The C1-02 service layout in
+# T_0000_AC_22019023_2022030801.lua uses different offsets and must not match.
 XC1_GROUP_FIVE_DIAGNOSTIC_HEADER = b"\xc1\x21\x01\x45"
 XC1_GROUP_FIVE_DIAGNOSTIC_LENGTH = 22
 XC1_GROUP_FIVE_FAN_TARGET_INDEX = 8
@@ -2423,8 +2425,10 @@ class GroupBody(MessageBody):
             self.indoor_humidity = body[4] if body[4] != 0 else None
             if len(body) > XC1_DEFROST_INDEX:
                 self.defrosting = body[XC1_DEFROST_INDEX] != 0
-            if len(body) == XC1_GROUP_FIVE_DIAGNOSTIC_LENGTH and body.startswith(
-                XC1_GROUP_FIVE_DIAGNOSTIC_HEADER,
+            if (
+                len(body) == XC1_GROUP_FIVE_DIAGNOSTIC_LENGTH
+                and body.startswith(XC1_GROUP_FIVE_DIAGNOSTIC_HEADER)
+                and calculate(body[:-1]) == body[-1]
             ):
                 # The plugin reports a fan target, including zero during defrost.
                 self.outdoor_fan_target_speed = (

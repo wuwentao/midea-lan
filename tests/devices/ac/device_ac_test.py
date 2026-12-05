@@ -1308,7 +1308,7 @@ class TestMideaACDevice:
             "aa20ac00000000000203c1210145004aae356400000000501a1200cc9c0001820f",
         )
         report = device.process_message(frame)
-        assert report[DeviceAttributes.defrost_phase] == 0
+        assert report[DeviceAttributes.defrost_phase] == "inactive"
         assert report[DeviceAttributes.compressor_cumulative_hours] == 4634
         assert report[DeviceAttributes.outdoor_fan_target_speed] == 800
         assert report[DeviceAttributes.compressor_current_runtime] == 5120
@@ -1930,7 +1930,7 @@ class TestMideaACDevice:
         assert DeviceAttributes.compressor_current_runtime not in reported
         assert device.attributes[DeviceAttributes.compressor_current_runtime] == 5120
         assert device.attributes[DeviceAttributes.outdoor_fan_target_speed] == 800
-        assert device.attributes[DeviceAttributes.defrost_phase] == 0
+        assert device.attributes[DeviceAttributes.defrost_phase] == "inactive"
         assert device.attributes[DeviceAttributes.compressor_cumulative_hours] == 4634
 
         frame[18] = 0xFF  # All fan bytes are numeric until a sentinel is documented.
@@ -1961,6 +1961,29 @@ class TestMideaACDevice:
 
             assert report[attr] == seconds
             assert device.attributes[attr] == seconds
+
+    @pytest.mark.parametrize(
+        ("raw_phase", "expected_phase"),
+        [(0, "inactive"), (1, "starting"), (2, "active"), (3, "ending")],
+    )
+    def test_c1_group5_defrost_phase_uses_semantic_state(
+        self,
+        raw_phase: int,
+        expected_phase: str,
+    ) -> None:
+        """Translate the Lua defrostingStep register at the device boundary."""
+        frame = bytearray.fromhex(
+            "aa20ac00000000000203c1210145004aae356400000000501a1200cc9c0001820f",
+        )
+        frame[20] = raw_phase
+        frame[-2] = calculate(frame[10:-2])
+        frame[-1] = MessageBase.checksum(frame[1:-1])
+        device = self._make_device("unknown", 1)
+
+        report = device.process_message(bytes(frame))
+
+        assert report[DeviceAttributes.defrost_phase] == expected_phase
+        assert device.attributes[DeviceAttributes.defrost_phase] == expected_phase
 
     @staticmethod
     def _c0_with_timers(on_slot: int, off_slot: int, minutes: int) -> bytearray:

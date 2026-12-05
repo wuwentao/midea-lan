@@ -332,6 +332,13 @@ class MideaACDevice(MideaDevice):
         100: "100",
     }
 
+    _defrost_phases: ClassVar[dict[int, str]] = {
+        0: "inactive",
+        1: "starting",
+        2: "active",
+        3: "ending",
+    }
+
     def __init__(
         self,
         *,
@@ -884,6 +891,9 @@ class MideaACDevice(MideaDevice):
                 # rate_select
                 elif attr == DeviceAttributes.rate_select:
                     self._attributes[attr] = self._rate_select_map().get(value)
+                # Expose the Lua defrostingStep values as stable semantic states.
+                elif attr == DeviceAttributes.defrost_phase:
+                    self._attributes[attr] = MideaACDevice._defrost_phases.get(value)
                 else:
                     self._attributes[attr] = value
                 new_status[str(attr)] = self._attributes[attr]

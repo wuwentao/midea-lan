@@ -1144,7 +1144,7 @@ class CloudTest(IsolatedAsyncioTestCase):
         assert calls[2].args[1].endswith("/v1/unitcenter/router/country")
         payload = json.loads(calls[2].kwargs["data"])
         assert payload["countryCode"] == "TR"
-        assert payload["platformId"] == "1"
+        assert payload["platformId"] == 1
         assert calls[3].args[1].startswith("https://reroute.url/")
 
     async def test_tsmartlife_country_routing_uses_platform_two(self) -> None:
@@ -1166,7 +1166,7 @@ class CloudTest(IsolatedAsyncioTestCase):
 
         data = api_request.await_args_list[2].kwargs["data"]
         assert data["countryCode"] == "TR"
-        assert data["platformId"] == "2"
+        assert data["platformId"] == 2
         assert cloud._api_url == "https://country.example/"
 
     async def test_msmartcloud_empty_country_route_keeps_configured_host(self) -> None:

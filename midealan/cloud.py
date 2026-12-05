@@ -1226,7 +1226,7 @@ class MeijuCloud(MideaCloud):
 class SmartHomeCloud(MideaCloud):
     """MSmart Home Cloud."""
 
-    _router_platform_id = "1"
+    _router_platform_id = 1
 
     # Narrow the base ``CloudSecurity`` attribute so ``encrypt_account`` (used
     # by ``_re_route``) resolves; the constructor always builds this subclass.
@@ -1843,7 +1843,7 @@ class TSmartLifeCloud(SmartHomeCloud):
     of attempting a doomed login with empty credentials.
     """
 
-    _router_platform_id = "2"
+    _router_platform_id = 2
 
     def __init__(
         self,

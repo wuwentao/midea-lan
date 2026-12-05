@@ -12,6 +12,7 @@ from midealan.devices.c3 import (
 from midealan.devices.c3.message import (
     C3_X00_TELEMETRY_MODEL,
     C3DeviceMode,
+    MessageQuery171000AURunPara,
     MessageQueryBasic,
     MessageQueryDiagnostic,
     MessageQueryDisinfect,
@@ -19,6 +20,19 @@ from midealan.devices.c3.message import (
     MessageQuerySilence,
 )
 from midealan.message import ListTypes, MessageQuestCustom, MessageType
+
+# Real 51-byte 0x01 query reply captured from a 171000AU pool heat pump:
+# modeValue=heat, tsValue=30 degC, t5sMax/Min=40/10 degC, compSta set.
+C3_171000AU_X01_REPLY = (
+    "aa3dc300000000000003010101414b2d3f370f23372528c00000802323281700640700"
+    "280000002700000280000001400a8203c0005335df0047000001d5"
+)
+# Synthetic 51-byte 0x02 reply built from T_0000_C3_171000AU_2024010201.lua
+# offsets: t4Temp=21, twinTemp=26, twoutTemp=28 degC (biased by +35).
+C3_171000AU_X02_REPLY = (
+    "aa3dc30000000000000302010000000000000000000000000000000000000000380000"
+    "3d3f00000000000000000000000000000000000000000000000046"
+)
 
 
 class TestMideaC3Device:
@@ -177,7 +191,66 @@ class TestMideaC3Device:
         assert isinstance(queries[2], MessageQuerySilence)
         assert isinstance(queries[3], MessageQueryECO)
 
-    @pytest.mark.parametrize("model", ["17100003", "171000AU"])
+    def test_build_query_171000au_uses_lua_queries(self) -> None:
+        """Test 171000AU polls only queries its Lua defines as status reads."""
+        device = MideaC3Device(
+            name="Test Device",
+            device_id=1,
+            ip_address="192.168.1.1",
+            port=12345,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V1,
+            model="171000AU",
+            subtype=1,
+            customize="",
+        )
+
+        queries = device.build_query()
+
+        assert [type(query) for query in queries] == [
+            MessageQueryBasic,
+            MessageQuery171000AURunPara,
+            MessageQueryDiagnostic,
+        ]
+        assert queries[1].serialize()[10:-1] == bytes([0x02, 0x01])
+        assert device.temperature_step == 1.0
+
+    def test_171000au_51_byte_status_and_run_para(self) -> None:
+        """Test real 171000AU 51-byte replies update DHW state and sensors."""
+        device = MideaC3Device(
+            name="Test Device",
+            device_id=1,
+            ip_address="192.168.1.1",
+            port=12345,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V1,
+            model="171000AU",
+            subtype=0,
+            customize="",
+        )
+
+        status = device.process_message(bytes.fromhex(C3_171000AU_X01_REPLY))
+        run_para = device.process_message(bytes.fromhex(C3_171000AU_X02_REPLY))
+
+        assert status["dhw_power"] is True
+        assert status["dhw_target_temp"] == 30.0
+        assert status["dhw_temp_max"] == 40.0
+        assert status["dhw_temp_min"] == 10.0
+        assert status["zone1_power"] is False
+        assert status["compressor_on"] is True
+        assert status["error_code"] == 0
+        assert run_para["tank_actual_temperature"] == 26.0
+        assert run_para["temp_tw_out"] == 28.0
+        assert run_para["outdoor_temperature"] == 21.0
+        assert device.attributes[DeviceAttributes.tank_actual_temperature] == 26.0
+        # The 51-byte layout is read-only for now: writes must not be sent.
+        with patch.object(device, "send_command") as send_command:
+            device.set_attribute(DeviceAttributes.dhw_target_temp, 31)
+        send_command.assert_not_called()
+
+    @pytest.mark.parametrize("model", ["17100003"])
     def test_build_query_short_models_add_diagnostic_poll(self, model: str) -> None:
         """Test supported short-protocol models poll X0D diagnostic data."""
         device = MideaC3Device(

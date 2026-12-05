@@ -11,6 +11,7 @@ from midealan.device import MideaDevice, MideaDeviceInitKwargs
 from midealan.message import ListTypes, MessageQuestCustom, MessageRequest, MessageType
 
 from .message import (
+    C3_171000AU_MODEL,
     C3_SHORT_DHW_POWER_MASK,
     C3_SHORT_SETPOINT_BIAS,
     C3_SHORT_TBH_MASK,
@@ -31,6 +32,7 @@ from .message import (
     MessageC3Response,
     MessageQuery2F12,
     MessageQuery2010,
+    MessageQuery171000AURunPara,
     MessageQueryBasic,
     MessageQueryDiagnostic,
     MessageQueryDisinfect,
@@ -480,6 +482,17 @@ class MideaC3Device(MideaDevice):
                     query_table(table, self._message_protocol_version)
                     for table in ENERGY_TABLES
                 ),
+            ]
+        if str(self.model) == C3_171000AU_MODEL:
+            # T_0000_C3_171000AU_2024010201.lua defines 0x05/0x07/0x09 as weekly
+            # timer queries and has no 0x10, so the generic silence/ECO/disinfect/
+            # unit-parameter queries would decode timer tables as feature flags.
+            # Poll basic status, run parameters (water temperatures) and the
+            # short-firmware X0D diagnostic instead.
+            return [
+                MessageQueryBasic(self._message_protocol_version),
+                MessageQuery171000AURunPara(self._message_protocol_version),
+                MessageQueryDiagnostic(self._message_protocol_version),
             ]
         queries: list[MessageRequest] = [
             MessageQueryBasic(self._message_protocol_version),

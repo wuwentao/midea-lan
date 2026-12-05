@@ -30,6 +30,7 @@ from .message import (
     HumidityQuery,
     MessageACResponse,
     MessageSubProtocolSet,
+    PowerFormats,
     PowerQuery,
     PropertiesCapsQuery,
     PropertiesCapsQuery1,
@@ -254,6 +255,12 @@ STALE_A0_SCREEN_DISPLAY_MODELS = frozenset(
         ("00000Q1F", 44204),
     },
 )
+# These models report C1/0x44 energy counters and realtime power as
+# big-endian binary values. Method 12 decodes energy in 0.01 kWh and power in
+# 0.1 W, matching the verified device protocol for this model family.
+POWER_ANALYSIS_METHOD_12_MODELS = frozenset(
+    {"00000Q16", "00000Q1B", "00000Q1F"},
+)
 TIMER_ATTRIBUTES = (
     DeviceAttributes.power_on_timer,
     DeviceAttributes.power_off_timer,
@@ -471,8 +478,12 @@ class MideaACDevice(MideaDevice):
         # manual setpoint limits from customize (highest priority)
         self._customize_min_temperature: float | None = None
         self._customize_max_temperature: float | None = None
-        self._power_analysis_method: int = 1
-        self._default_power_analysis_method: int = 1
+        self._default_power_analysis_method: int = (
+            PowerFormats.BINARY1
+            if str(self.model) in POWER_ANALYSIS_METHOD_12_MODELS
+            else PowerFormats.BCD
+        )
+        self._power_analysis_method: int = self._default_power_analysis_method
         # 0x7e temperature decoding is restricted to verified models.
         self._uses_new_protocol_temperature = (
             str(self.model) in NEW_PROTOCOL_TEMPERATURE_MODELS

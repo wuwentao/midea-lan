@@ -151,6 +151,35 @@ class TestMideaACDevice:
 
         assert device._power_analysis_method == PowerFormats.BCD_ENERGY_BINARY_POWER
 
+    @pytest.mark.parametrize("model", ["00000Q16", "00000Q1B", "00000Q1F"])
+    def test_binary_power_analysis_is_default_for_model_family(
+        self,
+        model: str,
+    ) -> None:
+        """Use binary C1 power and energy decoding for the verified model family."""
+        device = self._make_device(model, 16)
+
+        assert device._default_power_analysis_method == PowerFormats.BINARY1
+        assert device._power_analysis_method == PowerFormats.BINARY1
+
+    def test_power_analysis_customize_overrides_model_default(self) -> None:
+        """Keep an explicit power analysis customization over the model default."""
+        device = MideaACDevice(
+            name="Customized Power Format Device",
+            device_id=1,
+            ip_address="192.168.1.1",
+            port=12345,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V1,
+            model="00000Q1B",
+            subtype=16,
+            customize='{"power_analysis_method": 1}',
+        )
+
+        assert device._default_power_analysis_method == PowerFormats.BINARY1
+        assert device._power_analysis_method == PowerFormats.BCD
+
     def test_set_attribute(self) -> None:
         """Test set attribute."""
         with (

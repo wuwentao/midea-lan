@@ -15,6 +15,7 @@ import platformdirs
 from colorlog import ColoredFormatter
 
 from midealan.cloud import (
+    COUNTRY_CODE_VALUES,
     SUPPORTED_CLOUDS,
     MideaCloud,
     get_default_cloud,
@@ -943,7 +944,8 @@ def main() -> NoReturn:
     )
     common_parser.add_argument(
         "--country-code",
-        type=str,
+        type=str.upper,
+        choices=COUNTRY_CODE_VALUES,
         help="Set the two-letter country code for SmartHome cloud routing",
     )
 

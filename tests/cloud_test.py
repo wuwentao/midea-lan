@@ -20,6 +20,8 @@ from Crypto.Util.Padding import pad
 from midealan.cloud import (
     CERT_PRIVATE_KEY_ALIAS,
     CERT_PRIVATE_KEY_ALIAS_OEM,
+    COUNTRY_CODE_VALUES,
+    COUNTRY_CODES,
     DEFAULT_KEYS,
     SUPPORTED_CLOUDS,
     TRANSPARENT_SEND_ALIAS,
@@ -37,6 +39,7 @@ from midealan.cloud import (
     get_default_cloud,
     get_midea_cloud,
     get_preset_account_cloud,
+    normalize_country_code,
 )
 from midealan.exceptions import CloudAuthError, CloudError, ElementMissing
 from midealan.security import MeijuCloudSecurity, ToshibaIOLifeSecurity
@@ -58,6 +61,17 @@ _TOSHIBA_ENCRYPTED_SN = (
     "a433df71998b41d4dc354e9bdf78902a"
 )
 _TOSHIBA_EXPECTED_SN = "0008AC0000000000000000000000BEEF"
+
+
+def test_country_codes_match_router_choices() -> None:
+    """Keep the public country selector complete and internally consistent."""
+    assert len(COUNTRY_CODES) == 148
+    assert len(COUNTRY_CODE_VALUES) == len(COUNTRY_CODES)
+    assert ("TR", "Turkey") in COUNTRY_CODES
+    assert normalize_country_code(" tr ") == "TR"
+    assert normalize_country_code("") is None
+    with pytest.raises(ValueError, match="Unsupported country code"):
+        normalize_country_code("ZZ")
 
 
 @pytest.mark.parametrize(

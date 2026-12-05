@@ -1169,6 +1169,22 @@ class CloudTest(IsolatedAsyncioTestCase):
         assert data["platformId"] == "2"
         assert cloud._api_url == "https://country.example/"
 
+    async def test_msmartcloud_empty_country_route_keeps_configured_host(self) -> None:
+        """Keep the configured host when no router resolves the account."""
+        cloud = get_midea_cloud(
+            "SmartHome",
+            session=Mock(),
+            account="account",
+            password="password",
+            country_code="TR",
+        )
+        assert isinstance(cloud, SmartHomeCloud)
+        configured_url = cloud._api_url
+        with patch.object(cloud, "_api_request", AsyncMock(return_value=None)):
+            await cloud._re_route()
+
+        assert cloud._api_url == configured_url
+
     async def test_get_keys_debug_log_redacts_token_material(self) -> None:
         """Test the inherited v1 get_cloud_keys never logs token/key material.
 

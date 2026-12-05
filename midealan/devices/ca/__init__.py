@@ -8,11 +8,7 @@ from enum import StrEnum
 from typing import Any, ClassVar, Unpack
 
 from midealan.const import DeviceType
-from midealan.device import (
-    QUERY_TIMEOUT,
-    MideaDevice,
-    MideaDeviceInitKwargs,
-)
+from midealan.device import QUERY_TIMEOUT, MideaDevice, MideaDeviceInitKwargs
 from midealan.exceptions import SocketException, ValueWrongType
 from midealan.message import (
     ListTypes,
@@ -36,6 +32,7 @@ from .message import (
 _LOGGER = logging.getLogger(__name__)
 
 SUBTYPE_310A2111 = 56
+SUBTYPE_310Z999Z = 56
 TOSHIBA_SHIFTED_MODEL = "0000000D"
 # Model-specific CA Lua files rebuild SET from their reported ``hexLength``.
 CA_DYNAMIC_BODY_MODELS = frozenset(("310A1586", "310A1792", "310A2111"))
@@ -217,6 +214,22 @@ class MideaCADevice(MideaDevice):
                 else:
                     self._attributes[attr] = value
                 new_status[str(attr)] = self._attributes[attr]
+        if (
+            self.model == "310Z999Z"
+            and self.subtype == SUBTYPE_310Z999Z
+            and message.message_type == MessageType.notify1
+            and message.body_type == ListTypes.X02
+        ):
+            # This verified model reports refrigerator/freezer door flags in
+            # notify1/X02 instead of the usual notify1/X00 door notification.
+            for source, target in (
+                ("refrigeration_door_power", DeviceAttributes.refrigerator_door),
+                ("freezing_door_power", DeviceAttributes.freezer_door),
+            ):
+                if hasattr(message, source):
+                    value = bool(getattr(message, source))
+                    self._attributes[target] = value
+                    new_status[target.value] = value
         if (
             self.model == "310A2111"
             and self.subtype == SUBTYPE_310A2111

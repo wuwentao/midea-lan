@@ -471,6 +471,63 @@ class TestMideaCADevice:
         assert self.device.attributes[DeviceAttributes.flex_zone_door] is True
         assert new_status[DeviceAttributes.refrigerator_door.value] is True
 
+    def test_310z999z_notify02_updates_refrigerator_and_freezer_doors(self) -> None:
+        """310Z999Z subtype 56 maps X02 door flags to binary sensor states."""
+        device = MideaCADevice(
+            name="Test Device",
+            device_id=1,
+            ip_address="192.168.1.1",
+            port=12345,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V1,
+            model="310Z999Z",
+            subtype=56,
+            customize="",
+        )
+        body = _general_body(25)
+        body[0] = 0x02
+
+        body[15] = 0x01
+        refrigerator_open = device.process_message(
+            _build_message(MessageType.notify1, body),
+        )
+        assert refrigerator_open[DeviceAttributes.refrigerator_door.value] is True
+        assert refrigerator_open[DeviceAttributes.freezer_door.value] is False
+
+        body[15] = 0x02
+        freezer_open = device.process_message(_build_message(MessageType.notify1, body))
+        assert freezer_open[DeviceAttributes.refrigerator_door.value] is False
+        assert freezer_open[DeviceAttributes.freezer_door.value] is True
+
+        body[15] = 0x00
+        both_closed = device.process_message(
+            _build_message(MessageType.notify1, body),
+        )
+        assert both_closed[DeviceAttributes.refrigerator_door.value] is False
+        assert both_closed[DeviceAttributes.freezer_door.value] is False
+
+        short_notification = device.process_message(
+            _build_message(MessageType.notify1, bytearray([0x02])),
+        )
+        assert DeviceAttributes.refrigerator_door.value not in short_notification
+        assert DeviceAttributes.freezer_door.value not in short_notification
+        assert device.attributes[DeviceAttributes.refrigerator_door] is False
+        assert device.attributes[DeviceAttributes.freezer_door] is False
+
+    def test_other_ca_models_do_not_map_x02_door_flags(self) -> None:
+        """Keep the X02 mapping limited to the physically verified model."""
+        body = _general_body(25)
+        body[0] = 0x02
+        body[15] = 0x03
+
+        status = self.device.process_message(
+            _build_message(MessageType.notify1, body),
+        )
+
+        assert DeviceAttributes.refrigerator_door.value not in status
+        assert DeviceAttributes.freezer_door.value not in status
+
     def test_process_message_exception(self) -> None:
         """Test process message with an exception body."""
         body = bytearray([0x01, 0x0F, 0x00, 0x00])

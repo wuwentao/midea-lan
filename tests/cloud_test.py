@@ -20,6 +20,8 @@ from Crypto.Util.Padding import pad
 from midealan.cloud import (
     CERT_PRIVATE_KEY_ALIAS,
     CERT_PRIVATE_KEY_ALIAS_OEM,
+    COUNTRY_CODE_VALUES,
+    COUNTRY_CODES,
     DEFAULT_KEYS,
     SUPPORTED_CLOUDS,
     TRANSPARENT_SEND_ALIAS,
@@ -37,6 +39,7 @@ from midealan.cloud import (
     get_default_cloud,
     get_midea_cloud,
     get_preset_account_cloud,
+    normalize_country_code,
 )
 from midealan.exceptions import CloudAuthError, CloudError, ElementMissing
 from midealan.security import MeijuCloudSecurity, ToshibaIOLifeSecurity
@@ -58,6 +61,17 @@ _TOSHIBA_ENCRYPTED_SN = (
     "a433df71998b41d4dc354e9bdf78902a"
 )
 _TOSHIBA_EXPECTED_SN = "0008AC0000000000000000000000BEEF"
+
+
+def test_country_codes_match_router_choices() -> None:
+    """Keep the public country selector complete and internally consistent."""
+    assert len(COUNTRY_CODES) == 148
+    assert len(COUNTRY_CODE_VALUES) == len(COUNTRY_CODES)
+    assert ("TR", "Turkey") in COUNTRY_CODES
+    assert normalize_country_code(" tr ") == "TR"
+    assert normalize_country_code("") is None
+    with pytest.raises(ValueError, match="Unsupported country code"):
+        normalize_country_code("ZZ")
 
 
 @pytest.mark.parametrize(
@@ -1116,6 +1130,74 @@ class CloudTest(IsolatedAsyncioTestCase):
         ]
         assert request_urls[0].endswith("/v1/unitcenter/router/user/name")
         assert request_urls[1].endswith("/v1/multicloud/platform/user/route")
+
+    async def test_msmartcloud_country_routing_falls_back(self) -> None:
+        """Use an explicit country when both account routers miss."""
+        session = Mock()
+        response = Mock()
+        response.read = AsyncMock(
+            side_effect=[
+                self.responses["cloud_invalid_response.json"],
+                self.responses["cloud_invalid_response.json"],
+                self.responses["msmartcloud_reroute.json"],
+                self.responses["cloud_login_id.json"],
+                self.responses["msmartcloud_login.json"],
+            ],
+        )
+        session.request = AsyncMock(return_value=response)
+        cloud = get_midea_cloud(
+            "SmartHome",
+            session=session,
+            account="account",
+            password="password",
+            country_code=" tr ",
+        )
+
+        assert await cloud.login()
+        calls = session.request.await_args_list
+        assert calls[2].args[1].endswith("/v1/unitcenter/router/country")
+        payload = json.loads(calls[2].kwargs["data"])
+        assert payload["countryCode"] == "TR"
+        assert payload["platformId"] == 1
+        assert calls[3].args[1].startswith("https://reroute.url/")
+
+    async def test_tsmartlife_country_routing_uses_platform_two(self) -> None:
+        """Identify TSmartLife to the shared country router."""
+        cloud = get_midea_cloud(
+            "TSmartLife",
+            session=Mock(),
+            account="account",
+            password="password",
+            country_code="TR",
+        )
+        assert isinstance(cloud, TSmartLifeCloud)
+        with patch.object(
+            cloud,
+            "_api_request",
+            AsyncMock(side_effect=[None, None, {"masUrl": "https://country.example/"}]),
+        ) as api_request:
+            await cloud._re_route()
+
+        data = api_request.await_args_list[2].kwargs["data"]
+        assert data["countryCode"] == "TR"
+        assert data["platformId"] == 2
+        assert cloud._api_url == "https://country.example/"
+
+    async def test_msmartcloud_empty_country_route_keeps_configured_host(self) -> None:
+        """Keep the configured host when no router resolves the account."""
+        cloud = get_midea_cloud(
+            "SmartHome",
+            session=Mock(),
+            account="account",
+            password="password",
+            country_code="TR",
+        )
+        assert isinstance(cloud, SmartHomeCloud)
+        configured_url = cloud._api_url
+        with patch.object(cloud, "_api_request", AsyncMock(return_value=None)):
+            await cloud._re_route()
+
+        assert cloud._api_url == configured_url
 
     async def test_get_keys_debug_log_redacts_token_material(self) -> None:
         """Test the inherited v1 get_cloud_keys never logs token/key material.

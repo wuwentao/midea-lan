@@ -3796,6 +3796,7 @@ class TestC3171000AUMessages:
         response = self._response(body)
 
         assert response.dhw_power is False
+        assert hasattr(response, "heat")
         assert response.heat is False
         assert response.dhw_target_temp == 26.0
         assert response.error_code == 7
@@ -3803,7 +3804,9 @@ class TestC3171000AUMessages:
         assert response.compressor_on is False
         assert response.ibh1_on is True
         assert response.ibh2_on is True
+        assert hasattr(response, "status_ibh")
         assert response.status_ibh is True
+        assert hasattr(response, "disinfect_run")
         assert response.disinfect_run is True
         assert response.total_energy_consumption == 2.58
         assert response.comp_total_run_time == 0x10

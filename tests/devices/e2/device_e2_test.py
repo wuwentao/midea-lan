@@ -277,6 +277,43 @@ class TestMideaE2Device:
         mock_build_send.assert_called_once()
         assert isinstance(mock_build_send.call_args.args[0], MessagePower)
 
+    @pytest.mark.parametrize("target", [None, "60", float("nan")])
+    def test_power_on_temperature_refresh_skips_invalid_target(
+        self,
+        target: float | str | None,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Power on still works when no valid target can be refreshed."""
+        device = self._device(
+            '{"old_protocol": false, "power_on_temperature_refresh": true}',
+            subtype=E2SubType.T255,
+            model="510003BJ",
+        )
+        device._attributes[DeviceAttributes.target_temperature] = target
+
+        with patch.object(device, "build_send") as mock_build_send:
+            device.set_attribute(DeviceAttributes.power.value, True)
+
+        mock_build_send.assert_called_once()
+        assert isinstance(mock_build_send.call_args.args[0], MessagePower)
+        assert "Cannot refresh target temperature after power-on" in caplog.text
+
+    def test_power_on_temperature_refresh_skips_unchanged_clamped_target(self) -> None:
+        """Do not send a refresh when an invalid step cannot change the target."""
+        device = self._device(
+            '{"old_protocol": false, "temperature_step": -1, '
+            '"power_on_temperature_refresh": true}',
+            subtype=E2SubType.T255,
+            model="510003BJ",
+        )
+        device._attributes[DeviceAttributes.target_temperature] = 30.0
+
+        with patch.object(device, "build_send") as mock_build_send:
+            device.set_attribute(DeviceAttributes.power.value, True)
+
+        mock_build_send.assert_called_once()
+        assert isinstance(mock_build_send.call_args.args[0], MessagePower)
+
     def test_set_attribute_sends_literal_temperature_by_default(self) -> None:
         """Target temperature is sent literally, matching the literal read."""
         device = self._device()

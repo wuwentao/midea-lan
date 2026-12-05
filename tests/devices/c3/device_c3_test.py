@@ -212,7 +212,6 @@ class TestMideaC3Device:
         assert [type(query) for query in queries] == [
             MessageQueryBasic,
             MessageQuery171000AURunPara,
-            MessageQueryDiagnostic,
         ]
         assert queries[1].serialize()[10:-1] == bytes([0x02])
         assert device.temperature_step == 1.0
@@ -358,6 +357,80 @@ class TestMideaC3Device:
         assert status["dhw_target_temp"] == 32.0
         assert "dhw_temp_max" not in status
         assert device.attributes[DeviceAttributes.dhw_temp_max] == 40.0
+
+    @pytest.mark.parametrize(
+        ("mode", "expected"),
+        [(0x02, 0x02), (0x04, 0x04), (0x07, 0x01)],
+    )
+    def test_171000au_power_on_restores_any_active_mode(
+        self,
+        mode: int,
+        expected: int,
+    ) -> None:
+        """Test DHW/water-pump modes are restored; unknown modes are ignored."""
+        device = self._171000au_device()
+        status = bytearray.fromhex(C3_171000AU_X01_REPLY)
+        status[12] = mode
+        device.process_message(bytes(status))
+        device.process_message(bytes.fromhex(C3_171000AU_X02_REPLY))
+
+        with patch.object(device, "send_command") as send_command:
+            device.set_attribute(DeviceAttributes.dhw_power, True)
+
+        assert send_command.call_args.args[1][2] == expected
+
+    @staticmethod
+    def _171000au_ack(mode: int, target: int) -> bytes:
+        ack = bytearray(10 + 51 + 1)
+        ack[0:10] = bytes.fromhex("aa3dc300000000000002")
+        ack[10:14] = bytes([0x01, 0x01, mode, target + 35])
+        return bytes(ack)
+
+    def test_171000au_ack_updates_cache_for_next_write(self) -> None:
+        """Test a SET ack's mode/target are reused by the next write."""
+        device = self._171000au_device()
+        device.process_message(bytes.fromhex(C3_171000AU_X01_REPLY))
+        device.process_message(bytes.fromhex(C3_171000AU_X02_REPLY))
+        status = bytes.fromhex(C3_171000AU_X01_REPLY)[10:-1]
+        device.process_message(self._171000au_ack(0x00, 30))
+
+        with patch.object(device, "send_command") as send_command:
+            device.set_attribute(DeviceAttributes.dhw_target_temp, 33)
+        body = send_command.call_args.args[1]
+        assert body[2] == 0x00  # stays off
+        assert body[3] == 33 + 35
+        assert body[4:10] == status[18:24]  # other settings still echoed
+
+        device.process_message(self._171000au_ack(0x03, 33))
+        with patch.object(device, "send_command") as send_command:
+            device.set_attribute(DeviceAttributes.dhw_power, False)
+            device.set_attribute(DeviceAttributes.dhw_power, True)
+        assert send_command.call_args_list[0].args[1][3] == 33 + 35
+        assert send_command.call_args_list[1].args[1][2] == 0x03
+
+    def test_171000au_ack_before_status_is_ignored_for_cache(self) -> None:
+        """Test a SET ack without a cached status does not create one."""
+        device = self._171000au_device()
+        device.process_message(self._171000au_ack(0x01, 31))
+        device.process_message(bytes.fromhex(C3_171000AU_X02_REPLY))
+
+        with patch.object(device, "send_command") as send_command:
+            device.set_attribute(DeviceAttributes.dhw_target_temp, 31)
+
+        send_command.assert_not_called()
+
+    def test_171000au_other_message_types_do_not_update_cache(self) -> None:
+        """Test 51-byte replies of other message types leave the cache alone."""
+        device = self._171000au_device()
+        notify2 = bytearray.fromhex(C3_171000AU_X01_REPLY)
+        notify2[9] = MessageType.notify2
+        device.process_message(bytes(notify2))
+        device.process_message(bytes.fromhex(C3_171000AU_X02_REPLY))
+
+        with patch.object(device, "send_command") as send_command:
+            device.set_attribute(DeviceAttributes.dhw_target_temp, 31)
+
+        send_command.assert_not_called()
 
     @pytest.mark.parametrize("model", ["17100003"])
     def test_build_query_short_models_add_diagnostic_poll(self, model: str) -> None:

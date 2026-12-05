@@ -13,6 +13,8 @@ from midealan.message import ListTypes, MessageQuestCustom, MessageRequest, Mess
 from .message import (
     C3_171000AU_BODY_LENGTH,
     C3_171000AU_MODEL,
+    C3_171000AU_SET_MODE,
+    C3_171000AU_SET_TS,
     C3_171000AU_TEMP_OFFSET,
     C3_171000AU_X01_MODE,
     C3_171000AU_X01_T5S_MAX,
@@ -500,12 +502,12 @@ class MideaC3Device(MideaDevice):
             # T_0000_C3_171000AU_2024010201.lua defines 0x05/0x07/0x09 as weekly
             # timer queries and has no 0x10, so the generic silence/ECO/disinfect/
             # unit-parameter queries would decode timer tables as feature flags.
-            # Poll basic status, run parameters (water temperatures) and the
-            # short-firmware X0D diagnostic instead.
+            # Its 0x0D is "run parameters 2" (BYTE_RUNPARA2_SUBCMD), not the
+            # short-firmware diagnostic layout C3DiagnosticBody decodes, so it is
+            # not polled either. Poll basic status and run parameters only.
             return [
                 MessageQueryBasic(self._message_protocol_version),
                 MessageQuery171000AURunPara(self._message_protocol_version),
-                MessageQueryDiagnostic(self._message_protocol_version),
             ]
         queries: list[MessageRequest] = [
             MessageQueryBasic(self._message_protocol_version),
@@ -545,19 +547,34 @@ class MideaC3Device(MideaDevice):
         ):
             self._last_short_x01_body = bytes(message.body)
 
+    def _remember_171000au_mode(self, mode: int) -> None:
+        """Track the last active (non-off) mode so power-on can restore it."""
+        if mode != C3171000AUMode.OFF and mode in C3171000AUMode:
+            self._171000au_last_on_mode = C3171000AUMode(mode)
+
     def _cache_171000au_bodies(self, message: MessageC3Response) -> None:
-        """Remember the 51-byte 171000AU status/run-parameter query bodies."""
+        """Remember the 51-byte 171000AU status/run-parameter bodies."""
         if (
             str(self.model) != C3_171000AU_MODEL
             or len(message.body) != C3_171000AU_BODY_LENGTH
-            or message.message_type not in (MessageType.query, MessageType.notify1)
         ):
+            return
+        if message.message_type == MessageType.set:
+            # A SET reply uses the control layout; only modeValue and tsValue
+            # share offsets with the 0x01 status, so fold just those into the
+            # cached status so the next write does not resend stale values.
+            if message.body_type == ListTypes.X01 and self._171000au_status:
+                status = bytearray(self._171000au_status)
+                status[C3_171000AU_X01_MODE] = message.body[C3_171000AU_SET_MODE]
+                status[C3_171000AU_X01_TS] = message.body[C3_171000AU_SET_TS]
+                self._171000au_status = bytes(status)
+                self._remember_171000au_mode(message.body[C3_171000AU_SET_MODE])
+            return
+        if message.message_type not in (MessageType.query, MessageType.notify1):
             return
         if message.body_type == ListTypes.X01:
             self._171000au_status = bytes(message.body)
-            mode = message.body[C3_171000AU_X01_MODE]
-            if mode in (C3171000AUMode.HEAT, C3171000AUMode.COOL, C3171000AUMode.AUTO):
-                self._171000au_last_on_mode = C3171000AUMode(mode)
+            self._remember_171000au_mode(message.body[C3_171000AU_X01_MODE])
         elif message.body_type == ListTypes.X02:
             self._171000au_run_para = bytes(message.body)
 

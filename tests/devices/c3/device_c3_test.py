@@ -28,10 +28,11 @@ C3_171000AU_X01_REPLY = (
     "280000002700000280000001400a8203c0005335df0047000001d5"
 )
 # Synthetic 51-byte 0x02 reply built from T_0000_C3_171000AU_2024010201.lua
-# offsets: t4Temp=21, twinTemp=26, twoutTemp=28 degC (biased by +35).
+# offsets: t4Temp=21, twinTemp=26, twoutTemp=28 degC (biased by +35),
+# muteLev=1, mute flag set plus an unrelated bit 0x04 in byte 42.
 C3_171000AU_X02_REPLY = (
     "aa3dc30000000000000302010000000000000000000000000000000000000000380000"
-    "3d3f00000000000000000000000000000000000000000000000046"
+    "3d3f00000000000000000000000000000105000000000000000040"
 )
 
 
@@ -246,10 +247,117 @@ class TestMideaC3Device:
         assert run_para["temp_tw_out"] == 28.0
         assert run_para["outdoor_temperature"] == 21.0
         assert device.attributes[DeviceAttributes.tank_actual_temperature] == 26.0
-        # The 51-byte layout is read-only for now: writes must not be sent.
+
+    @staticmethod
+    def _171000au_device() -> MideaC3Device:
+        return MideaC3Device(
+            name="Test Device",
+            device_id=1,
+            ip_address="192.168.1.1",
+            port=12345,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V1,
+            model="171000AU",
+            subtype=0,
+            customize="",
+        )
+
+    def test_171000au_set_waits_for_run_parameters(self) -> None:
+        """Test no SET is sent until both 0x01 and 0x02 replies are known."""
+        device = self._171000au_device()
+        device.process_message(bytes.fromhex(C3_171000AU_X01_REPLY))
+
         with patch.object(device, "send_command") as send_command:
             device.set_attribute(DeviceAttributes.dhw_target_temp, 31)
+
         send_command.assert_not_called()
+
+    def test_171000au_set_target_echoes_settings(self) -> None:
+        """Test a target write changes tsValue only and echoes other settings."""
+        device = self._171000au_device()
+        device.process_message(bytes.fromhex(C3_171000AU_X01_REPLY))
+        device.process_message(bytes.fromhex(C3_171000AU_X02_REPLY))
+        status = bytes.fromhex(C3_171000AU_X01_REPLY)[10:-1]
+
+        with patch.object(device, "send_command") as send_command:
+            device.set_attribute(DeviceAttributes.dhw_target_temp, 31)
+
+        send_command.assert_called_once()
+        cmd_type, body = send_command.call_args.args
+        assert cmd_type == MessageType.set
+        assert len(body) == 51
+        assert body[:4] == bytes([0x01, 0x01, 0x01, 31 + 35])
+        assert body[4:10] == status[18:24]
+        assert body[10:15] == status[26:31]
+        assert body[15] == 0x01
+        assert body[16] == 0x01
+        assert body[17] == status[24]
+        assert body[18] == status[25]
+        assert body[19:] == bytes(32)
+
+    def test_171000au_set_target_is_clamped(self) -> None:
+        """Test a target outside t5sMin..t5sMax is clamped."""
+        device = self._171000au_device()
+        device.process_message(bytes.fromhex(C3_171000AU_X01_REPLY))
+        device.process_message(bytes.fromhex(C3_171000AU_X02_REPLY))
+
+        with patch.object(device, "send_command") as send_command:
+            device.set_attribute(DeviceAttributes.dhw_target_temp, 99)
+            device.set_attribute(DeviceAttributes.dhw_target_temp, 2)
+
+        assert send_command.call_args_list[0].args[1][3] == 40 + 35
+        assert send_command.call_args_list[1].args[1][3] == 10 + 35
+
+    def test_171000au_set_power_restores_last_mode(self) -> None:
+        """Test power off sends mode off and power on restores the last mode."""
+        device = self._171000au_device()
+        cool_status = bytearray.fromhex(C3_171000AU_X01_REPLY)
+        cool_status[12] = 0x03  # modeValue = cool
+        device.process_message(bytes(cool_status))
+        device.process_message(bytes.fromhex(C3_171000AU_X02_REPLY))
+
+        with patch.object(device, "send_command") as send_command:
+            device.set_attribute(DeviceAttributes.dhw_power, False)
+            device.set_attribute(DeviceAttributes.dhw_power, True)
+            device.set_attribute(DeviceAttributes.tbh, True)
+
+        assert send_command.call_count == 2
+        assert send_command.call_args_list[0].args[1][2] == 0x00
+        assert send_command.call_args_list[1].args[1][2] == 0x03
+
+    def test_171000au_power_on_defaults_to_heat(self) -> None:
+        """Test power on from an off status uses heat; other replies are ignored."""
+        device = self._171000au_device()
+        off_status = bytearray.fromhex(C3_171000AU_X01_REPLY)
+        off_status[12] = 0x00  # modeValue = off
+        device.process_message(bytes(off_status))
+        device.process_message(bytes.fromhex(C3_171000AU_X02_REPLY))
+        other = bytearray(10 + 51 + 1)
+        other[0:10] = bytes.fromhex("aa3dc300000000000003")
+        other[10:12] = bytes([0x09, 0x01])
+        device.process_message(bytes(other))
+
+        with patch.object(device, "send_command") as send_command:
+            device.set_attribute(DeviceAttributes.dhw_power, True)
+
+        assert send_command.call_args.args[1][2] == 0x01
+
+    def test_171000au_set_ack_updates_mode_and_target(self) -> None:
+        """Test the SET reply applies only modeValue and tsValue."""
+        device = self._171000au_device()
+        device.process_message(bytes.fromhex(C3_171000AU_X01_REPLY))
+        ack = bytearray(10 + 51 + 1)
+        ack[0:10] = bytes.fromhex("aa3dc300000000000002")
+        ack[10:14] = bytes([0x01, 0x01, 0x00, 32 + 35])
+        ack[14] = 0x23  # ptcTemp in the SET layout, not t5sMax
+
+        status = device.process_message(bytes(ack))
+
+        assert status["dhw_power"] is False
+        assert status["dhw_target_temp"] == 32.0
+        assert "dhw_temp_max" not in status
+        assert device.attributes[DeviceAttributes.dhw_temp_max] == 40.0
 
     @pytest.mark.parametrize("model", ["17100003"])
     def test_build_query_short_models_add_diagnostic_poll(self, model: str) -> None:

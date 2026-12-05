@@ -11,7 +11,13 @@ from midealan.device import MideaDevice, MideaDeviceInitKwargs
 from midealan.message import ListTypes, MessageQuestCustom, MessageRequest, MessageType
 
 from .message import (
+    C3_171000AU_BODY_LENGTH,
     C3_171000AU_MODEL,
+    C3_171000AU_TEMP_OFFSET,
+    C3_171000AU_X01_MODE,
+    C3_171000AU_X01_T5S_MAX,
+    C3_171000AU_X01_T5S_MIN,
+    C3_171000AU_X01_TS,
     C3_SHORT_DHW_POWER_MASK,
     C3_SHORT_SETPOINT_BIAS,
     C3_SHORT_TBH_MASK,
@@ -28,6 +34,7 @@ from .message import (
     BasicTag,
     C3DeviceMode,
     C3SilentLevel,
+    C3171000AUMode,
     FeatureSetting,
     MessageC3Response,
     MessageQuery2F12,
@@ -45,6 +52,7 @@ from .message import (
     MessageSetECO,
     MessageSetSettings,
     MessageSetSilent,
+    build_171000au_set_body,
     decode_table,
     query_table,
 )
@@ -448,6 +456,11 @@ class MideaC3Device(MideaDevice):
             ):
                 self._attributes[attr] = [None, None]
         self._last_short_x01_body: bytes | None = None
+        # Latest 51-byte 171000AU 0x01 status and 0x02 run-parameter bodies;
+        # a SET echoes their settings, so writes wait until both are known.
+        self._171000au_status: bytes | None = None
+        self._171000au_run_para: bytes | None = None
+        self._171000au_last_on_mode = C3171000AUMode.HEAT
         if self._short_protocol:
             self._default_temperature_step = 1.0
             self._temperature_step = 1.0
@@ -532,6 +545,54 @@ class MideaC3Device(MideaDevice):
         ):
             self._last_short_x01_body = bytes(message.body)
 
+    def _cache_171000au_bodies(self, message: MessageC3Response) -> None:
+        """Remember the 51-byte 171000AU status/run-parameter query bodies."""
+        if (
+            str(self.model) != C3_171000AU_MODEL
+            or len(message.body) != C3_171000AU_BODY_LENGTH
+            or message.message_type not in (MessageType.query, MessageType.notify1)
+        ):
+            return
+        if message.body_type == ListTypes.X01:
+            self._171000au_status = bytes(message.body)
+            mode = message.body[C3_171000AU_X01_MODE]
+            if mode in (C3171000AUMode.HEAT, C3171000AUMode.COOL, C3171000AUMode.AUTO):
+                self._171000au_last_on_mode = C3171000AUMode(mode)
+        elif message.body_type == ListTypes.X02:
+            self._171000au_run_para = bytes(message.body)
+
+    def _send_171000au_set(
+        self,
+        attr: DeviceAttributes,
+        value: bool | float | str,
+    ) -> None:
+        """Send a 171000AU SET for water heater power or target temperature."""
+        if attr not in (DeviceAttributes.dhw_power, DeviceAttributes.dhw_target_temp):
+            return
+        if self._171000au_status is None or self._171000au_run_para is None:
+            _LOGGER.warning(
+                "[%s] 171000AU SET skipped until status and run parameters "
+                "have both been read",
+                self.device_id,
+            )
+            return
+        status = self._171000au_status
+        mode = status[C3_171000AU_X01_MODE]
+        target = status[C3_171000AU_X01_TS] - C3_171000AU_TEMP_OFFSET
+        if attr == DeviceAttributes.dhw_power:
+            mode = self._171000au_last_on_mode if value else C3171000AUMode.OFF
+        else:
+            low = status[C3_171000AU_X01_T5S_MIN] - C3_171000AU_TEMP_OFFSET
+            high = status[C3_171000AU_X01_T5S_MAX] - C3_171000AU_TEMP_OFFSET
+            target = min(max(round(float(value)), low), high)
+        body = build_171000au_set_body(status, self._171000au_run_para, mode, target)
+        _LOGGER.debug(
+            "[%s] Sending 171000AU SET: %s",
+            self.device_id,
+            body.hex(),
+        )
+        self.send_command(MessageType.set, body)
+
     def _send_short_set(
         self,
         attr: DeviceAttributes,
@@ -574,6 +635,7 @@ class MideaC3Device(MideaDevice):
         _LOGGER.debug("[%s] Received: %s", self.device_id, message)
         if self._short_protocol:
             self._cache_short_x01_body(message)
+            self._cache_171000au_bodies(message)
         if self._quintuple_protocol:
             self._merge_quintuple_status(message)
             self._parse_features(message)
@@ -929,7 +991,13 @@ class MideaC3Device(MideaDevice):
             self._set_quintuple_attribute(attr, value)
             return
         if self._short_protocol:
-            if attr in DeviceAttributes:
+            if attr not in DeviceAttributes:
+                return
+            if self._171000au_status is not None:
+                # 51-byte 171000AU firmware: the short X01 mirror layout does
+                # not apply; use the Lua SET layout instead.
+                self._send_171000au_set(DeviceAttributes(attr), value)
+            else:
                 self._send_short_set(DeviceAttributes(attr), value)
             return
         message: (

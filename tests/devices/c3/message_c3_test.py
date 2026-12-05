@@ -3833,3 +3833,28 @@ class TestC3171000AUMessages:
         response = self._response(body, model="171H120F")
 
         assert not hasattr(response, "pump_o_running")
+
+    @pytest.mark.parametrize(
+        ("header", "body_type"),
+        [
+            ("aa3dc300000000000002", 0x02),  # SET reply that is not 0x01
+            ("aa3dc300000000000006", 0x01),  # notify2, not a status reply
+            ("aa3dc300000000000003", 0x09),  # query reply of another type
+        ],
+    )
+    def test_other_51_byte_replies_skip_171000au_decoders(
+        self,
+        header: str,
+        body_type: int,
+    ) -> None:
+        """Test 51-byte replies outside the Lua status/SET paths fall through."""
+        body = bytearray(51)
+        body[0:2] = bytes([body_type, 0x01])
+
+        response = MessageC3Response(
+            bytes(bytes.fromhex(header) + body + bytes([0x00])),
+            model="171000AU",
+        )
+
+        assert not hasattr(response, "pump_o_running")
+        assert not hasattr(response, "temp_tw_out")

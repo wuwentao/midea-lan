@@ -1881,13 +1881,22 @@ class TestMideaACDevice:
                 DeviceAttributes.target_indoor_fan_speed,
                 DeviceAttributes.water_pump_running,
                 DeviceAttributes.defrosting,
+                DeviceAttributes.compressor_power,
+            ]:
+                self.device.set_attribute(attr.value, 1)
+            mock_build_send.assert_not_called()
+
+        # Use a verified Q11 fixture so these attributes are present and the
+        # read-only guard, rather than attribute membership, is exercised.
+        q11_device = self._make_device("00000Q11", 0)
+        with patch.object(q11_device, "build_send") as mock_build_send:
+            for attr in [
                 DeviceAttributes.defrost_phase,
                 DeviceAttributes.compressor_cumulative_hours,
                 DeviceAttributes.outdoor_fan_target_speed,
                 DeviceAttributes.compressor_current_runtime,
-                DeviceAttributes.compressor_power,
             ]:
-                self.device.set_attribute(attr.value, 1)
+                q11_device.set_attribute(attr.value, 1)
             mock_build_send.assert_not_called()
 
     def test_c1_group5_diagnostics_invalid_values_clear_device_state(self) -> None:

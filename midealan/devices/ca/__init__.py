@@ -351,14 +351,16 @@ class MideaCADevice(MideaDevice):
             future = self._ca_x00_queries[0]
             try:
                 await asyncio.wait_for(asyncio.shield(future), QUERY_TIMEOUT)
-            except (TimeoutError, asyncio.CancelledError):
-                if self._ca_x00_queries and self._ca_x00_queries[0] is future:
-                    self._ca_x00_queries.popleft()
-                if not future.done():
-                    future.cancel()
+            except TimeoutError as exc:
+                # X00 replies have no request ID; reset the stream so a late
+                # reply cannot be mistaken for a later query's status.
+                self.close_socket()
                 raise CAModeStatusUnavailableError(
                     "[ca] mode status query timed out",
-                ) from None
+                ) from exc
+            except asyncio.CancelledError:
+                self.close_socket()
+                raise
             if self._ca_x00_queries and self._ca_x00_queries[0] is future:
                 self._ca_x00_queries.popleft()
         loop = asyncio.get_running_loop()
@@ -377,14 +379,14 @@ class MideaCADevice(MideaDevice):
             else:
                 await self._await_query_reply()
                 body = await asyncio.wait_for(asyncio.shield(future), 0)
-        except (TimeoutError, asyncio.CancelledError) as exc:
-            if future in self._ca_x00_queries:
-                self._ca_x00_queries.remove(future)
-            if not future.done():
-                future.cancel()
+        except TimeoutError as exc:
+            self.close_socket()
             raise CAModeStatusUnavailableError(
                 "[ca] mode status query timed out",
             ) from exc
+        except asyncio.CancelledError:
+            self.close_socket()
+            raise
         if len(body) < CA_MODE_MIN_BODY_LENGTH:
             raise CAModeStatusUnavailableError(
                 "[ca] mode status response is incomplete",

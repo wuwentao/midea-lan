@@ -198,21 +198,49 @@ async def test_async_set_ignores_disconnect_before_write() -> None:
 
 
 @pytest.mark.asyncio
-async def test_query_timeout_does_not_close_connection_or_leave_waiter() -> None:
-    """A missed status reply does not trigger reconnect backoff or poison FIFO."""
+async def test_query_timeout_closes_connection_and_clears_waiter() -> None:
+    """A missed uncorrelated X00 reply resets the transport and its FIFO."""
     device = _device()
     future = asyncio.get_running_loop().create_future()
     device._ca_x00_queries.append(future)
     with (
         patch("midealan.devices.ca.asyncio.wait_for", side_effect=TimeoutError),
-        patch.object(device, "close_socket") as close,
+        patch.object(
+            device,
+            "close_socket",
+            side_effect=device._clear_ca_mode_queries,
+        ) as close,
         pytest.raises(
             CAModeStatusUnavailableError,
             match="status query timed out",
         ),
     ):
         await device._query_mode_body()
-    close.assert_not_called()
+    close.assert_called_once_with()
+    assert not device._ca_x00_queries
+    assert future.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_query_cancellation_propagates_and_closes_connection() -> None:
+    """Caller cancellation is preserved and clears the uncorrelated waiter."""
+    device = _device()
+    future = asyncio.get_running_loop().create_future()
+    device._ca_x00_queries.append(future)
+    with (
+        patch(
+            "midealan.devices.ca.asyncio.wait_for",
+            side_effect=asyncio.CancelledError,
+        ),
+        patch.object(
+            device,
+            "close_socket",
+            side_effect=device._clear_ca_mode_queries,
+        ) as close,
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await device._query_mode_body()
+    close.assert_called_once_with()
     assert not device._ca_x00_queries
     assert future.cancelled()
 

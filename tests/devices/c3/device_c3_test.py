@@ -342,6 +342,56 @@ class TestMideaC3Device:
 
         assert send_command.call_args.args[1][2] == 0x01
 
+    def test_171000au_early_ack_remembers_mode(self) -> None:
+        """Test an active SET ack is remembered before the first status."""
+        device = self._171000au_device()
+        device.process_message(self._171000au_ack(0x03, 31))
+        off_status = bytearray.fromhex(C3_171000AU_X01_REPLY)
+        off_status[12] = 0x00
+        device.process_message(bytes(off_status))
+        device.process_message(bytes.fromhex(C3_171000AU_X02_REPLY))
+
+        with patch.object(device, "send_command") as send_command:
+            device.set_attribute(DeviceAttributes.dhw_power, True)
+
+        assert send_command.call_args.args[1][2] == 0x03
+
+    def test_171000au_rapid_writes_keep_pending_mode(self) -> None:
+        """Test a target write after power-off keeps the pending OFF mode."""
+        device = self._171000au_device()
+        device.process_message(bytes.fromhex(C3_171000AU_X01_REPLY))
+        device.process_message(bytes.fromhex(C3_171000AU_X02_REPLY))
+
+        with patch.object(device, "send_command") as send_command:
+            device.set_attribute(DeviceAttributes.dhw_power, False)
+            device.set_attribute(DeviceAttributes.dhw_target_temp, 33)
+
+        assert send_command.call_args_list[0].args[1][2] == 0x00
+        assert send_command.call_args_list[1].args[1][2] == 0x00
+        assert send_command.call_args_list[1].args[1][3] == 33 + 35
+
+    def test_171000au_pending_values_clear_on_matching_replies(self) -> None:
+        """Test matching SET and status replies clear pending write values."""
+        device = self._171000au_device()
+        invalid_ack = bytearray(self._171000au_ack(0x01, 31))
+        invalid_ack[10] = 0x02
+        device.process_message(bytes(invalid_ack))
+        device.process_message(bytes.fromhex(C3_171000AU_X01_REPLY))
+        device.process_message(bytes.fromhex(C3_171000AU_X02_REPLY))
+
+        with patch.object(device, "send_command") as send_command:
+            device.set_attribute(DeviceAttributes.dhw_target_temp, 33)
+        device.process_message(self._171000au_ack(0x01, 33))
+
+        with patch.object(device, "send_command") as send_command:
+            device.set_attribute(DeviceAttributes.dhw_target_temp, 32)
+        matching_status = bytearray.fromhex(C3_171000AU_X01_REPLY)
+        matching_status[12] = 0x01
+        matching_status[13] = 32 + 35
+        device.process_message(bytes(matching_status))
+
+        assert send_command.call_args.args[1][3] == 32 + 35
+
     def test_171000au_set_ack_updates_mode_and_target(self) -> None:
         """Test the SET reply applies only modeValue and tsValue."""
         device = self._171000au_device()

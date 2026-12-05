@@ -4,6 +4,7 @@ import json
 import logging
 from enum import StrEnum
 from math import isfinite
+from threading import RLock
 from typing import Any, ClassVar, Unpack
 
 from midealan.const import DeviceType
@@ -463,6 +464,9 @@ class MideaC3Device(MideaDevice):
         self._171000au_status: bytes | None = None
         self._171000au_run_para: bytes | None = None
         self._171000au_last_on_mode = C3171000AUMode.HEAT
+        self._171000au_pending_mode: int | None = None
+        self._171000au_pending_target: int | None = None
+        self._171000au_pending_lock = RLock()
         if self._short_protocol:
             self._default_temperature_step = 1.0
             self._temperature_step = 1.0
@@ -527,6 +531,9 @@ class MideaC3Device(MideaDevice):
         self._tbt1_probe_enabled = None
         self._tbt2_probe_enabled = None
         self._feature_query_index = 0
+        with self._171000au_pending_lock:
+            self._171000au_pending_mode = None
+            self._171000au_pending_target = None
 
     def build_send(self, cmd: MessageRequest, query: bool = False) -> None:
         """Serialize and send, preserving raw short-protocol commands."""
@@ -560,21 +567,35 @@ class MideaC3Device(MideaDevice):
         ):
             return
         if message.message_type == MessageType.set:
+            if message.body_type != ListTypes.X01:
+                return
+            mode = message.body[C3_171000AU_SET_MODE]
+            target = message.body[C3_171000AU_SET_TS]
+            self._remember_171000au_mode(mode)
+            with self._171000au_pending_lock:
+                if self._171000au_pending_mode == mode:
+                    self._171000au_pending_mode = None
+                if self._171000au_pending_target == target:
+                    self._171000au_pending_target = None
             # A SET reply uses the control layout; only modeValue and tsValue
             # share offsets with the 0x01 status, so fold just those into the
             # cached status so the next write does not resend stale values.
-            if message.body_type == ListTypes.X01 and self._171000au_status:
+            if self._171000au_status:
                 status = bytearray(self._171000au_status)
-                status[C3_171000AU_X01_MODE] = message.body[C3_171000AU_SET_MODE]
-                status[C3_171000AU_X01_TS] = message.body[C3_171000AU_SET_TS]
+                status[C3_171000AU_X01_MODE] = mode
+                status[C3_171000AU_X01_TS] = target
                 self._171000au_status = bytes(status)
-                self._remember_171000au_mode(message.body[C3_171000AU_SET_MODE])
             return
         if message.message_type not in (MessageType.query, MessageType.notify1):
             return
         if message.body_type == ListTypes.X01:
             self._171000au_status = bytes(message.body)
             self._remember_171000au_mode(message.body[C3_171000AU_X01_MODE])
+            with self._171000au_pending_lock:
+                if self._171000au_pending_mode == message.body[C3_171000AU_X01_MODE]:
+                    self._171000au_pending_mode = None
+                if self._171000au_pending_target == message.body[C3_171000AU_X01_TS]:
+                    self._171000au_pending_target = None
         elif message.body_type == ListTypes.X02:
             self._171000au_run_para = bytes(message.body)
 
@@ -594,21 +615,37 @@ class MideaC3Device(MideaDevice):
             )
             return
         status = self._171000au_status
-        mode = status[C3_171000AU_X01_MODE]
-        target = status[C3_171000AU_X01_TS] - C3_171000AU_TEMP_OFFSET
-        if attr == DeviceAttributes.dhw_power:
-            mode = self._171000au_last_on_mode if value else C3171000AUMode.OFF
-        else:
-            low = status[C3_171000AU_X01_T5S_MIN] - C3_171000AU_TEMP_OFFSET
-            high = status[C3_171000AU_X01_T5S_MAX] - C3_171000AU_TEMP_OFFSET
-            target = min(max(round(float(value)), low), high)
-        body = build_171000au_set_body(status, self._171000au_run_para, mode, target)
-        _LOGGER.debug(
-            "[%s] Sending 171000AU SET: %s",
-            self.device_id,
-            body.hex(),
-        )
-        self.send_command(MessageType.set, body)
+        with self._171000au_pending_lock:
+            mode = (
+                self._171000au_pending_mode
+                if self._171000au_pending_mode is not None
+                else status[C3_171000AU_X01_MODE]
+            )
+            target = (
+                self._171000au_pending_target
+                if self._171000au_pending_target is not None
+                else status[C3_171000AU_X01_TS]
+            ) - C3_171000AU_TEMP_OFFSET
+            if attr == DeviceAttributes.dhw_power:
+                mode = self._171000au_last_on_mode if value else C3171000AUMode.OFF
+            else:
+                low = status[C3_171000AU_X01_T5S_MIN] - C3_171000AU_TEMP_OFFSET
+                high = status[C3_171000AU_X01_T5S_MAX] - C3_171000AU_TEMP_OFFSET
+                target = min(max(round(float(value)), low), high)
+            body = build_171000au_set_body(
+                status,
+                self._171000au_run_para,
+                mode,
+                target,
+            )
+            self._171000au_pending_mode = int(mode)
+            self._171000au_pending_target = target + C3_171000AU_TEMP_OFFSET
+            _LOGGER.debug(
+                "[%s] Sending 171000AU SET: %s",
+                self.device_id,
+                body.hex(),
+            )
+            self.send_command(MessageType.set, body)
 
     def _send_short_set(
         self,

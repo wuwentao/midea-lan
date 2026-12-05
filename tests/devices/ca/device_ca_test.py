@@ -497,6 +497,14 @@ class TestMideaCADevice:
         assert both_closed[DeviceAttributes.refrigerator_door.value] is False
         assert both_closed[DeviceAttributes.freezer_door.value] is False
 
+        short_notification = device.process_message(
+            _build_message(MessageType.notify1, bytearray([0x02])),
+        )
+        assert DeviceAttributes.refrigerator_door.value not in short_notification
+        assert DeviceAttributes.freezer_door.value not in short_notification
+        assert device.attributes[DeviceAttributes.refrigerator_door] is False
+        assert device.attributes[DeviceAttributes.freezer_door] is False
+
     def test_other_ca_models_do_not_map_x02_door_flags(self) -> None:
         """Keep the X02 mapping limited to the physically verified model."""
         body = _general_body(25)

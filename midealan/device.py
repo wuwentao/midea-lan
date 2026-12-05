@@ -567,6 +567,9 @@ class MideaDevice:
         except SocketException:  # refresh_status exception
             _LOGGER.debug("[%s] Connect socket exception", self._device_id)
         except NoSupportedProtocol:  # refresh_status exception
+            # A power-save sleeper returns from refresh_status without raising
+            # (see _power_save_silence_expected), so only a genuine missing
+            # protocol reaches here.
             _LOGGER.warning("[%s] No supported query protocol", self._device_id)
         except Exception as e:
             _LOGGER.exception(
@@ -1195,13 +1198,14 @@ class MideaDevice:
                     self._buffer = b""
                     self.build_send(cmd, query=True)
                     continue
-                # The reply timed out on every attempt: only now is the
-                # command recorded as unsupported, unless the device-specific
-                # hook wants to retry it after a cooldown.
+                # The reply timed out on every attempt. Record the command as
+                # unsupported, unless a subclass defers it for a later retry or is
+                # an expected power-save sleeper (issue #307): blacklisting would
+                # SKIP it forever and never re-probe a woken device.
                 self._buffer = b""
                 if self._should_defer_query(cmd):
                     self._defer_query(cmd)
-                else:
+                elif not self._power_save_silence_expected():
                     self._unsupported_protocol.append(cmd.__class__.__name__)
                 _LOGGER.debug(
                     "[%s] Does not supports the protocol %s, cmd %s, ignored",
@@ -1490,24 +1494,56 @@ class MideaDevice:
                         error_count = 0
                         timeout_count = 0
                         continue
-                if self._cloud_only:
-                    # Over the cloud this is routinely transient: the lazy login
-                    # may not have completed yet, or the cloud briefly returned
-                    # no synchronous answer. _cloud_probe_protocol retries with
-                    # backoff, so log it quietly (and tagged) instead of asking
-                    # the user to report a bug the way the LAN path does.
-                    _LOGGER.debug(
-                        "[%s][cloud] no reply to %s yet; will retry",
-                        self._device_id,
-                        cmds,
-                    )
-                else:
-                    _LOGGER.warning(
-                        "[%s] all the query cmds failed %s, please report bug",
-                        self._device_id,
-                        cmds,
-                    )
+                # Nothing answered. A genuine standby times out on every real
+                # query; an ERROR/invalid reply is a fault counted in error_count
+                # but not timeout_count (issue #307).
+                all_timed_out = timeout_count == len(real_cmds)
+                self._log_all_queries_failed(cmds, all_timed_out=all_timed_out)
+                # Standby is only meaningful on a live LAN socket we can hold open;
+                # without one (cloud-only, or a socketless cloud fallback) a None
+                # reply is not proof of reachability (issue #307).
+                live_lan_session = self._reader is not None and self._writer is not None
+                if (
+                    all_timed_out
+                    and live_lan_session
+                    and self._power_save_silence_expected()
+                ):
+                    # Power-save standby (issue #307): the appliance keeps TCP +
+                    # auth up but answers no query while asleep. Return without
+                    # raising so connect() reports success and keeps the socket,
+                    # and the periodic refresh keeps probing; heartbeats hold the
+                    # read loop open and the first reply after wake recovers status.
+                    return
                 raise NoSupportedProtocol
+
+    def _log_all_queries_failed(self, cmds: list, *, all_timed_out: bool) -> None:
+        """Log why every query went unanswered before raising NoSupportedProtocol.
+
+        A cloud probe, or a power-save appliance silent on every query after a
+        timeout (issue #307), is an expected transient silence logged quietly; an
+        ERROR/invalid reply is a reportable fault.
+        """
+        if self._cloud_only:
+            # Transient over the cloud (lazy login not done / no sync answer);
+            # _cloud_probe_protocol retries, so log quietly, not as a bug.
+            _LOGGER.debug(
+                "[%s][cloud] no reply to %s yet; will retry",
+                self._device_id,
+                cmds,
+            )
+        elif all_timed_out and self._power_save_silence_expected():
+            # Expected standby, not a missing protocol (issue #307); see the hook.
+            _LOGGER.debug(
+                "[%s] no query answered; appliance appears to be in "
+                "power-save/standby, will retry",
+                self._device_id,
+            )
+        else:
+            _LOGGER.warning(
+                "[%s] all the query cmds failed %s, please report bug",
+                self._device_id,
+                cmds,
+            )
 
     def pre_process_message(self, msg: bytearray) -> bool:
         """Pre process message."""
@@ -1772,6 +1808,23 @@ class MideaDevice:
 
     def _defer_query(self, _cmd: MessageRequest) -> None:
         """Record a device-specific deferred query after a repeated timeout."""
+
+    def _power_save_silence_expected(self) -> bool:
+        """Return whether all-probe silence is an expected standby state.
+
+        Default False treats an all-probe timeout as a missing protocol: the
+        queries are blacklisted, NoSupportedProtocol is raised and logged as a
+        fault, and the connect loop tears the socket down and reconnects.
+
+        A subclass whose appliance keeps TCP + auth up but answers no query while
+        asleep overrides this to True (issue #307). The silence is then a
+        reachable standby: timed-out queries are not blacklisted (so the periodic
+        refresh keeps probing), NoSupportedProtocol is not raised (so connect()
+        reports success and the socket stays open and available), and the silence
+        is logged quietly. The device's own heartbeats keep the read loop alive;
+        status recovers on the first reply after it wakes.
+        """
+        return False
 
     def build_query_fallback(self) -> list:
         """Build an alternative query family to probe before giving up.

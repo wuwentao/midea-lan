@@ -125,6 +125,16 @@ class MideaX9BDevice(MideaDevice):
             queries.append(MessageQueryCameraOta(self._message_protocol_version))
         return queries
 
+    def _power_save_silence_expected(self) -> bool:
+        """0x9B keeps TCP + auth up but answers no query in power-save (issue #307).
+
+        That silence is expected standby, not a missing protocol. Stay connected
+        and available with the queries still armed, and recover on the first
+        refresh after the oven is woken (cloud/panel), instead of churning
+        through close + reconnect.
+        """
+        return True
+
     def process_message(self, msg: bytes) -> dict[str, Any]:
         """Midea 0x9B device process message."""
         message = MessageX9BResponse(

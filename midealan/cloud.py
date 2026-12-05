@@ -29,6 +29,8 @@ from .security import (
 from .tls import CertBundle, build_csr, generate_ec_keypair
 
 SN8_MIN_SERIAL_LENGTH = 17
+PRIMARY_UDP_ID_METHODS = (1, 2)
+UDP_ID_METHODS = (*PRIMARY_UDP_ID_METHODS, 0)
 
 
 def _normalize_model_number(value: object) -> int | str:
@@ -505,7 +507,7 @@ class MideaCloud:
     async def get_cloud_keys(self, appliance_id: int) -> dict[int, dict[str, Any]]:
         """Get keys for device."""
         result = {}
-        for method in [1, 2]:
+        for method in UDP_ID_METHODS:
             udp_id = self._security.get_udp_id(appliance_id, method)
             data = self._make_general_data()
             # The MSmartHome ("SmartHome") cloud rejects getToken with
@@ -702,6 +704,22 @@ class MideaCloud:
         ):
             return cast("dict", response[device_id])
         return None
+
+    async def get_account_device_info(
+        self,
+        device_id: int,
+    ) -> dict[str, Any] | None:
+        """Get an account-owned device, distinguishing lookup failure.
+
+        Returns ``None`` only after a successful appliance-list request proves
+        the device is absent. A failed request raises ``CloudError`` so callers
+        do not misreport a transient cloud failure as missing account binding.
+        """
+        appliances = await self.list_appliances(home_id=None)
+        if appliances is None:
+            msg = "Unable to verify appliance ownership"
+            raise CloudError(msg)
+        return appliances.get(int(device_id))
 
     def set_access_token(self, access_token: str) -> None:
         """Use an externally obtained access token instead of logging in."""
@@ -996,13 +1014,13 @@ class MeijuCloud(MideaCloud):
         string the v1 endpoint accepted makes it answer `1002 none parameter is
         found`.
 
-        Falls back to the inherited v1 implementation when v2 yields nothing, so
-        this stays a no-op for clouds or accounts the old endpoint still serves.
+        Falls back to the inherited v1 implementation when v2 yields no primary
+        method, merging a method 0 result so v1 methods 1 and 2 remain available.
         """
         homes = await self.list_home()
         result: dict[int, dict[str, Any]] = {}
         for home_id in homes or {}:
-            for method in [1, 2]:
+            for method in UDP_ID_METHODS:
                 udp_id = self._security.get_udp_id(appliance_id, method)
                 data = self._make_general_data()
                 data.update(
@@ -1020,13 +1038,14 @@ class MeijuCloud(MideaCloud):
                     result[method] = keys
             if result:
                 break
-        if not result:
+        if not any(method in result for method in PRIMARY_UDP_ID_METHODS):
             _LOGGER.debug(
-                "v2 getToken returned no keys for appliance_id %s, "
+                "v2 getToken returned no primary keys for appliance_id %s, "
                 "falling back to the v1 endpoint",
                 appliance_id,
             )
-            return await super().get_cloud_keys(appliance_id)
+            fallback = await super().get_cloud_keys(appliance_id)
+            return fallback | result
         return result
 
     async def list_appliances(
@@ -1138,6 +1157,24 @@ class MeijuCloud(MideaCloud):
             if model is None or len(model) == 0:
                 device_info["model"] = device_info["sn8"]
             return device_info
+        return None
+
+    async def get_account_device_info(
+        self,
+        device_id: int,
+    ) -> dict[str, Any] | None:
+        """Get an account-owned Meiju device across all homes."""
+        homes = await self.list_home()
+        if homes is None:
+            msg = "Unable to verify appliance ownership"
+            raise CloudError(msg)
+        for home_id in homes:
+            appliances = await self.list_appliances(home_id=str(home_id))
+            if appliances is None:
+                msg = "Unable to verify appliance ownership"
+                raise CloudError(msg)
+            if device_info := appliances.get(int(device_id)):
+                return device_info
         return None
 
     async def download_lua(
@@ -1850,8 +1887,9 @@ class TSmartLifeCloud(SmartHomeCloud):
         docstring already states any v1/v2 variant is acceptable, so this
         tries v2 first (matching the native `{"applianceCodes": [`
         list-form template found in the app's protection SDK) and falls
-        back to the inherited v1 implementation when v2 yields nothing --
-        the same safety-net shape as MeijuCloud.get_cloud_keys(), minus
+        back to the inherited v1 implementation when v2 yields no primary method,
+        merging any method 0 result -- the same safety-net shape as
+        MeijuCloud.get_cloud_keys(), minus
         the `homegroupId` field: TSmartLife's real list-home endpoint is
         unconfirmed (SmartHomeCloud never overrides the inherited
         MideaCloud.list_home() static placeholder), so sending a
@@ -1863,7 +1901,7 @@ class TSmartLifeCloud(SmartHomeCloud):
         answer v2, not something the live verification itself exercised.)
         """
         result: dict[int, dict[str, Any]] = {}
-        for method in [1, 2]:
+        for method in UDP_ID_METHODS:
             udp_id = self._security.get_udp_id(appliance_id, method)
             data = self._make_general_data()
             data.update({"udpid": udp_id, "applianceCodes": [str(appliance_id)]})
@@ -1876,13 +1914,14 @@ class TSmartLifeCloud(SmartHomeCloud):
                 response = None
             if keys := _parse_token_list(response, udp_id):
                 result[method] = keys
-        if not result:
+        if not any(method in result for method in PRIMARY_UDP_ID_METHODS):
             _LOGGER.debug(
-                "v2 getToken returned no keys for appliance_id %s, "
+                "v2 getToken returned no primary keys for appliance_id %s, "
                 "falling back to the v1 endpoint",
                 appliance_id,
             )
-            return await super().get_cloud_keys(appliance_id)
+            fallback = await super().get_cloud_keys(appliance_id)
+            return fallback | result
         return result
 
 

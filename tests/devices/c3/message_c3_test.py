@@ -1717,8 +1717,8 @@ class TestC3UnitParaSignedTemperatures:
     @pytest.mark.parametrize(
         ("message_type", "body_type", "offsets"),
         [
-            (MessageType.query, ListTypes.X10, (7, 8, 47, 52)),
-            (MessageType.notify1, ListTypes.X05, (3, 4, 21, 23)),
+            (MessageType.query, ListTypes.X10, (7, 8, 47, 52, 36)),
+            (MessageType.notify1, ListTypes.X05, (3, 4, 21, 23, 13)),
         ],
         ids=["x10-query", "x05-notify"],
     )
@@ -1734,24 +1734,25 @@ class TestC3UnitParaSignedTemperatures:
             (0xFF, -1),
         ],
     )
-    def test_protocol_signed_fields_including_tf(
+    def test_protocol_signed_fields_including_tf_and_t2(
         self,
         message_type: MessageType,
         body_type: ListTypes,
-        offsets: tuple[int, int, int, int],
+        offsets: tuple[int, int, int, int, int],
         raw: int,
         expected: int,
     ) -> None:
-        """Decode T3/T4/TH/TF as signed 8-bit temperatures."""
+        """Decode T2/T3/T4/TH/TF as signed 8-bit temperatures."""
         header = bytearray(self.HEADER)
         header[-1] = message_type
         body = bytearray(96)
         body[0] = body_type
-        temp_t3, temp_t4, temp_th, temp_tf = offsets
+        temp_t3, temp_t4, temp_th, temp_tf, temp_t2 = offsets
         body[temp_t3] = raw
         body[temp_t4] = raw
         body[temp_th] = raw
         body[temp_tf] = raw
+        body[temp_t2] = raw
 
         response = MessageC3Response(bytes(header + body))
 
@@ -1759,6 +1760,7 @@ class TestC3UnitParaSignedTemperatures:
         assert response.temp_t4 == expected
         assert response.temp_th == expected
         assert response.temp_tf == expected
+        assert response.temp_t2 == expected
 
 
 class TestC3ProbeSentinels:

@@ -735,9 +735,9 @@ def _temp_or_none(raw: int) -> int | None:
 
 def _signed_temperature(raw: int) -> int:
     """Decode a signed 8-bit C3 X10/X05 sensor temperature in degC."""
-    # The 171H120F Lua signed-byte list omits tempTf, but hardware observations
-    # show sub-zero TF readings encoded as two's-complement bytes. Apply the
-    # same conversion to TF in both legacy X10 and X05 messages.
+    # The 171H120F Lua signed-byte list omits tempTf and tempT2, but hardware
+    # observations show sub-zero TF and T2 readings encoded as two's-complement
+    # bytes. Apply the same conversion to both in legacy X10 and X05 messages.
     return raw - 256 if raw > TEMP_NEG_VALUE else raw
 
 
@@ -1852,7 +1852,7 @@ class C3UnitParaBody(MessageBody):
         self.edge_version_type = bool(run_state & 0x80)
         self.temp_t1 = body[data_offset + 33]
         self.temp_tw2 = _temp_or_none(body[data_offset + 34])
-        self.temp_t2 = body[data_offset + 35]
+        self.temp_t2 = _signed_temperature(body[data_offset + 35])
         self.temp_t2b = body[data_offset + 36]
         self.temp_t5 = body[data_offset + 37]
         self.temp_ta = _temp_or_none(body[data_offset + 38])
@@ -1996,7 +1996,7 @@ class C3UnitParaUpBody(MessageBody):
         self.odu_voltage = body[data_offset + 8] * 256 + body[data_offset + 9]
         self.temp_t1 = body[data_offset + 10]
         self.temp_tw2 = _temp_or_none(body[data_offset + 11])
-        self.temp_t2 = body[data_offset + 12]
+        self.temp_t2 = _signed_temperature(body[data_offset + 12])
         self.temp_t2b = body[data_offset + 13]
         self.temp_t5 = body[data_offset + 14]
         self.temp_ta = _temp_or_none(body[data_offset + 15])

@@ -213,7 +213,7 @@ class TestMideaC3Device:
             MessageQuery171000AURunPara,
             MessageQueryDiagnostic,
         ]
-        assert queries[1].serialize()[10:-1] == bytes([0x02, 0x01])
+        assert queries[1].serialize()[10:-1] == bytes([0x02])
         assert device.temperature_step == 1.0
 
     def test_171000au_51_byte_status_and_run_para(self) -> None:
@@ -241,6 +241,7 @@ class TestMideaC3Device:
         assert status["zone1_power"] is False
         assert status["compressor_on"] is True
         assert status["error_code"] == 0
+        assert status["total_energy_consumption"] == 137.91
         assert run_para["tank_actual_temperature"] == 26.0
         assert run_para["temp_tw_out"] == 28.0
         assert run_para["outdoor_temperature"] == 21.0

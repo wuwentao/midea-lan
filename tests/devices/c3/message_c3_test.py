@@ -3805,7 +3805,7 @@ class TestC3171000AUMessages:
         assert response.ibh2_on is True
         assert response.status_ibh is True
         assert response.disinfect_run is True
-        assert response.total_energy_consumption == 0x0102
+        assert response.total_energy_consumption == 2.58
         assert response.comp_total_run_time == 0x10
         assert response.pump_o_running is True
         assert response.pump_s_running is True

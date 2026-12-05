@@ -756,8 +756,10 @@ C3_171000AU_PUMP_S_MASK = 0x02
 C3_171000AU_X02_T4 = 22  # t4Temp (outdoor ambient)
 C3_171000AU_X02_TWIN = 25  # twinTemp (water inlet)
 C3_171000AU_X02_TWOUT = 26  # twoutTemp (water outlet)
-# Every 0x01..0x0D query carries a trailing 0x01 byte (jsonToData query path).
-C3_171000AU_QUERY_FLAG = 0x01
+# totalKwh is a raw counter in 0.01 kWh steps: on a live unit it rose by 60
+# over 21 minutes of ~1.7 kW compressor running, and the total matches
+# compTotalRunTim hours at a plausible average draw.
+C3_171000AU_KWH_FACTOR = 0.01
 
 
 class C3171000AUMode(IntEnum):
@@ -1207,17 +1209,14 @@ class MessageQueryDiagnostic(MessageQuery):
 class MessageQuery171000AURunPara(MessageQuery):
     """171000AU 0x02 run-parameter query (water and ambient temperatures).
 
-    T_0000_C3_171000AU_2024010201.lua jsonToData builds every query as
-    ``[query_type, 0x01]``.
+    The Lua jsonToData appends a 0x01 byte to every query, but a real
+    171000AU unit ignores ``[0x02, 0x01]`` over LAN and only answers the bare
+    ``[0x02]`` form, the same shape the working bare 0x01 query uses.
     """
 
     def __init__(self, protocol_version: int) -> None:
         """Initialize 171000AU run-parameter query."""
         super().__init__(protocol_version, ListTypes.X02)
-
-    @property
-    def _body(self) -> bytearray:
-        return bytearray([C3_171000AU_QUERY_FLAG])
 
 
 class MessageQueryHMIPara(MessageQuery):
@@ -1514,10 +1513,11 @@ class C3171000AUBasicBody(MessageBody):
         self.ibh2_on = bool(status & C3_171000AU_IBH2_STA_MASK)
         self.status_ibh = self.ibh1_on or self.ibh2_on
         self.disinfect_run = bool(status & C3_171000AU_STERILIZE_STA_MASK)
-        self.total_energy_consumption = int.from_bytes(
+        raw_kwh = int.from_bytes(
             body[C3_171000AU_X01_TOTAL_KWH : C3_171000AU_X01_TOTAL_KWH + 2],
             "big",
         )
+        self.total_energy_consumption = round(raw_kwh * C3_171000AU_KWH_FACTOR, 2)
         self.comp_total_run_time = int.from_bytes(
             body[C3_171000AU_X01_COMP_TOTAL_RUN : C3_171000AU_X01_COMP_TOTAL_RUN + 2],
             "big",

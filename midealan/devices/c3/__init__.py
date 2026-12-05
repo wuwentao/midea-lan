@@ -4,6 +4,7 @@ import json
 import logging
 from enum import StrEnum
 from math import isfinite
+from threading import RLock
 from typing import Any, ClassVar, Unpack
 
 from midealan.const import DeviceType
@@ -11,6 +12,15 @@ from midealan.device import MideaDevice, MideaDeviceInitKwargs
 from midealan.message import ListTypes, MessageQuestCustom, MessageRequest, MessageType
 
 from .message import (
+    C3_171000AU_BODY_LENGTH,
+    C3_171000AU_MODEL,
+    C3_171000AU_SET_MODE,
+    C3_171000AU_SET_TS,
+    C3_171000AU_TEMP_OFFSET,
+    C3_171000AU_X01_MODE,
+    C3_171000AU_X01_T5S_MAX,
+    C3_171000AU_X01_T5S_MIN,
+    C3_171000AU_X01_TS,
     C3_SHORT_DHW_POWER_MASK,
     C3_SHORT_SETPOINT_BIAS,
     C3_SHORT_TBH_MASK,
@@ -27,10 +37,12 @@ from .message import (
     BasicTag,
     C3DeviceMode,
     C3SilentLevel,
+    C3171000AUMode,
     FeatureSetting,
     MessageC3Response,
     MessageQuery2F12,
     MessageQuery2010,
+    MessageQuery171000AURunPara,
     MessageQueryBasic,
     MessageQueryDiagnostic,
     MessageQueryDisinfect,
@@ -43,6 +55,7 @@ from .message import (
     MessageSetECO,
     MessageSetSettings,
     MessageSetSilent,
+    build_171000au_set_body,
     decode_table,
     query_table,
 )
@@ -446,6 +459,14 @@ class MideaC3Device(MideaDevice):
             ):
                 self._attributes[attr] = [None, None]
         self._last_short_x01_body: bytes | None = None
+        # Latest 51-byte 171000AU 0x01 status and 0x02 run-parameter bodies;
+        # a SET echoes their settings, so writes wait until both are known.
+        self._171000au_status: bytes | None = None
+        self._171000au_run_para: bytes | None = None
+        self._171000au_last_on_mode = C3171000AUMode.HEAT
+        self._171000au_pending_mode: int | None = None
+        self._171000au_pending_target: int | None = None
+        self._171000au_pending_lock = RLock()
         if self._short_protocol:
             self._default_temperature_step = 1.0
             self._temperature_step = 1.0
@@ -481,6 +502,17 @@ class MideaC3Device(MideaDevice):
                     for table in ENERGY_TABLES
                 ),
             ]
+        if str(self.model) == C3_171000AU_MODEL:
+            # T_0000_C3_171000AU_2024010201.lua defines 0x05/0x07/0x09 as weekly
+            # timer queries and has no 0x10, so the generic silence/ECO/disinfect/
+            # unit-parameter queries would decode timer tables as feature flags.
+            # Its 0x0D is "run parameters 2" (BYTE_RUNPARA2_SUBCMD), not the
+            # short-firmware diagnostic layout C3DiagnosticBody decodes, so it is
+            # not polled either. Poll basic status and run parameters only.
+            return [
+                MessageQueryBasic(self._message_protocol_version),
+                MessageQuery171000AURunPara(self._message_protocol_version),
+            ]
         queries: list[MessageRequest] = [
             MessageQueryBasic(self._message_protocol_version),
             MessageQueryDisinfect(self._message_protocol_version),
@@ -499,6 +531,9 @@ class MideaC3Device(MideaDevice):
         self._tbt1_probe_enabled = None
         self._tbt2_probe_enabled = None
         self._feature_query_index = 0
+        with self._171000au_pending_lock:
+            self._171000au_pending_mode = None
+            self._171000au_pending_target = None
 
     def build_send(self, cmd: MessageRequest, query: bool = False) -> None:
         """Serialize and send, preserving raw short-protocol commands."""
@@ -518,6 +553,99 @@ class MideaC3Device(MideaDevice):
             and len(message.body) == C3_SHORT_X01_BODY_LENGTH
         ):
             self._last_short_x01_body = bytes(message.body)
+
+    def _remember_171000au_mode(self, mode: int) -> None:
+        """Track the last active (non-off) mode so power-on can restore it."""
+        if mode != C3171000AUMode.OFF and mode in C3171000AUMode:
+            self._171000au_last_on_mode = C3171000AUMode(mode)
+
+    def _cache_171000au_bodies(self, message: MessageC3Response) -> None:
+        """Remember the 51-byte 171000AU status/run-parameter bodies."""
+        if (
+            str(self.model) != C3_171000AU_MODEL
+            or len(message.body) != C3_171000AU_BODY_LENGTH
+        ):
+            return
+        if message.message_type == MessageType.set:
+            if message.body_type != ListTypes.X01:
+                return
+            mode = message.body[C3_171000AU_SET_MODE]
+            target = message.body[C3_171000AU_SET_TS]
+            self._remember_171000au_mode(mode)
+            with self._171000au_pending_lock:
+                if self._171000au_pending_mode == mode:
+                    self._171000au_pending_mode = None
+                if self._171000au_pending_target == target:
+                    self._171000au_pending_target = None
+            # A SET reply uses the control layout; only modeValue and tsValue
+            # share offsets with the 0x01 status, so fold just those into the
+            # cached status so the next write does not resend stale values.
+            if self._171000au_status:
+                status = bytearray(self._171000au_status)
+                status[C3_171000AU_X01_MODE] = mode
+                status[C3_171000AU_X01_TS] = target
+                self._171000au_status = bytes(status)
+            return
+        if message.message_type not in (MessageType.query, MessageType.notify1):
+            return
+        if message.body_type == ListTypes.X01:
+            self._171000au_status = bytes(message.body)
+            self._remember_171000au_mode(message.body[C3_171000AU_X01_MODE])
+            with self._171000au_pending_lock:
+                if self._171000au_pending_mode == message.body[C3_171000AU_X01_MODE]:
+                    self._171000au_pending_mode = None
+                if self._171000au_pending_target == message.body[C3_171000AU_X01_TS]:
+                    self._171000au_pending_target = None
+        elif message.body_type == ListTypes.X02:
+            self._171000au_run_para = bytes(message.body)
+
+    def _send_171000au_set(
+        self,
+        attr: DeviceAttributes,
+        value: bool | float | str,
+    ) -> None:
+        """Send a 171000AU SET for water heater power or target temperature."""
+        if attr not in (DeviceAttributes.dhw_power, DeviceAttributes.dhw_target_temp):
+            return
+        if self._171000au_status is None or self._171000au_run_para is None:
+            _LOGGER.warning(
+                "[%s] 171000AU SET skipped until status and run parameters "
+                "have both been read",
+                self.device_id,
+            )
+            return
+        status = self._171000au_status
+        with self._171000au_pending_lock:
+            mode = (
+                self._171000au_pending_mode
+                if self._171000au_pending_mode is not None
+                else status[C3_171000AU_X01_MODE]
+            )
+            target = (
+                self._171000au_pending_target
+                if self._171000au_pending_target is not None
+                else status[C3_171000AU_X01_TS]
+            ) - C3_171000AU_TEMP_OFFSET
+            if attr == DeviceAttributes.dhw_power:
+                mode = self._171000au_last_on_mode if value else C3171000AUMode.OFF
+            else:
+                low = status[C3_171000AU_X01_T5S_MIN] - C3_171000AU_TEMP_OFFSET
+                high = status[C3_171000AU_X01_T5S_MAX] - C3_171000AU_TEMP_OFFSET
+                target = min(max(round(float(value)), low), high)
+            body = build_171000au_set_body(
+                status,
+                self._171000au_run_para,
+                mode,
+                target,
+            )
+            self._171000au_pending_mode = int(mode)
+            self._171000au_pending_target = target + C3_171000AU_TEMP_OFFSET
+            _LOGGER.debug(
+                "[%s] Sending 171000AU SET: %s",
+                self.device_id,
+                body.hex(),
+            )
+            self.send_command(MessageType.set, body)
 
     def _send_short_set(
         self,
@@ -561,6 +689,7 @@ class MideaC3Device(MideaDevice):
         _LOGGER.debug("[%s] Received: %s", self.device_id, message)
         if self._short_protocol:
             self._cache_short_x01_body(message)
+            self._cache_171000au_bodies(message)
         if self._quintuple_protocol:
             self._merge_quintuple_status(message)
             self._parse_features(message)
@@ -916,7 +1045,13 @@ class MideaC3Device(MideaDevice):
             self._set_quintuple_attribute(attr, value)
             return
         if self._short_protocol:
-            if attr in DeviceAttributes:
+            if attr not in DeviceAttributes:
+                return
+            if self._171000au_status is not None:
+                # 51-byte 171000AU firmware: the short X01 mirror layout does
+                # not apply; use the Lua SET layout instead.
+                self._send_171000au_set(DeviceAttributes(attr), value)
+            else:
                 self._send_short_set(DeviceAttributes(attr), value)
             return
         message: (

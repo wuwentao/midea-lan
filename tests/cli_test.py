@@ -36,6 +36,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         self.cli = MideaCLI()
         self.namespace = Namespace(
             cloud_name="SmartHome",
+            country_code="TR",
             username="user",
             password="pass",
             host="192.168.0.1",
@@ -65,6 +66,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         assert isinstance(cloud, SmartHomeCloud)
         assert cloud._account == self.namespace.username
         assert cloud._password == self.namespace.password
+        assert cloud._country_code == self.namespace.country_code
         assert cloud._session == mock_session_instance
 
         # test default cloud
@@ -575,6 +577,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
                         "username": self.namespace.username,
                         "password": self.namespace.password,
                         "cloud_name": self.namespace.cloud_name,
+                        "country_code": self.namespace.country_code,
                     },
                 ),
             )
@@ -1266,7 +1269,13 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         with TemporaryDirectory() as tmpdir:
             config_file = Path(tmpdir) / "midea-lan.json"
             config_file.write_text(
-                json.dumps({"username": "configuser", "password": "configpass"}),
+                json.dumps(
+                    {
+                        "username": "configuser",
+                        "password": "configpass",
+                        "country_code": "TR",
+                    },
+                ),
                 encoding="utf-8",
             )
             exit_code: int | str | None = None
@@ -1290,6 +1299,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             assert namespace.username == "configuser"
             # password passed on command line: config value is not applied
             assert namespace.password == "argpass"
+            assert namespace.country_code == "TR"
             assert namespace.func.__name__ == "discover"
 
     def test_main_without_config_file(self) -> None:

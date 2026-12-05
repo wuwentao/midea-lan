@@ -387,6 +387,7 @@ class MideaCLI:
             "username": self.namespace.username,
             "password": self.namespace.password,
             "cloud_name": self.namespace.cloud_name,
+            "country_code": self.namespace.country_code,
         }
         json_data = json.dumps(data)
         file = get_config_file_path(not self.namespace.user)

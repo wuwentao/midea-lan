@@ -98,6 +98,7 @@ class MideaCLI:
             session=self.session,
             account=self.namespace.username,
             password=self.namespace.password,
+            country_code=getattr(self.namespace, "country_code", None),
         )
 
     async def _get_keys(self, device_id: int) -> dict[int, dict[str, Any]]:
@@ -938,6 +939,11 @@ def main() -> NoReturn:
         type=str,
         help=SUPPRESS,
         choices=SUPPORTED_CLOUDS.keys(),
+    )
+    common_parser.add_argument(
+        "--country-code",
+        type=str,
+        help="Set the two-letter country code for SmartHome cloud routing",
     )
 
     # Setup discover parser

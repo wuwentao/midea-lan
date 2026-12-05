@@ -1226,6 +1226,8 @@ class MeijuCloud(MideaCloud):
 class SmartHomeCloud(MideaCloud):
     """MSmart Home Cloud."""
 
+    _router_platform_id = "1"
+
     # Narrow the base ``CloudSecurity`` attribute so ``encrypt_account`` (used
     # by ``_re_route``) resolves; the constructor always builds this subclass.
     _security: MSmartCloudSecurity
@@ -1236,6 +1238,7 @@ class SmartHomeCloud(MideaCloud):
         session: ClientSession,
         account: str,
         password: str,
+        country_code: str | None = None,
     ) -> None:
         """Initialize MSmart Cloud."""
         cloud_data = cast("dict[str, Any]", SUPPORTED_CLOUDS[cloud_name])
@@ -1252,6 +1255,7 @@ class SmartHomeCloud(MideaCloud):
             password=password,
             api_url=cloud_data["api_url"],
         )
+        self._country_code = country_code.strip().upper() if country_code else None
         self._configured_api_url = self._api_url
         self._auth_base = base64.b64encode(
             f"{self._app_key}:{cloud_data['iot_key']}".encode(
@@ -1290,6 +1294,7 @@ class SmartHomeCloud(MideaCloud):
         # Always resolve from the configured host. ``login`` retains the last
         # region separately and uses it only as the final login-ID candidate.
         self._api_url = self._configured_api_url
+        routed = False
         # Resolve the account's regional server first. The default host can
         # only report a route for accounts it hosts, so an account homed on
         # another cluster must be looked up through the account router, which
@@ -1310,19 +1315,40 @@ class SmartHomeCloud(MideaCloud):
             )
         ) and (api_url := response.get("masUrl")):
             self._api_url = api_url
-            return
+            routed = True
+        else:
+            # Fall back to the legacy route endpoint for accounts the router
+            # does not resolve (preserves prior behavior).
+            data = self._make_general_data()
+            data.update({"userType": "0", "userName": f"{self._account}"})
+            if (
+                response := await self._api_request(
+                    endpoint="/v1/multicloud/platform/user/route",
+                    data=data,
+                )
+            ) and (api_url := response.get("masUrl")):
+                self._api_url = api_url
+                routed = True
 
-        # Fall back to the legacy route endpoint for accounts the router does
-        # not resolve (preserves prior behavior).
-        data = self._make_general_data()
-        data.update({"userType": "0", "userName": f"{self._account}"})
-        if (
-            response := await self._api_request(
-                endpoint="/v1/multicloud/platform/user/route",
-                data=data,
+        # Some country deployments are not indexed by the account router. If
+        # the caller supplied the account's country, use the official country
+        # router instead of guessing among unrelated production clusters.
+        if self._country_code and not routed:
+            self._api_url = self._configured_api_url
+            response = await self._api_request(
+                endpoint="/v1/unitcenter/router/country",
+                data={
+                    **self._make_general_data(),
+                    "countryCode": self._country_code,
+                    "platformId": self._router_platform_id,
+                },
             )
-        ) and (api_url := response.get("masUrl")):
-            self._api_url = api_url
+            if response and (api_url := response.get("masUrl")):
+                self._api_url = api_url
+                _LOGGER.debug(
+                    "Country router selected a MAS endpoint for country %s",
+                    self._country_code,
+                )
 
     async def login(self) -> bool:
         """Authenticate to MSmart Cloud."""
@@ -1817,12 +1843,15 @@ class TSmartLifeCloud(SmartHomeCloud):
     of attempting a doomed login with empty credentials.
     """
 
+    _router_platform_id = "2"
+
     def __init__(
         self,
         cloud_name: str,
         session: ClientSession,
         account: str,
         password: str,
+        country_code: str | None = None,
     ) -> None:
         """Initialize TSmartLife cloud."""
         cloud_data = cast("dict[str, Any]", SUPPORTED_CLOUDS[cloud_name])
@@ -1838,6 +1867,7 @@ class TSmartLifeCloud(SmartHomeCloud):
             session=session,
             account=account,
             password=password,
+            country_code=country_code,
         )
 
     async def get_cloud_keys(self, appliance_id: int) -> dict[int, dict[str, Any]]:
@@ -1977,6 +2007,7 @@ def get_midea_cloud(
     session: ClientSession,
     account: str,
     password: str,
+    country_code: str | None = None,
 ) -> MideaCloud:
     """Get Midea Cloud implementation."""
     if cloud_name not in SUPPORTED_CLOUDS:
@@ -1985,12 +2016,8 @@ def get_midea_cloud(
         )
 
     cloud_data = cast("dict[str, Any]", SUPPORTED_CLOUDS[cloud_name])
-    return cast(
-        "MideaCloud",
-        globals()[cloud_data["class_name"]](
-            cloud_name=cloud_name,
-            session=session,
-            account=account,
-            password=password,
-        ),
-    )
+    common_args = (cloud_name, session, account, password)
+    cloud_class = globals()[cloud_data["class_name"]]
+    if issubclass(cloud_class, SmartHomeCloud):
+        return cast("MideaCloud", cloud_class(*common_args, country_code))
+    return cast("MideaCloud", cloud_class(*common_args))

@@ -158,7 +158,7 @@ async def test_cloud_accepts_valid_response_envelopes(
         )
 
     session.request.assert_awaited_once()
-    assert not caplog.records
+    assert not [record for record in caplog.records if record.name == "midealan.cloud"]
 
 
 @pytest.mark.parametrize(

@@ -15,6 +15,8 @@ from midealan.devices.ac import (
     MideaACDevice,
 )
 from midealan.devices.ac.message import (
+    AIR_RECORD_POWER_OFF,
+    AIR_RECORD_POWER_ON,
     CapabilitiesAdditionalQuery,
     CapabilitiesQuery,
     CapabilityTag,
@@ -28,6 +30,7 @@ from midealan.devices.ac.message import (
     MessageSubProtocolSet,
     PowerFormats,
     PowerQuery,
+    PropertiesAirQuery,
     PropertiesCapsQuery,
     PropertiesCapsQuery1,
     PropertiesDefaultQuery,
@@ -41,6 +44,7 @@ from midealan.devices.ac.message import (
     SubProtocolQuery30,
     ToggleDisplay,
 )
+from midealan.exceptions import SocketException
 from midealan.message import (
     ListTypes,
     MessageBase,
@@ -133,6 +137,363 @@ class TestMideaACDevice:
         frame = header + body
         frame.append(MessageBase.checksum(frame[1:]))
         return bytes(frame)
+
+    @staticmethod
+    def _b5_capability_response(*tags: int) -> bytes:
+        """Build a B5 capability-query response advertising the given tags."""
+        body = bytearray([ListTypes.B5, len(tags)])
+        for tag in tags:
+            body += bytes([tag & 0xFF, tag >> 8, 0x01, 0x01])
+        body.append(0x00)
+        header = bytearray([0xAA, 0, 0xAC, 0, 0, 0, 0, 0, 1, 3])
+        header[1] = len(header) + len(body)
+        frame = header + body
+        frame.append(MessageBase.checksum(frame[1:]))
+        return bytes(frame)
+
+    def test_air_records_decode_from_a_live_notification(self) -> None:
+        """Decode purify/humidify switches and the shared blower speed."""
+        device = self._make_device("22019023", 44204)
+        status = device.process_message(
+            bytes.fromhex(
+                "aa34ac00000000000105"
+                "b5042700003202090150001e001e001d0033020a0250000058028a022a02"
+                "3502070150002d2d4639011730",
+            ),
+        )
+        assert status["humidify"] is False
+        assert status["purify"] is False
+        assert status["fresh_air_power"] is True
+        # 0x0233 (fresh_air) power byte is 0x02 -> on, so the shared speed is
+        # published; byte 1 == 0x50 (80) -> "high".
+        assert status["auxiliary_fan_mode"] == "high"
+        assert status["fresh_air_mode"] == "high"
+        # The raw records are cached verbatim for echo-on-set.
+        assert device._air_records[CapabilityTag.purify] == bytes.fromhex(
+            "0150001e001e001d00",
+        )
+        assert device._air_records[CapabilityTag.humidify] == bytes.fromhex(
+            "0150002d2d4639",
+        )
+
+    def test_air_set_preserves_reported_sensor_fields(self) -> None:
+        """Echo the device record and change only the power byte on a switch."""
+        device = self._make_device("22019023", 44204)
+        device.process_message(
+            bytes.fromhex(
+                "aa1aac00000000000105b5013202090228001e001e001c0001a21c",
+            ),
+        )
+        assert device.get_attribute("purify") is True
+        assert device.get_attribute("auxiliary_fan_mode") == "low"
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("purify", False)
+        message = send.call_args.args[0]
+        assert message.body[0] == ListTypes.B0
+        # Only the power byte flips 0x02 -> 0x01; speed and CO2/PM bytes stay.
+        # The packed purify record (tag 0x0232, len 9) is echoed verbatim
+        # except for that one byte.
+        assert bytes.fromhex("3202090128001e001e001c00") in bytes(message.body)
+
+    def test_shared_speed_write_targets_only_active_records(self) -> None:
+        """Rewrite the shared speed byte of every currently-on record."""
+        device = self._make_device("22019023", 44204)
+        device.process_message(
+            bytes.fromhex(
+                "aa34ac00000000000105"
+                "b5042700003202090150001e001e001d0033020a0250000058028a022a02"
+                "3502070150002d2d4639011730",
+            ),
+        )
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("auxiliary_fan_mode", "low")
+        message = send.call_args.args[0]
+        body = bytes(message.body)
+        # Only fresh_air (0x0233) reports power 0x02 (on); purify/humidify are
+        # 0x01 (off). So just the fresh_air record carries the new shared speed
+        # 0x28 (40 -> "low"), and its sensor bytes are preserved.
+        assert bytes.fromhex("33020a0228000058028a022a02") in body
+        # The inactive records are not rewritten/sent.
+        assert bytes.fromhex("320209") not in body
+        assert bytes.fromhex("350207") not in body
+
+    def test_shared_speed_write_noop_when_all_air_off(self) -> None:
+        """Send nothing when no air function is active to carry the speed."""
+        device = self._make_device("22019023", 44204)
+        device.process_message(
+            bytes.fromhex(
+                "aa34ac00000000000103b103320200090164001e001e001f00"
+                "3302000a0164000058028a023602350200070164002d2d463900bb00",
+            ),
+        )
+        # Every record reports power 0x02 (B1 fresh_air encoding) but the
+        # purify/humidify records use 0x01=off; shared-speed with no active
+        # record sends nothing.
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("auxiliary_fan_mode", "medium")
+        send.assert_not_called()
+
+    def test_air_capability_enabled_by_b5_advertisement(self) -> None:
+        """Enable the air options on any model that advertises them in B5.
+
+        This is the default capability-driven path, kept for generality: a model
+        that is not force-enabled in AC_MODEL_CAPABILITIES still gains the
+        controls if its B5 reply advertises the flags. The three air attributes
+        are always declared regardless.
+        """
+        device = self._make_device("test_model", 1)
+        assert "humidify" in device.attributes
+        assert "purify" in device.attributes
+        assert "auxiliary_fan_mode" in device.attributes
+        # An ungated model with no advertisement offers no shared-blower options.
+        assert device.auxiliary_fan_modes == []
+        device.process_message(
+            self._b5_capability_response(
+                CapabilityTag.purify,
+                CapabilityTag.fresh_air_1,
+                CapabilityTag.humidify,
+            ),
+        )
+        assert device.capabilities.get("purify")
+        assert device.capabilities.get("humidify")
+        assert device.auxiliary_fan_modes == ["low", "medium", "high", "full"]
+
+    def test_air_capabilities_seeded_for_colmo_model(self) -> None:
+        """Force-enable the air flags for the verified model without any B5.
+
+        The COLMO hardware (22019023 / 44204) never advertises these flags, so
+        the model gate seeds them at init and the controls become usable.
+        """
+        device = self._make_device("22019023", 44204)
+        assert device.capabilities.get("purify")
+        assert device.capabilities.get("fresh_air_1")
+        assert device.capabilities.get("humidify")
+        assert device.auxiliary_fan_modes == ["low", "medium", "high", "full"]
+
+    def test_air_isolated_query_appended_for_colmo(self) -> None:
+        """Append the isolated air query only for the gated model."""
+        device = self._make_device("22019023", 44204)
+        queries = device.build_query()
+        air_queries = [q for q in queries if isinstance(q, PropertiesAirQuery)]
+        assert len(air_queries) == 1
+        assert air_queries[0].properties == (
+            int(CapabilityTag.purify),
+            int(CapabilityTag.humidify),
+        )
+        # The air tags never ride in the shared dynamic batches; see
+        # https://github.com/wuwentao/midea_ac_lan/issues/987.
+        for query in queries:
+            if isinstance(query, (PropertiesCapsQuery, PropertiesCapsQuery1)):
+                assert int(CapabilityTag.purify) not in query.properties
+                assert int(CapabilityTag.humidify) not in query.properties
+
+    def test_air_feature_absent_on_other_models(self) -> None:
+        """Leave other models untouched: no seeding and no isolated query."""
+        device = self._make_device("test_model", 1)
+        assert not device.capabilities.get("purify")
+        assert not device.capabilities.get("humidify")
+        assert not device.capabilities.get("fresh_air_1")
+        assert device.auxiliary_fan_modes == []
+        assert not any(isinstance(q, PropertiesAirQuery) for q in device.build_query())
+        # The shared attributes still exist, at their defaults.
+        assert device.get_attribute("purify") is None
+        assert device.get_attribute("auxiliary_fan_mode") is None
+
+    def test_air_customize_can_disable_seeded_capability(self) -> None:
+        """Keep customize able to override a seeded air flag (high priority)."""
+        device = MideaACDevice(
+            name="COLMO Custom Device",
+            device_id=2,
+            ip_address="192.168.1.2",
+            port=12345,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V1,
+            model="22019023",
+            subtype=44204,
+            customize='{"capabilities": {"purify": false}}',
+        )
+        # Customize overrides the seed for purify; humidify/fresh_air remain, so
+        # the shared blower options stay available.
+        assert not device.capabilities.get("purify")
+        assert device.capabilities.get("humidify")
+        assert device.auxiliary_fan_modes == ["low", "medium", "high", "full"]
+
+    def test_air_set_noop_without_a_reported_record(self) -> None:
+        """Send nothing for a switch whose record the device never reported."""
+        device = self._make_device("22019023", 44204)
+        # Only the humidify record was reported; a purify set has nothing to
+        # echo, so no frame is built.
+        device.process_message(
+            bytes.fromhex("aa15ac00000000000105b50135020602282d2d463943"),
+        )
+        assert device.get_attribute("humidify") is True
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("purify", True)
+            # An unknown shared-blower mode has no matching speed, so nothing
+            # is sent either.
+            device.set_attribute("auxiliary_fan_mode", "turbo")
+        send.assert_not_called()
+
+    def test_humidify_set_sends_air_frame_for_gated_model(self) -> None:
+        """Humidify is settable through the air dispatch, not silently dropped.
+
+        humidify is a read-only sensor name on plain ACs, so it used to sit in
+        the set_attribute exclusion list; the air feature reuses the name as a
+        writable switch, so the exclusion was removed and the set must now reach
+        _make_air_record_set and emit a frame.
+        """
+        device = self._make_device("22019023", 44204)
+        device.process_message(
+            bytes.fromhex("aa15ac00000000000105b50135020602282d2d463943"),
+        )
+        assert device.get_attribute("humidify") is True
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("humidify", False)
+        message = send.call_args.args[0]
+        # The humidify record (tag 0x0235) is echoed with only the power byte
+        # flipped 0x02 -> 0x01; the shared speed and sensor bytes are preserved.
+        assert bytes.fromhex("35020601282d2d4639") in bytes(message.body)
+
+    def test_humidify_set_noop_on_plain_ac(self) -> None:
+        """Setting humidify on a model with no air record stays a no-op."""
+        device = self._make_device("test_model", 1)
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("humidify", True)
+        send.assert_not_called()
+
+    def test_air_query_armed_by_b5_advertisement_on_other_models(self) -> None:
+        """A non-gated model that advertises the flags gets the isolated query.
+
+        This is the default "query capabilities then enable" path: once B5
+        reports purify/humidify, build_query appends the isolated air query so
+        the exposed auxiliary_fan_modes control has a record to act on, instead
+        of showing a control that can never take effect.
+        """
+        device = self._make_device("test_model", 1)
+        # Before any advertisement there is nothing to query.
+        assert not any(isinstance(q, PropertiesAirQuery) for q in device.build_query())
+        device.process_message(
+            self._b5_capability_response(
+                CapabilityTag.purify,
+                CapabilityTag.humidify,
+            ),
+        )
+        air_queries = [
+            q for q in device.build_query() if isinstance(q, PropertiesAirQuery)
+        ]
+        assert len(air_queries) == 1
+        assert air_queries[0].properties == (
+            int(CapabilityTag.purify),
+            int(CapabilityTag.humidify),
+        )
+
+    def test_enable_uses_active_shared_speed_not_stale_record(self) -> None:
+        """Enabling a function adopts the live shared speed of an active record.
+
+        The purify/fresh_air/humidify records share one physical blower. With
+        fresh air running at 40 and a stale purify record cached at 80, enabling
+        purify must write the live 40, not shove the shared blower back to 80.
+        """
+        device = self._make_device("22019023", 44204)
+        device._air_records[CapabilityTag.fresh_air_1] = bytearray(
+            bytes.fromhex("0228000058028a022a02"),  # on, speed 0x28 (40)
+        )
+        device._air_records[CapabilityTag.purify] = bytearray(
+            bytes.fromhex("0150001e001e001d00"),  # off, stale speed 0x50 (80)
+        )
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("purify", True)
+        body = bytes(send.call_args.args[0].body)
+        # purify powered on at the live shared speed 0x28 (40), not stale 0x50.
+        assert bytes.fromhex("3202090228001e001e001d00") in body
+        assert bytes.fromhex("3202090250001e001e001d00") not in body
+
+    def test_enable_uses_own_speed_when_all_air_off(self) -> None:
+        """Enabling a function with every record off keeps the record's own speed.
+
+        With no air function currently running there is no live shared speed to
+        adopt, so _effective_air_speed falls back to the record's own last
+        reported speed rather than inventing one.
+        """
+        device = self._make_device("22019023", 44204)
+        device._air_records[CapabilityTag.purify] = bytearray(
+            bytes.fromhex("0150001e001e001d00"),  # off, own speed 0x50 (80)
+        )
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("purify", True)
+        body = bytes(send.call_args.args[0].body)
+        # Powered on at its own reported speed 0x50: no active record to borrow.
+        assert bytes.fromhex("3202090250001e001e001d00") in body
+
+    def test_followup_air_set_builds_on_commanded_state(self) -> None:
+        """A rapid second air set sees the state the first set just commanded.
+
+        _make_air_record_set echoes the cached records; without mirroring a
+        just-sent frame into the cache, setting purify off then changing the
+        shared speed before a status reply would re-send purify as powered on.
+        """
+        device = self._make_device("22019023", 44204)
+        device._air_records[CapabilityTag.purify] = bytearray(
+            bytes.fromhex("0250001e001e001d00"),  # purify on, speed 80
+        )
+        device._air_records[CapabilityTag.fresh_air_1] = bytearray(
+            bytes.fromhex("0250000058028a022a02"),  # fresh_air on, speed 80
+        )
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("purify", False)
+            device.set_attribute("auxiliary_fan_mode", "low")
+        # The second (speed) frame must not re-power purify: the first set's
+        # commanded off-state was mirrored into the cache, so only the still-on
+        # fresh_air record carries the new shared speed.
+        second = bytes(send.call_args_list[1].args[0].body)
+        assert bytes.fromhex("320209") not in second
+        assert bytes.fromhex("3302") in second
+
+    def test_air_cache_unchanged_when_send_fails(self) -> None:
+        """A failed air send leaves the record cache untouched (no optimism).
+
+        The cache is mirrored only after build_send returns, so a send that
+        raises must not leave the commanded state committed.
+        """
+        device = self._make_device("22019023", 44204)
+        device._air_records[CapabilityTag.purify] = bytearray(
+            bytes.fromhex("0250001e001e001d00"),  # purify on
+        )
+        with (
+            patch.object(device, "build_send", side_effect=SocketException),
+            pytest.raises(SocketException),
+        ):
+            device.set_attribute("purify", False)
+        # Still powered on: the optimistic update never ran.
+        assert device._air_records[CapabilityTag.purify][0] == AIR_RECORD_POWER_ON
+
+    def test_fresh_air_write_mirrors_cached_shared_record(self) -> None:
+        """A fresh-air write folds its sent power/speed into the 0x0233 record.
+
+        fresh_air_power/fresh_air_mode write the fresh_air_1 field, not
+        air_records, yet 0x0233 shares the one blower. Mirroring the sent
+        power/speed keeps _effective_air_speed and the "all air off" check in
+        step with the command until the next device report arrives.
+        """
+        device = self._make_device("22019023", 44204)
+        device._fresh_air_version = DeviceAttributes.fresh_air_1
+        device._air_records[CapabilityTag.fresh_air_1] = bytearray(
+            bytes.fromhex("0228000058028a022a02"),  # on, speed 0x28 (40)
+        )
+        # Raising the shared speed mirrors on/80 into the cached record,
+        # preserving the trailing sensor bytes.
+        with patch.object(device, "build_send"):
+            device.set_attribute("fresh_air_mode", "high")
+        assert bytes(device._air_records[CapabilityTag.fresh_air_1]) == bytes.fromhex(
+            "0250000058028a022a02",  # still on, speed now 0x50 (80), tail kept
+        )
+        # Turning fresh air off mirrors the off power byte, so it stops counting
+        # as an active shared-blower record.
+        device._attributes[DeviceAttributes.fresh_air_fan_speed] = 80
+        with patch.object(device, "build_send"):
+            device.set_attribute("fresh_air_power", False)
+        assert device._air_records[CapabilityTag.fresh_air_1][0] == AIR_RECORD_POWER_OFF
 
     def test_customize_accepts_bcd_energy_binary_power_format(self) -> None:
         """Test customize can select BCD energy with binary realtime power."""

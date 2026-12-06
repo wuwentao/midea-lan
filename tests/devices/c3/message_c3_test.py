@@ -1186,6 +1186,20 @@ class TestMessageC3Response:
         assert hasattr(response, "eco_timer_state")
         assert response.eco_timer_state is False
 
+    def test_message_eco_short_set_ack(self) -> None:
+        """A set ACK without a state byte must not raise or report ECO state.
+
+        171H120F acknowledges the ECO set with a body holding only the body
+        type 0x07 (issue #365).
+        """
+        self.header[-1] = MessageType.set
+        # Frame from the issue log: aa0bc3000000000000020729 (body 07, checksum 29).
+        body = bytearray([ListTypes.X07, 0x29])
+        response = MessageC3Response(bytes(self.header + body))
+        assert response.body_type == ListTypes.X07
+        assert not hasattr(response, "eco_function_state")
+        assert not hasattr(response, "eco_timer_state")
+
     def test_message_eco_reply_tagged_as_x05(self) -> None:
         """A short query 0x05 reply is an ECO frame some firmware mistags.
 

@@ -1981,6 +1981,11 @@ class C3ECOBody(MessageBody):
     def __init__(self, body: bytearray, data_offset: int = 0) -> None:
         """Initialize C3 ECO message body."""
         super().__init__(body)
+        if len(body) <= data_offset:
+            # Some firmware (e.g. 171H120F) acknowledges an ECO set with a
+            # body that holds only the body type and no state byte. There is
+            # nothing to decode, so leave the ECO attributes untouched.
+            return
         self.eco_function_state = body[data_offset] & 0x01 > 0
         self.eco_timer_state = body[data_offset] & 0x02 > 0
 

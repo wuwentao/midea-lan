@@ -815,8 +815,19 @@ class TestMideaDevice:
         self.device._stream_loop = asyncio.get_running_loop()
         await self.device.authenticate()
         self.device.send_message(bytes([0x0] * 20))
+        on_sent = MagicMock()
+        self.device.send_message(bytes([0x0] * 20), on_sent=on_sent)
+        on_sent.assert_called_once_with()
         self.device._device_protocol_version = ProtocolVersion.V2
         self.device.send_message(bytes([0x0] * 20))
+
+    def test_send_message_v2_forwards_on_sent(self) -> None:
+        """V2 transport receives the send acknowledgement callback."""
+        on_sent = MagicMock()
+        with patch.object(self.device, "send_message_v2") as send_v2:
+            self.device._device_protocol_version = ProtocolVersion.V2
+            self.device.send_message(b"frame", on_sent=on_sent)
+        send_v2.assert_called_once_with(b"frame", query=False, on_sent=on_sent)
 
     def test_send_message_v2_socket_none(self) -> None:
         """Test send_message_v2 raises SocketException when the stream is gone."""
@@ -842,8 +853,10 @@ class TestMideaDevice:
         self.device._writer = writer
         self.device._stream_loop = asyncio.get_running_loop()
         payload = bytes([0x0] * 20)
-        self.device.send_message_v2(payload, query=True)
+        on_sent = MagicMock()
+        self.device.send_message_v2(payload, query=True, on_sent=on_sent)
         writer.write.assert_called_once_with(payload)
+        on_sent.assert_called_once_with()
 
     def test_send_message_v2_marshals_off_loop_write(self) -> None:
         """A write from off the device loop is handed to the owning loop.
@@ -887,14 +900,29 @@ class TestMideaDevice:
             side_effect=encode_on_loop,
         ) as encode:
             writer.write.side_effect = lambda data: events.append(("write", data))
-            self.device.send_message_v3(payload)
+            on_sent = MagicMock(side_effect=lambda: events.append(("sent", b"")))
+            self.device.send_message_v3(payload, on_sent=on_sent)
 
             encode.assert_not_called()
             writer.write.assert_not_called()
             callback, *args = loop.call_soon_threadsafe.call_args.args
             callback(*args)
 
-        assert events == [("encode", payload), ("write", encoded)]
+        assert events == [("encode", payload), ("write", encoded), ("sent", b"")]
+        on_sent.assert_called_once_with()
+
+    def test_send_message_routes_callback_to_v3(self) -> None:
+        """send_message forwards acknowledgements through the V3 route."""
+        self.device._device_protocol_version = ProtocolVersion.V3
+        on_sent = MagicMock()
+        with patch.object(self.device, "send_message_v3") as v3_mock:
+            self.device.send_message(b"frame", query=True, on_sent=on_sent)
+        v3_mock.assert_called_once_with(
+            b"frame",
+            msg_type=0x6,
+            query=True,
+            on_sent=on_sent,
+        )
 
     def test_send_message_v3_drops_stale_scheduled_send(self) -> None:
         """A queued command cannot encode or write after its writer is replaced."""
@@ -950,6 +978,22 @@ class TestMideaDevice:
         cmd.serialize.assert_called_once()
         send_mock.assert_called_once()
         assert send_mock.call_args.kwargs["query"] is True
+
+    def test_build_send_forwards_on_sent(self) -> None:
+        """build_send passes acknowledgements through to the transport."""
+        cmd = MagicMock()
+        cmd.serialize.return_value = bytes([0x01, 0x02])
+        on_sent = MagicMock()
+        with patch.object(self.device, "send_message") as send_mock:
+            self.device.build_send(cmd, on_sent=on_sent)
+        assert send_mock.call_args.kwargs["on_sent"] is on_sent
+
+    @pytest.mark.asyncio
+    async def test_async_set_attribute_uses_default_sync_setter(self) -> None:
+        """The base async setter delegates legacy devices to an executor."""
+        with patch.object(self.device, "set_attribute") as setter:
+            await self.device.async_set_attribute("power", True)
+        setter.assert_called_once_with("power", True)
 
     def test_set_cloud_send_factory(self) -> None:
         """set_cloud_send_factory stores the coroutine factory."""
@@ -3093,6 +3137,61 @@ class TestMideaDevice:
         assert self.device._refresh_task is None
         refresh_mock.assert_not_called()
 
+    def test_queue_refresh_marshals_from_an_executor_thread(self) -> None:
+        """An off-loop recovery refresh is handed to the owning loop."""
+        loop = MagicMock()
+        self.device._loop = loop
+        self.device._is_run = True
+
+        with patch.object(self.device, "_queue_refresh_on_loop") as queue_on_loop:
+            self.device.queue_refresh()
+
+        loop.call_soon_threadsafe.assert_called_once_with(queue_on_loop, loop)
+        queue_on_loop.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_queue_refresh_runs_after_real_executor_dispatch(self) -> None:
+        """A real worker thread safely creates the task on the owner loop."""
+        self.device._loop = asyncio.get_running_loop()
+        self.device._is_run = True
+        with patch.object(
+            self.device,
+            "refresh_status",
+            new_callable=AsyncMock,
+        ) as refresh_mock:
+            await asyncio.to_thread(self.device.queue_refresh)
+            await asyncio.sleep(0)
+            task = self.device._refresh_task
+            assert task is not None
+            await task
+        refresh_mock.assert_awaited_once_with()
+
+    def test_queue_refresh_ignores_closed_loop(self) -> None:
+        """Shutdown may close the owner loop before thread-safe dispatch."""
+        loop = MagicMock()
+        loop.call_soon_threadsafe.side_effect = RuntimeError("closed")
+        self.device._loop = loop
+        self.device._is_run = True
+
+        self.device.queue_refresh()
+
+        assert self.device._refresh_task is None
+
+    def test_queue_refresh_callback_ignores_replaced_loop(self) -> None:
+        """A callback queued for an old lifecycle cannot create a new task."""
+        old_loop = MagicMock()
+        new_loop = MagicMock()
+        self.device._loop = old_loop
+        self.device._is_run = True
+        self.device.queue_refresh()
+        callback, expected_loop = old_loop.call_soon_threadsafe.call_args.args
+        self.device._loop = new_loop
+
+        callback(expected_loop)
+
+        old_loop.create_task.assert_not_called()
+        new_loop.create_task.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_queue_refresh_skips_when_stopped(self) -> None:
         """A refresh queued after close() cleared _is_run schedules nothing."""
@@ -3580,6 +3679,7 @@ class TestMideaDevice:
         sn8: str | None = None,
         manufacturer_code: str | None = None,
         cloud_name: str | None = None,
+        protocol_code: int | str | None = None,
     ) -> MideaDevice:
         return MideaDevice(
             name="Test Device",
@@ -3598,6 +3698,7 @@ class TestMideaDevice:
             sn8=sn8,
             manufacturer_code=manufacturer_code,
             cloud_name=cloud_name,
+            protocol_code=protocol_code,
         )
 
     def test_serial_number_normalization(self) -> None:
@@ -3642,6 +3743,13 @@ class TestMideaDevice:
         # Empty or None cloud names normalize to None.
         assert self._make_device(None, cloud_name="").cloud_name is None
         assert self._make_device(None, cloud_name=None).cloud_name is None
+
+    def test_protocol_code_normalization(self) -> None:
+        """Normalize discovered and persisted Lua revision identifiers."""
+        assert self._make_device(None, protocol_code=16).protocol_code == 16
+        assert self._make_device(None, protocol_code="21").protocol_code == 21
+        assert self._make_device(None, protocol_code="invalid").protocol_code is None
+        assert self._make_device(None, protocol_code=None).protocol_code is None
 
 
 class _FakeTLSStream:
@@ -3887,10 +3995,31 @@ class TestMideaDeviceTLS:
         writer = MagicMock()
         device._writer = writer
         device._stream_loop = asyncio.get_running_loop()
-        device.send_message_tls(b"\xaa\x1e\xac\x00")
+        on_sent = MagicMock()
+        device.send_message_tls(b"\xaa\x1e\xac\x00", on_sent=on_sent)
         writer.write.assert_called_once()
+        on_sent.assert_called_once_with()
         sent = writer.write.call_args.args[0]
         assert sent[0:2] == b"\x5a\x5a"
+
+    def test_send_message_tls_deferred_ack_runs_after_write(self) -> None:
+        """Off-loop TLS acknowledgement runs after the scheduled wire write."""
+        bundle = _make_bundle()
+        device = self._tls_device(bundle)
+        self._install_codec(device, bundle)
+        writer = MagicMock()
+        device._writer = writer
+        loop = MagicMock()
+        device._stream_loop = loop
+        events: list[str] = []
+        writer.write.side_effect = lambda _frame: events.append("write")
+        on_sent = MagicMock(side_effect=lambda: events.append("sent"))
+
+        device.send_message_tls(b"frame", on_sent=on_sent)
+        callback, *args = loop.call_soon_threadsafe.call_args.args
+        callback(*args)
+
+        assert events == ["write", "sent"]
 
     def test_send_message_tls_encodes_and_writes_on_device_loop(self) -> None:
         """An off-loop TLS send advances its session counters on the loop."""
@@ -3944,6 +4073,31 @@ class TestMideaDeviceTLS:
         with patch.object(device, "send_message_tls") as tls_mock:
             device.send_message(b"\xaa\x1e\xac\x00", query=True)
         tls_mock.assert_called_once_with(b"\xaa\x1e\xac\x00", query=True)
+        on_sent = MagicMock()
+        with patch.object(device, "send_message_tls") as tls_mock:
+            device.send_message(
+                b"\xaa\x1e\xac\x00",
+                query=True,
+                on_sent=on_sent,
+            )
+        tls_mock.assert_called_once_with(
+            b"\xaa\x1e\xac\x00",
+            query=True,
+            on_sent=on_sent,
+        )
+
+    def test_build_send_tls_forwards_on_sent(self) -> None:
+        """TLS build_send preserves the callback that acknowledges a wire write."""
+        device = self._tls_device(_make_bundle())
+        payload = b"\xaa\x1e\xe3\x00\x00\x00\x00\x00\x03\x03"
+        cmd = MagicMock()
+        cmd.serialize.return_value = payload
+        on_sent = MagicMock()
+
+        with patch.object(device, "send_message_tls") as tls_mock:
+            device.build_send(cmd, query=True, on_sent=on_sent)
+
+        tls_mock.assert_called_once_with(payload, query=True, on_sent=on_sent)
 
     @pytest.mark.asyncio
     async def test_build_send_tls_wraps_bare_frame(self) -> None:

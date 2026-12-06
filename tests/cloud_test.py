@@ -74,6 +74,93 @@ def test_country_codes_match_router_choices() -> None:
         normalize_country_code("ZZ")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud_name", ["SmartHome", "美的美居", "TSmartLife"])
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (b"null", "expected a JSON object"),
+        (b"[]", "expected a JSON object"),
+        (b"{}", "'code' must be an integer"),
+        (b'{"code": null}', "'code' must be an integer"),
+        (b'{"code": true}', "'code' must be an integer"),
+        (b'{"code": 0.5}', "'code' must be an integer"),
+        (b'{"code": "private-response-value"}', "'code' must be an integer"),
+        (b'{"code": 0}', "'data' must be an object"),
+        (b'{"code": 0, "data": null}', "'data' must be an object"),
+        (
+            b'{"code": 0, "data": ["private-response-value"]}',
+            "'data' must be an object",
+        ),
+    ],
+)
+async def test_cloud_rejects_malformed_login_response(
+    cloud_name: str,
+    payload: bytes,
+    message: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Return no login ID for malformed replies without exposing their contents."""
+    response = Mock(read=AsyncMock(return_value=payload))
+    session = Mock(request=AsyncMock(return_value=response))
+    cloud = get_midea_cloud(
+        cloud_name,
+        session=session,
+        account="test-account",
+        password="test-password",
+    )
+    assert cloud is not None
+
+    with caplog.at_level(logging.DEBUG, logger="midealan.cloud"):
+        assert await cloud._get_login_id() is None
+
+    session.request.assert_awaited_once()
+    assert "/v1/user/login/id/get" in caplog.text
+    assert message in caplog.text
+    for private_value in ("test-account", "test-password", "private-response-value"):
+        assert private_value not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud_name", ["SmartHome", "美的美居", "TSmartLife"])
+@pytest.mark.parametrize(
+    ("code", "data", "expected"),
+    [
+        (0, {"loginId": "test-login-id"}, {"loginId": "test-login-id"}),
+        ("0", {"loginId": "test-login-id"}, {"loginId": "test-login-id"}),
+        (0, {}, {}),
+        (3004, {"loginId": "test-login-id"}, None),
+        ("3004", {"loginId": "test-login-id"}, None),
+    ],
+)
+async def test_cloud_accepts_valid_response_envelopes(
+    cloud_name: str,
+    code: int | str,
+    data: dict[str, str],
+    expected: dict[str, str] | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Handle valid success and error envelopes without a schema warning."""
+    payload = json.dumps({"code": code, "data": data})
+    response = Mock(read=AsyncMock(return_value=payload.encode()))
+    session = Mock(request=AsyncMock(return_value=response))
+    cloud = get_midea_cloud(
+        cloud_name,
+        session=session,
+        account="test-account",
+        password="test-password",
+    )
+    assert cloud is not None
+    with caplog.at_level(logging.WARNING, logger="midealan.cloud"):
+        assert (
+            await cloud._api_request(endpoint="/v1/user/login/id/get", data={})
+            == expected
+        )
+
+    session.request.assert_awaited_once()
+    assert not caplog.records
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
@@ -342,6 +429,7 @@ class CloudTest(IsolatedAsyncioTestCase):
         with self.assertLogs("midealan.cloud", level="WARNING") as logs:
             assert await cloud._api_request(endpoint="/endpoint", data={}) is None
         assert len(logs.output) == 3
+        assert session.request.await_count == 3
 
     async def test_get_preset_account_cloud(self) -> None:
         """Test get preset cloud account."""

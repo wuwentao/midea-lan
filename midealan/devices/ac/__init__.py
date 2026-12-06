@@ -652,6 +652,24 @@ class MideaACDevice(MideaDevice):
             ),
         ]
 
+    def _should_query_air_records(self) -> bool:
+        """Whether to append the isolated purify/humidify air-record query.
+
+        Verified models set supports_air_records and seed the capability flags;
+        any other model keeps the default "advertise in B5 (or customize) then
+        enable" path, so the query is also armed once either capability is
+        reported. This keeps the query in agreement with auxiliary_fan_modes,
+        which exposes the shared speed control on the same capabilities, so a
+        shown control always has a record to act on.
+        https://github.com/wuwentao/midea_ac_lan/issues/987
+        """
+        if self._model_capabilities.supports_air_records:
+            return True
+        return any(
+            self.capabilities.get(tag.name)
+            for tag in (CapabilityTag.purify, CapabilityTag.humidify)
+        )
+
     def build_query(self) -> list[MessageRequest]:
         """Midea AC device build query."""
         if self.toshiba_protocol:
@@ -735,7 +753,7 @@ class MideaACDevice(MideaDevice):
         # default properties. fresh_air_1 (0x0233) is already covered by the
         # default query.
         # https://github.com/wuwentao/midea_ac_lan/issues/987
-        if self._model_capabilities.supports_air_records:
+        if self._should_query_air_records():
             air_query = PropertiesAirQuery(self._message_protocol_version)
             queries.append(air_query)
             _LOGGER.debug(
@@ -1879,6 +1897,19 @@ class MideaACDevice(MideaDevice):
             message.independent_ptc = False
         return True
 
+    def _effective_air_speed(self, fallback: int) -> int:
+        """Return the shared blower speed of whichever air record is on.
+
+        The purify/fresh_air/humidify records share one physical blower, so the
+        live speed is taken from any currently-on record. The fallback (the
+        record's own last-reported speed) is used only when every air function
+        is off.
+        """
+        for record in self._air_records.values():
+            if record[0] == AIR_RECORD_POWER_ON:
+                return record[AIR_RECORD_SPEED_INDEX]
+        return fallback
+
     def _make_air_record_set(
         self,
         attr: str,
@@ -1916,6 +1947,15 @@ class MideaACDevice(MideaDevice):
                 return None
             echo = bytearray(reported)
             echo[0] = AIR_RECORD_POWER_ON if value else AIR_RECORD_POWER_OFF
+            if value:
+                # All air records share one physical blower. When another
+                # function is already running, adopt its live speed so enabling
+                # this one does not shove the shared blower back to this
+                # record's stale cached speed.
+                # https://github.com/wuwentao/midea_ac_lan/issues/987
+                echo[AIR_RECORD_SPEED_INDEX] = self._effective_air_speed(
+                    reported[AIR_RECORD_SPEED_INDEX],
+                )
             records[tag] = echo
         if not records:
             return None
@@ -1923,6 +1963,18 @@ class MideaACDevice(MideaDevice):
         message.air_records = records
         message.prompt_tone = self._attributes[DeviceAttributes.prompt_tone]
         return message
+
+    def _mirror_sent_air_records(self, message: MessageRequest) -> None:
+        """Mirror a just-sent air frame into the record cache.
+
+        Called only after build_send returns, so a failed send (which raises)
+        leaves the cache untouched. Lets a rapid follow-up air set build on the
+        state just commanded instead of the stale last-reported record; the
+        device response later overwrites these optimistic values.
+        https://github.com/wuwentao/midea_ac_lan/issues/987
+        """
+        if isinstance(message, PropertiesSet) and message.air_records:
+            self._air_records.update(message.air_records)
 
     def set_attribute(self, attr: str, value: bool | float | str) -> None:
         """Midea AC device set attribute."""
@@ -1946,7 +1998,10 @@ class MideaACDevice(MideaDevice):
             DeviceAttributes.indoor_temperature,
             DeviceAttributes.outdoor_temperature,
             DeviceAttributes.indoor_humidity,
-            DeviceAttributes.humidify,
+            # humidify is read-only on plain ACs, but air-capable models toggle
+            # the humidify record through the air dispatch below, so it is not
+            # excluded here; _make_air_record_set is a no-op (returns None) when
+            # no humidify record was ever reported, keeping plain ACs unchanged.
             DeviceAttributes.target_humidity,
             DeviceAttributes.full_dust,
             DeviceAttributes.total_energy_consumption,
@@ -2059,6 +2114,7 @@ class MideaACDevice(MideaDevice):
                     self._attributes[DeviceAttributes.mode] = value
         if message is not None:
             self.build_send(message)
+            self._mirror_sent_air_records(message)
             if aux_heat_cache_sync and isinstance(
                 message,
                 MessageSubProtocolSet | StateSet,

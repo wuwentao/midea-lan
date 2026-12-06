@@ -321,6 +321,7 @@ class MideaCLI:
                     mac=device["mac"],
                     serial_number=device["sn"],
                     cloud_name=getattr(self.namespace, "cloud_name", None),
+                    protocol_code=device.get("protocol_code"),
                     cert_bundle=cert_bundle,
                     cloud_send_factory=cloud_send_factory,
                     cloud_only=cloud_only,
@@ -803,11 +804,7 @@ class MideaCLI:
             # when a cloud login succeeded, so this never opens a cloud path for
             # a device that fell back to the LAN (or vice versa).
             if device.cloud_only:
-                # Start the service task so the device captures this event loop
-                # (open() records self._loop). The off-loop set below then
-                # marshals its cloud send back onto that loop via
-                # run_coroutine_threadsafe; a LAN device instead has its socket
-                # already open from discover()'s connect().
+                # Start the service task so cloud sends use this event loop.
                 await device.open()
             _LOGGER.info(
                 "Setting attribute %s for %s [%s]",
@@ -815,17 +812,12 @@ class MideaCLI:
                 device.device_id,
                 device.device_type,
             )
-            # set_attribute is synchronous; run it off the event loop so the
-            # cloud coro factory can bridge back via run_coroutine_threadsafe
-            # without occupying the loop thread (which would deadlock).
-            await asyncio.to_thread(
-                device.set_attribute,
+            await device.async_set_attribute(
                 self.namespace.attribute,
                 self._cast_attr_value(),
             )
-            await asyncio.sleep(2)
-            await device.refresh_status(True)
-            _LOGGER.info("New device status:\n%s", device.attributes)
+            await device_list[0].refresh_status(True)
+            _LOGGER.info("New device status:\n%s", device_list[0].attributes)
         finally:
             for dev in device_list:
                 if dev.cloud_only:

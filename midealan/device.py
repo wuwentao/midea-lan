@@ -177,6 +177,7 @@ class MideaDeviceInitKwargs(TypedDict):
     sn8: NotRequired[str | None]
     manufacturer_code: NotRequired[str | None]
     cloud_name: NotRequired[str | None]
+    protocol_code: NotRequired[int | str | None]
 
 
 class MideaDevice:
@@ -221,6 +222,15 @@ class MideaDevice:
         self._device_protocol_version = kwargs["device_protocol"]
         self._model = kwargs["model"]
         self._subtype = kwargs["subtype"]
+        # The discovery protocol code selects the vendor Lua revision for
+        # families whose SET layout is not identical to their status layout.
+        protocol_code = kwargs.get("protocol_code")
+        try:
+            self._protocol_code = (
+                int(protocol_code) if protocol_code is not None else None
+            )
+        except ValueError:
+            self._protocol_code = None
         self._message_protocol_version: int = 0
         self._updates: list[Callable[[dict[str, Any]], None]] = []
         self._unsupported_protocol: list[str] = []
@@ -467,6 +477,11 @@ class MideaDevice:
     def subtype(self) -> int:
         """Device subtype."""
         return self._subtype
+
+    @property
+    def protocol_code(self) -> int | None:
+        """Discovery protocol code identifying the vendor Lua revision."""
+        return self._protocol_code
 
     @property
     def mac(self) -> str | None:
@@ -776,16 +791,43 @@ class MideaDevice:
                 raise SocketException
             self._buffer += chunk
 
-    def send_message(self, data: bytes, query: bool = False) -> None:
+    def send_message(
+        self,
+        data: bytes,
+        query: bool = False,
+        on_sent: Callable[[], None] | None = None,
+    ) -> None:
         """Send message."""
         if self._tls_enabled:
-            self.send_message_tls(data, query=query)
+            if on_sent is None:
+                self.send_message_tls(data, query=query)
+            else:
+                self.send_message_tls(data, query=query, on_sent=on_sent)
         elif self._device_protocol_version == ProtocolVersion.V3:
-            self.send_message_v3(data, msg_type=MSGTYPE_ENCRYPTED_REQUEST, query=query)
-        else:
+            if on_sent is None:
+                self.send_message_v3(
+                    data,
+                    msg_type=MSGTYPE_ENCRYPTED_REQUEST,
+                    query=query,
+                )
+            else:
+                self.send_message_v3(
+                    data,
+                    msg_type=MSGTYPE_ENCRYPTED_REQUEST,
+                    query=query,
+                    on_sent=on_sent,
+                )
+        elif on_sent is None:
             self.send_message_v2(data, query=query)
+        else:
+            self.send_message_v2(data, query=query, on_sent=on_sent)
 
-    def send_message_tls(self, data: bytes, query: bool = False) -> None:
+    def send_message_tls(
+        self,
+        data: bytes,
+        query: bool = False,
+        on_sent: Callable[[], None] | None = None,
+    ) -> None:
         """Wrap a plaintext appliance frame as an AES-128-CCM MSWifiDatagram."""
         _ = query
         # Read codec, writer, and loop under one lock so a concurrent
@@ -818,12 +860,20 @@ class MideaDevice:
                 writer,
                 codec,
                 data,
+                on_sent,
             )
             return
         frame = codec.encode(data, MSG_TYPE_DATA_TRANSMIT)
         writer.write(frame)
+        if on_sent is not None:
+            on_sent()
 
-    def send_message_v2(self, data: bytes, query: bool = False) -> None:
+    def send_message_v2(
+        self,
+        data: bytes,
+        query: bool = False,
+        on_sent: Callable[[], None] | None = None,
+    ) -> None:
         """Send message V2.
 
         Stays synchronous so ``set_attribute`` and every device package that
@@ -849,15 +899,19 @@ class MideaDevice:
                 self._run_scheduled_send,
                 writer,
                 lambda: data,
+                on_sent,
             )
             return
         writer.write(data)
+        if on_sent is not None:
+            on_sent()
 
     def send_message_v3(
         self,
         data: bytes,
         msg_type: int = MSGTYPE_ENCRYPTED_REQUEST,
         query: bool = False,
+        on_sent: Callable[[], None] | None = None,
     ) -> None:
         """Send message V3."""
         _ = query
@@ -869,9 +923,12 @@ class MideaDevice:
                 self._run_scheduled_send,
                 writer,
                 lambda: self._security.encode_8370(data, msg_type),
+                on_sent,
             )
             return
         writer.write(self._security.encode_8370(data, msg_type))
+        if on_sent is not None:
+            on_sent()
 
     def _require_stream_connection(
         self,
@@ -895,6 +952,7 @@ class MideaDevice:
         expected_writer: asyncio.StreamWriter,
         expected_codec: MSDatagram,
         data: bytes,
+        on_sent: Callable[[], None] | None,
     ) -> None:
         """Encode and write one TLS frame if its connection is still active."""
         if self._tls_codec is not expected_codec:
@@ -906,12 +964,14 @@ class MideaDevice:
         self._run_scheduled_send(
             expected_writer,
             lambda: expected_codec.encode(data, MSG_TYPE_DATA_TRANSMIT),
+            on_sent,
         )
 
     def _run_scheduled_send(
         self,
         expected_writer: asyncio.StreamWriter,
         build_frame: Callable[[], bytes],
+        on_sent: Callable[[], None] | None = None,
     ) -> None:
         """Build and write a frame on the stream loop for the active connection."""
         if self._writer is not expected_writer:
@@ -922,6 +982,8 @@ class MideaDevice:
             return
         try:
             expected_writer.write(build_frame())
+            if on_sent is not None:
+                on_sent()
         except (MideaLanError, OSError, RuntimeError, ValueError):
             # A fire-and-forget executor send cannot return an exception to its
             # caller. The callback is synchronous on the stream loop, so the
@@ -934,8 +996,13 @@ class MideaDevice:
             )
             self.close_socket()
 
-    def build_send(self, cmd: MessageRequest, query: bool = False) -> None:
-        """Serialize and send."""
+    def build_send(
+        self,
+        cmd: MessageRequest,
+        query: bool = False,
+        on_sent: Callable[[], None] | None = None,
+    ) -> None:
+        """Serialize and send, optionally acknowledging the stream write."""
         data = cmd.serialize()
         _LOGGER.debug("[%s] Sending: %s, query is %s", self._device_id, cmd, query)
         # LAN-first fallback: use cloud only when there is genuinely no open
@@ -1008,10 +1075,16 @@ class MideaDevice:
             # The TLS transport CCM-wraps the bare appliance frame directly; it
             # does not use the ``5a5a0111`` V1 transport envelope (that wrapper
             # would be an unrecognized inner payload the device drops silently).
-            self.send_message_tls(bytes(data), query=query)
+            if on_sent is None:
+                self.send_message_tls(bytes(data), query=query)
+            else:
+                self.send_message_tls(bytes(data), query=query, on_sent=on_sent)
             return
         msg = PacketBuilder(self._device_id, data).finalize()
-        self.send_message(msg, query=query)
+        if on_sent is None:
+            self.send_message(msg, query=query)
+        else:
+            self.send_message(msg, query=query, on_sent=on_sent)
 
     async def _run_cloud_send_and_dispatch(
         self,
@@ -1144,6 +1217,7 @@ class MideaDevice:
             )
             if len(msg) == 0:
                 raise ConnectionResetError("Connection closed by peer.")
+            self._message_received()
             result = self.parse_message(msg)
             if self._query_reply_ready(result):
                 break
@@ -1833,6 +1907,14 @@ class MideaDevice:
         """Process message."""
         raise NotImplementedError
 
+    def _message_received(self) -> None:
+        """Record that a stream read resumed before decoded dispatch.
+
+        The hook runs immediately after ``StreamReader.read()`` returns. Device
+        implementations that compare reads with deferred writes must still let
+        already-runnable reads execute before constructing a control payload.
+        """
+
     def send_command(self, cmd_type: MessageType, cmd_body: bytearray) -> None:
         """Send command."""
         cmd = MessageQuestCustom(
@@ -1946,14 +2028,31 @@ class MideaDevice:
         keeps its sends from interleaving with a periodic refresh. A refresh
         already in flight is left to finish rather than stacking a second one.
         """
-        # Gate on _is_run too: close() clears it, then awaits _cancel_refresh().
-        # A reply parsed during that await must not queue a task close() no
-        # longer tracks, which could send on a connection being dropped.
-        if self._loop is None or not self._is_run:
+        loop = self._loop
+        if loop is None:
+            return
+        if _running_loop() is not loop:
+            try:
+                loop.call_soon_threadsafe(self._queue_refresh_on_loop, loop)
+            except RuntimeError:
+                # The loop may close between reading _loop and dispatching.
+                return
+            return
+        self._queue_refresh_on_loop(loop)
+
+    def _queue_refresh_on_loop(
+        self,
+        expected_loop: asyncio.AbstractEventLoop,
+    ) -> None:
+        """Create one refresh task on the device loop."""
+        # Keep the lifecycle and duplicate-task checks on the owning loop.
+        # close() clears _is_run, then awaits _cancel_refresh(); a callback
+        # delivered during that await must not start untracked socket work.
+        if self._loop is not expected_loop or not self._is_run:
             return
         if self._refresh_task is not None and not self._refresh_task.done():
             return
-        self._refresh_task = self._loop.create_task(self._queued_refresh())
+        self._refresh_task = expected_loop.create_task(self._queued_refresh())
 
     async def _queued_refresh(self) -> None:
         """Run a queued refresh, logging transport errors instead of raising.
@@ -2162,6 +2261,7 @@ class MideaDevice:
                     )
                     if len(msg) == 0:
                         raise ConnectionResetError("Connection closed by peer")  # noqa: TRY301
+                    self._message_received()
                     # parse msg and update latest status
                     result = self.parse_message(msg)
                     if result == MessageResult.SUCCESS:
@@ -2331,6 +2431,18 @@ class MideaDevice:
     def set_attribute(self, attr: str, value: bool | float | str) -> None:
         """Set attribute."""
         raise NotImplementedError
+
+    async def async_set_attribute(
+        self,
+        attr: str,
+        value: bool | float | str,
+    ) -> None:
+        """Set an attribute from an asyncio caller.
+
+        Device families with an asynchronous transaction override this method;
+        the default keeps existing synchronous device implementations intact.
+        """
+        await asyncio.to_thread(self.set_attribute, attr, value)
 
     def get_attribute(self, attr: str) -> bool | int | str | list[int] | None:
         """Get attribute."""

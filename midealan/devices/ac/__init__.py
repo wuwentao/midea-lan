@@ -1973,8 +1973,23 @@ class MideaACDevice(MideaDevice):
         device response later overwrites these optimistic values.
         https://github.com/wuwentao/midea_ac_lan/issues/987
         """
-        if isinstance(message, PropertiesSet) and message.air_records:
+        if not isinstance(message, PropertiesSet):
+            return
+        # purify/humidify/auxiliary_fan_mode write whole records.
+        if message.air_records:
             self._air_records.update(message.air_records)
+        # fresh_air_power/fresh_air_mode/fresh_air_fan_speed instead write the
+        # fresh_air_1 field [power, speed], but 0x0233 shares the one blower, so
+        # fold its sent power/speed into the cached record as well; otherwise
+        # _effective_air_speed and the "all air off" check keep seeing the stale
+        # fresh-air state after a fresh-air command.
+        sent_fresh_air = message.fresh_air_1
+        cached_fresh_air = self._air_records.get(CapabilityTag.fresh_air_1)
+        if sent_fresh_air and cached_fresh_air is not None:
+            cached_fresh_air[0] = (
+                AIR_RECORD_POWER_ON if sent_fresh_air[0] else AIR_RECORD_POWER_OFF
+            )
+            cached_fresh_air[AIR_RECORD_SPEED_INDEX] = sent_fresh_air[1]
 
     def set_attribute(self, attr: str, value: bool | float | str) -> None:
         """Midea AC device set attribute."""

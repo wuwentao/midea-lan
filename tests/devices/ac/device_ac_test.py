@@ -15,6 +15,7 @@ from midealan.devices.ac import (
     MideaACDevice,
 )
 from midealan.devices.ac.message import (
+    AIR_RECORD_POWER_OFF,
     AIR_RECORD_POWER_ON,
     CapabilitiesAdditionalQuery,
     CapabilitiesQuery,
@@ -466,6 +467,33 @@ class TestMideaACDevice:
             device.set_attribute("purify", False)
         # Still powered on: the optimistic update never ran.
         assert device._air_records[CapabilityTag.purify][0] == AIR_RECORD_POWER_ON
+
+    def test_fresh_air_write_mirrors_cached_shared_record(self) -> None:
+        """A fresh-air write folds its sent power/speed into the 0x0233 record.
+
+        fresh_air_power/fresh_air_mode write the fresh_air_1 field, not
+        air_records, yet 0x0233 shares the one blower. Mirroring the sent
+        power/speed keeps _effective_air_speed and the "all air off" check in
+        step with the command until the next device report arrives.
+        """
+        device = self._make_device("22019023", 44204)
+        device._fresh_air_version = DeviceAttributes.fresh_air_1
+        device._air_records[CapabilityTag.fresh_air_1] = bytearray(
+            bytes.fromhex("0228000058028a022a02"),  # on, speed 0x28 (40)
+        )
+        # Raising the shared speed mirrors on/80 into the cached record,
+        # preserving the trailing sensor bytes.
+        with patch.object(device, "build_send"):
+            device.set_attribute("fresh_air_mode", "high")
+        assert bytes(device._air_records[CapabilityTag.fresh_air_1]) == bytes.fromhex(
+            "0250000058028a022a02",  # still on, speed now 0x50 (80), tail kept
+        )
+        # Turning fresh air off mirrors the off power byte, so it stops counting
+        # as an active shared-blower record.
+        device._attributes[DeviceAttributes.fresh_air_fan_speed] = 80
+        with patch.object(device, "build_send"):
+            device.set_attribute("fresh_air_power", False)
+        assert device._air_records[CapabilityTag.fresh_air_1][0] == AIR_RECORD_POWER_OFF
 
     def test_customize_accepts_bcd_energy_binary_power_format(self) -> None:
         """Test customize can select BCD energy with binary realtime power."""

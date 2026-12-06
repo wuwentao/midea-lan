@@ -727,6 +727,110 @@ C3_DIAGNOSTIC_TOTAL_COUNTER_OFFSET = 36
 C3_DIAGNOSTIC_TEMP_FACTOR = 10.0
 C3_DIAGNOSTIC_BODY_MIN_LENGTH = C3_DIAGNOSTIC_TOTAL_COUNTER_OFFSET + 3
 
+# Model 171000AU firmware that answers the 0x01/0x02 queries with the 51-byte
+# layout of T_0000_C3_171000AU_2024010201.lua (binToModel / dataToJson).
+# Offsets index the response body including its leading body-type byte, exactly
+# like the Lua messageBytes[] array. Other 171000AU firmware answers with the
+# 50-byte short X01 layout above and keeps using that path.
+C3_171000AU_MODEL = "171000AU"
+C3_171000AU_BODY_LENGTH = 51
+C3_171000AU_TEMP_OFFSET = 35  # Lua TEMP_OFFSET
+C3_171000AU_TEMP_UNUSED = 0xFF
+# 0x01 (BYTE_CONTRL_SUBCMD) query reply.
+C3_171000AU_X01_MODE = 2  # modeValue
+C3_171000AU_X01_TS = 3  # tsValue
+C3_171000AU_X01_T5S_MAX = 4  # t5sMax
+C3_171000AU_X01_T5S_MIN = 5  # t5sMin
+C3_171000AU_X01_ERROR = 15  # errorCode
+C3_171000AU_X01_STATUS = 16  # sterilizeSta .. compSta
+C3_171000AU_X01_TOTAL_KWH = 44  # totalKwh, 2 bytes big-endian
+C3_171000AU_X01_COMP_TOTAL_RUN = 46  # compTotalRunTim, 2 bytes big-endian
+C3_171000AU_X01_PUMPS = 50  # pumpOSta / pumpSSta
+C3_171000AU_STERILIZE_STA_MASK = 0x01
+C3_171000AU_IBH1_STA_MASK = 0x20
+C3_171000AU_IBH2_STA_MASK = 0x40
+C3_171000AU_COMP_STA_MASK = 0x80
+C3_171000AU_PUMP_O_MASK = 0x01
+C3_171000AU_PUMP_S_MASK = 0x02
+# 0x02 (BYTE_RUNPARA1_SUBCMD) query reply.
+C3_171000AU_X02_T4 = 22  # t4Temp (outdoor ambient)
+C3_171000AU_X02_TWIN = 25  # twinTemp (water inlet)
+C3_171000AU_X02_TWOUT = 26  # twoutTemp (water outlet)
+C3_171000AU_X02_MUTE_LEV = 41  # muteLev
+C3_171000AU_X02_MUTE_FLAGS = 42  # mute (0x01) / forceHeat (0x02)
+C3_171000AU_MUTE_FORCE_HEAT_MASK = 0x03
+# 0x01 control (SET) body, jsonToData BYTE_CONTRL_SUBCMD branch. Each entry maps
+# a SET byte to the 0x01 status byte that holds the same setting, so a write
+# changes only modeValue/tsValue and echoes everything else the unit reported.
+C3_171000AU_SET_MODE = 2  # modeValue
+C3_171000AU_SET_TS = 3  # tsValue
+C3_171000AU_SET_FROM_STATUS = (
+    (4, 18),  # ptcTemp
+    (5, 19),  # trValue
+    (6, 20),  # sterilizeHour
+    (7, 21),  # sterilizeMinute
+    (8, 22),  # sterilizeTs
+    (9, 23),  # sterilizeCycle
+    (10, 26),  # vacadaysStart year/month
+    (11, 27),  # vacadaysStart month/day
+    (12, 28),  # vacadaysEnd year/month
+    (13, 29),  # vacadaysEnd month/day
+    (14, 30),  # vacationMode
+    (17, 24),  # optBackupEn .. sterilizeEn enable flags
+    (18, 25),  # heatPumpWorkTempLimit
+)
+C3_171000AU_SET_FLAG = 0x01  # bodyBytes[1]
+C3_171000AU_SET_MUTE_LEV = 15  # muteLev, from the 0x02 reply
+C3_171000AU_SET_FLAGS = 16  # mute / forceHeat, from the 0x02 reply
+# SET bytes 19..24 (setYear..setMinute) stay 0, as when the app sends no date.
+# totalKwh is a raw counter in 0.01 kWh steps: on a live unit it rose by 60
+# over 21 minutes of ~1.7 kW compressor running, and the total matches
+# compTotalRunTim hours at a plausible average draw.
+C3_171000AU_KWH_FACTOR = 0.01
+
+
+class C3171000AUMode(IntEnum):
+    """171000AU modeValue (dataToJson KEY_MODE)."""
+
+    OFF = 0
+    HEAT = 1
+    DHW = 2
+    COOL = 3
+    WATER_PUMP = 4
+    AUTO = 5
+
+
+def _171000au_temp(raw: int) -> float | None:
+    """Decode one Lua TEMP_OFFSET-biased temperature byte."""
+    if raw == C3_171000AU_TEMP_UNUSED:
+        return None
+    return float(raw - C3_171000AU_TEMP_OFFSET)
+
+
+def build_171000au_set_body(
+    status: bytes,
+    run_para: bytes,
+    mode: int,
+    target: int,
+) -> bytearray:
+    """Build a 51-byte 171000AU 0x01 SET body from the last status replies.
+
+    ``status`` and ``run_para`` are the latest 51-byte 0x01 and 0x02 query
+    bodies; ``target`` is in degC. Mirrors jsonToData's BYTE_CONTRL_SUBCMD.
+    """
+    body = bytearray(C3_171000AU_BODY_LENGTH)
+    body[0] = ListTypes.X01
+    body[1] = C3_171000AU_SET_FLAG
+    body[C3_171000AU_SET_MODE] = mode
+    body[C3_171000AU_SET_TS] = target + C3_171000AU_TEMP_OFFSET
+    for set_offset, status_offset in C3_171000AU_SET_FROM_STATUS:
+        body[set_offset] = status[status_offset]
+    body[C3_171000AU_SET_MUTE_LEV] = run_para[C3_171000AU_X02_MUTE_LEV]
+    body[C3_171000AU_SET_FLAGS] = (
+        run_para[C3_171000AU_X02_MUTE_FLAGS] & C3_171000AU_MUTE_FORCE_HEAT_MASK
+    )
+    return body
+
 
 def _temp_or_none(raw: int) -> int | None:
     """Map the disconnected-probe sentinel (0x7F) to None."""
@@ -1154,6 +1258,19 @@ class MessageQueryDiagnostic(MessageQuery):
         super().__init__(protocol_version, ListTypes.X0D)
 
 
+class MessageQuery171000AURunPara(MessageQuery):
+    """171000AU 0x02 run-parameter query (water and ambient temperatures).
+
+    The Lua jsonToData appends a 0x01 byte to every query, but a real
+    171000AU unit ignores ``[0x02, 0x01]`` over LAN and only answers the bare
+    ``[0x02]`` form, the same shape the working bare 0x01 query uses.
+    """
+
+    def __init__(self, protocol_version: int) -> None:
+        """Initialize 171000AU run-parameter query."""
+        super().__init__(protocol_version, ListTypes.X02)
+
+
 class MessageQueryHMIPara(MessageQuery):
     """C3 Message query HMIPARA."""
 
@@ -1410,6 +1527,114 @@ class C3ShortBasicBody(MessageBody):
         self.status_heating = bool(status_byte & C3_SHORT_COMPRESSOR_RUNNING_MASK)
         self.status_tbh = self.tbh
         self.compressor_on = self.status_heating
+
+
+class C3171000AUBasicBody(MessageBody):
+    """171000AU 51-byte 0x01 status (T_0000_C3_171000AU_2024010201.lua).
+
+    The unit is a single-circuit water heater (pool or tank), so it is exposed
+    through the DHW attributes: dhw_power follows modeValue != off and the
+    set/limit temperatures come from tsValue/t5sMax/t5sMin. Zone attributes are
+    forced off so the two-zone climate entities stay idle.
+    """
+
+    def __init__(self, body: bytearray) -> None:
+        """Initialize 171000AU basic message body."""
+        super().__init__(body)
+        mode = body[C3_171000AU_X01_MODE]
+        status = body[C3_171000AU_X01_STATUS]
+        pumps = body[C3_171000AU_X01_PUMPS]
+        self.zone1_power = False
+        self.zone2_power = False
+        self.dhw = True
+        self.double_zone = False
+        self.dhw_power = mode != C3171000AUMode.OFF
+        self.heat = mode == C3171000AUMode.HEAT
+        self.cool = mode == C3171000AUMode.COOL
+        self.dhw_target_temp = _171000au_temp(body[C3_171000AU_X01_TS])
+        self.dhw_temp_max = _171000au_temp(body[C3_171000AU_X01_T5S_MAX])
+        self.dhw_temp_min = _171000au_temp(body[C3_171000AU_X01_T5S_MIN])
+        self.error_code = body[C3_171000AU_X01_ERROR]
+        if self.error_code == 0:
+            self.error_code_description = "No error"
+        else:
+            self.error_code_description = f"Unknown code (raw={self.error_code})"
+        self.compressor_on = bool(status & C3_171000AU_COMP_STA_MASK)
+        self.status_heating = self.compressor_on
+        self.ibh1_on = bool(status & C3_171000AU_IBH1_STA_MASK)
+        self.ibh2_on = bool(status & C3_171000AU_IBH2_STA_MASK)
+        self.status_ibh = self.ibh1_on or self.ibh2_on
+        self.disinfect_run = bool(status & C3_171000AU_STERILIZE_STA_MASK)
+        raw_kwh = int.from_bytes(
+            body[C3_171000AU_X01_TOTAL_KWH : C3_171000AU_X01_TOTAL_KWH + 2],
+            "big",
+        )
+        self.total_energy_consumption = round(raw_kwh * C3_171000AU_KWH_FACTOR, 2)
+        self.comp_total_run_time = int.from_bytes(
+            body[C3_171000AU_X01_COMP_TOTAL_RUN : C3_171000AU_X01_COMP_TOTAL_RUN + 2],
+            "big",
+        )
+        self.pump_o_running = bool(pumps & C3_171000AU_PUMP_O_MASK)
+        self.pump_s_running = bool(pumps & C3_171000AU_PUMP_S_MASK)
+
+
+class C3171000AUSetAckBody(MessageBody):
+    """171000AU reply to a 0x01 SET.
+
+    Lua binToModel decodes a control reply with the SET layout, where only
+    modeValue (byte 2) and tsValue (byte 3) share offsets with the status
+    layout, so only those are applied.
+    """
+
+    def __init__(self, body: bytearray) -> None:
+        """Initialize 171000AU SET acknowledgement body."""
+        super().__init__(body)
+        mode = body[C3_171000AU_X01_MODE]
+        self.dhw_power = mode != C3171000AUMode.OFF
+        self.heat = mode == C3171000AUMode.HEAT
+        self.cool = mode == C3171000AUMode.COOL
+        self.dhw_target_temp = _171000au_temp(body[C3_171000AU_X01_TS])
+
+
+class C3171000AURunParaBody(MessageBody):
+    """171000AU 51-byte 0x02 run parameters (water/ambient temperatures).
+
+    twinTemp (water returning from the pool or tank) is the water heater's
+    current temperature; twoutTemp and t4Temp are exposed as sensors.
+    """
+
+    def __init__(self, body: bytearray) -> None:
+        """Initialize 171000AU run-parameter message body."""
+        super().__init__(body)
+        self.temp_tw_in = _171000au_temp(body[C3_171000AU_X02_TWIN])
+        self.temp_tw_out = _171000au_temp(body[C3_171000AU_X02_TWOUT])
+        self.tank_actual_temperature = self.temp_tw_in
+        self.temp_t4 = _171000au_temp(body[C3_171000AU_X02_T4])
+        self.outdoor_temperature = self.temp_t4
+
+
+def _171000au_body(
+    message_type: MessageType,
+    body_type: ListTypes,
+    body: bytearray,
+) -> MessageBody | None:
+    """Pick the 171000AU 51-byte decoder, or None for other replies.
+
+    Lua dataToJson decodes 0x01/0x02 for query (0x03) and auto-report (0x04)
+    replies with the status layouts, and a 0x01 control (0x02) reply with the
+    SET layout.
+    """
+    if len(body) != C3_171000AU_BODY_LENGTH:
+        return None
+    if message_type == MessageType.set:
+        return C3171000AUSetAckBody(body) if body_type == ListTypes.X01 else None
+    if message_type not in (MessageType.query, MessageType.notify1):
+        return None
+    if body_type == ListTypes.X01:
+        return C3171000AUBasicBody(body)
+    if body_type == ListTypes.X02:
+        return C3171000AURunParaBody(body)
+    return None
 
 
 class C3DiagnosticBody(MessageBody):
@@ -2165,6 +2390,12 @@ class MessageC3Response(MessageResponse):
             and x00_command == C3_2010_COMMAND
         ):
             self.set_body(C3QuintupleBasicBody(body))
+        elif (
+            model == C3_171000AU_MODEL
+            and (au_body := _171000au_body(self.message_type, self.body_type, body))
+            is not None
+        ):
+            self.set_body(au_body)
         elif (
             self.message_type
             in [MessageType.set, MessageType.notify1, MessageType.query]

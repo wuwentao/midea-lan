@@ -735,9 +735,9 @@ def _temp_or_none(raw: int) -> int | None:
 
 def _signed_temperature(raw: int) -> int:
     """Decode a signed 8-bit C3 X10/X05 sensor temperature in degC."""
-    # The 171H120F Lua signed-byte list omits tempTf and tempT2, but hardware
-    # observations show sub-zero TF and T2 readings encoded as two's-complement
-    # bytes. Apply the same conversion to both in legacy X10 and X05 messages.
+    # The 171H120F Lua signed-byte list omits tempTf but includes tempT2. Hardware
+    # observations show sub-zero TF readings encoded as two's-complement bytes.
+    # Apply the same conversion to TF and T2 in legacy X10 and X05 messages.
     return raw - 256 if raw > TEMP_NEG_VALUE else raw
 
 

@@ -8,6 +8,7 @@ import pytest
 from midealan.const import ProtocolVersion
 from midealan.crc8 import calculate
 from midealan.devices.ac.message import (
+    _AIR_RECORD_QUERY_TAGS,
     _B1_DEFAULT_PROPERTIES,
     _B1_MAX_CAPABILITY_BATCHES,
     _B1_MAX_PROPERTIES_PER_BATCH,
@@ -37,6 +38,7 @@ from midealan.devices.ac.message import (
     MessageSubProtocolSet,
     PowerFormats,
     PowerQuery,
+    PropertiesAirQuery,
     PropertiesCapsQuery,
     PropertiesCapsQuery1,
     PropertiesDefaultQuery,
@@ -471,7 +473,10 @@ class TestTagDatasets:
     def test_dataset_sizes(self) -> None:
         """Test each dataset has the expected number of tags."""
         assert len(COMMON_TAGS) == 16
-        assert len(PROPERTIES_TAGS) == 25
+        # purify (0x0232) and humidify (0x0235) are intentionally excluded from
+        # PROPERTIES_TAGS; they are queried only via the isolated,
+        # model-gated PropertiesAirQuery (see test_air_record_query_tags).
+        assert len(PROPERTIES_TAGS) == 23
         assert len(CAPABILITY_ONLY_TAGS) == 19
 
     def test_common_tags_included_in_properties(self) -> None:
@@ -504,6 +509,47 @@ class TestTagDatasets:
         assert int(CapabilityTag.body_check) in CAPABILITY_ONLY_TAGS
         assert int(CapabilityTag.eco) in CAPABILITY_ONLY_TAGS
         assert int(CapabilityTag.filter_remind) in CAPABILITY_ONLY_TAGS
+
+    def test_air_record_query_tags(self) -> None:
+        """Test purify/humidify are isolated-query-only, not in the datasets."""
+        # They are neither B5-only (CAPABILITY_ONLY_TAGS) nor part of the shared
+        # B1 allowlist; the isolated PropertiesAirQuery carries them instead.
+        assert int(CapabilityTag.purify) not in PROPERTIES_TAGS
+        assert int(CapabilityTag.humidify) not in PROPERTIES_TAGS
+        assert int(CapabilityTag.purify) not in CAPABILITY_ONLY_TAGS
+        assert int(CapabilityTag.humidify) not in CAPABILITY_ONLY_TAGS
+        assert (
+            int(CapabilityTag.purify),
+            int(CapabilityTag.humidify),
+        ) == _AIR_RECORD_QUERY_TAGS
+        # fresh_air_1 (0x0233) is a plain default B1 property, not isolated.
+        assert int(CapabilityTag.fresh_air_1) in PROPERTIES_TAGS
+        assert int(CapabilityTag.fresh_air_1) not in _AIR_RECORD_QUERY_TAGS
+
+    def test_air_tags_never_collected_into_shared_query(self) -> None:
+        """Test advertising purify/humidify never adds them to shared batches."""
+        # Even if a device advertised them in B5, collect_capability_properties
+        # must not place them in the shared dynamic query (the empty-list poison
+        # at https://github.com/wuwentao/midea_ac_lan/issues/987).
+        collected = _PropertiesCapsQueryBase.collect_capability_properties(
+            {
+                CapabilityTag.purify.name: True,
+                CapabilityTag.humidify.name: True,
+            },
+        )
+        assert int(CapabilityTag.purify) not in collected
+        assert int(CapabilityTag.humidify) not in collected
+
+    def test_isolated_air_query_body(self) -> None:
+        """Test PropertiesAirQuery packs exactly the two air tags."""
+        query = PropertiesAirQuery(3)
+        assert query.properties == _AIR_RECORD_QUERY_TAGS
+        body = query._body
+        # One length byte, then little-endian [low, high] per tag.
+        assert body[0] == len(_AIR_RECORD_QUERY_TAGS)
+        assert bytes(body[1:]) == bytes(
+            [0x32, 0x02, 0x35, 0x02],
+        )
 
 
 class TestFormatPropertyTags:

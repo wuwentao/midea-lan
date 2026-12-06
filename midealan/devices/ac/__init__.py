@@ -37,6 +37,7 @@ from .message import (
     MessageSubProtocolSet,
     PowerFormats,
     PowerQuery,
+    PropertiesAirQuery,
     PropertiesCapsQuery,
     PropertiesCapsQuery1,
     PropertiesDefaultQuery,
@@ -220,6 +221,11 @@ class ACModelCapabilities:
     attributes: frozenset[DeviceAttributes] = frozenset()
     uses_bb_protocol: bool = False
     has_bb_fresh_air: bool = False
+    # COLMO-class micro-climate air records (purify/humidify shared blower).
+    # The hardware answers isolated B1 queries for these tags but never
+    # advertises them in B5, so the feature is force-enabled per model/subtype
+    # instead of being capability-driven.
+    supports_air_records: bool = False
 
 
 DEFAULT_AC_MODEL_CAPABILITIES = ACModelCapabilities()
@@ -238,7 +244,24 @@ AC_MODEL_CAPABILITIES = {
         uses_bb_protocol=True,
         has_bb_fresh_air=True,
     ),
+    # COLMO air conditioner: exposes purify/humidify/fresh-air micro-climate
+    # records over isolated B1 queries but advertises none of them in B5.
+    # Force-enable the air feature for this exact model/subtype; other models
+    # keep the default capability-driven behaviour and never query the records.
+    # Add further verified model/subtype rows here to extend support.
+    # https://github.com/wuwentao/midea_ac_lan/issues/1158
+    ("22019023", 44204): ACModelCapabilities(supports_air_records=True),
 }
+
+# Capability flag names seeded for supports_air_records models, so the air
+# controls (purify/fresh_air/humidify) are offered and their records decoded
+# even though the hardware advertises none of them in B5. Customize still wins
+# over these (see the capabilities property), so a user can force one off.
+_AIR_CAPABILITY_FLAGS: tuple[str, ...] = (
+    CapabilityTag.purify.name,
+    CapabilityTag.fresh_air_1.name,
+    CapabilityTag.humidify.name,
+)
 
 # The 0x7e new-protocol temperature payload layout is verified only for model
 # 22013279, whose C0 temperature fields are stale. Model 22251759 / subtype
@@ -466,8 +489,9 @@ class MideaACDevice(MideaDevice):
         # Raw shared-blower air records (purify/fresh_air/humidify) keyed by
         # tag, as last reported by the device. A set echoes the stored record
         # and changes only the power/speed bytes, so model sub-fields (CO2/PM
-        # thresholds, modes) are never cleared. No (model, subtype) gating:
-        # the records are populated purely from what the device reports.
+        # thresholds, modes) are never cleared. The cache is filled purely from
+        # what the device reports; which models query the records at all is
+        # gated by ACModelCapabilities.supports_air_records (see build_query).
         self._air_records: dict[int, bytearray] = {}
         self._model_capabilities = AC_MODEL_CAPABILITIES.get(
             self._model_key,
@@ -491,6 +515,12 @@ class MideaACDevice(MideaDevice):
         # mostly booleans, but some are ints (e.g. rate_select level count) or a
         # nested per-mode setpoint-limit map (the "temperature" key).
         self._capabilities: dict[str, CapabilityValue] = {}
+        # Force-enable the micro-climate air flags for verified models. The
+        # hardware never advertises them in B5, so seed them here; the B5 reply
+        # only ever merges into this dict (never clears it), so an empty reply
+        # keeps the seed, and customize still overrides it.
+        if self._model_capabilities.supports_air_records:
+            self._capabilities.update(dict.fromkeys(_AIR_CAPABILITY_FLAGS, True))
         # user-provided capability overrides from customize. Merged over the
         # B5-parsed values (see the capabilities property), so a user can force
         # a feature the B5 query missed, or disable one it reported in error.
@@ -541,8 +571,9 @@ class MideaACDevice(MideaDevice):
 
         The purify (0x0232), fresh_air (0x0233) and humidify (0x0235) air
         records share one blower-speed byte. The options are offered whenever
-        the device advertises any of those capabilities (capability-driven, no
-        model gating); otherwise the control stays hidden (empty list).
+        any of those capabilities is truthy, whether the device advertised it
+        in B5 or a supports_air_records model seeded it (see __init__);
+        otherwise the control stays hidden (empty list).
         """
         if any(
             self.capabilities.get(tag.name)
@@ -695,6 +726,23 @@ class MideaACDevice(MideaDevice):
             _LOGGER.debug(
                 "[%s] No capability properties to query (default properties only)",
                 self._device_id,
+            )
+
+        # COLMO-class models answer an isolated B1 query for the purify/humidify
+        # air records but never advertise them in B5, so the dynamic batches
+        # above cannot pick them up. Append a dedicated query, kept apart from
+        # those batches so one empty-list air reply cannot poison the shared
+        # default properties. fresh_air_1 (0x0233) is already covered by the
+        # default query.
+        # https://github.com/wuwentao/midea_ac_lan/issues/987
+        if self._model_capabilities.supports_air_records:
+            air_query = PropertiesAirQuery(self._message_protocol_version)
+            queries.append(air_query)
+            _LOGGER.debug(
+                "[%s] PropertiesAirQuery: %d properties [%s]",
+                self._device_id,
+                len(air_query.properties),
+                format_property_tags(air_query.properties),
             )
 
         queries.extend(

@@ -869,18 +869,17 @@ PROPERTIES_TAGS: frozenset[int] = COMMON_TAGS | frozenset(
         CapabilityTag.fresh_air_1,  # 0x0233
         CapabilityTag.degerming,  # 0x005A
         CapabilityTag.light_sensitive,  # 0x0208
-        # Micro-climate air records (purify 0x0232, humidify 0x0235). These sit
-        # beside fresh_air_1 (0x0233): all three are new-protocol B1 records
-        # that carry a live power/speed payload, so they are collected into the
-        # capability-driven B1 query only when the device advertises them in
-        # its B5 capabilities. Pending confirmation from a real device's init
-        # debug log that B5 advertises these flags and the B1 query returns the
-        # records; if a model advertises but rejects the B1 query, move them
-        # back to CAPABILITY_ONLY_TAGS and add a dedicated isolated query.
-        CapabilityTag.purify,  # 0x0232
-        CapabilityTag.humidify,  # 0x0235
     },
 )
+# purify (0x0232) and humidify (0x0235) are deliberately NOT in PROPERTIES_TAGS.
+# The verified COLMO-class hardware answers isolated B1 queries for these two air
+# records but never advertises them in its B5 capabilities, so the shared
+# capability-driven B1 query (collect_capability_properties) cannot and must not
+# carry them: a model that answers one air tag with an empty list would suppress
+# the shared default properties in the same frame. They are queried only through
+# the model-gated isolated PropertiesAirQuery below. fresh_air_1 (0x0233) stays
+# here because it is already a plain B1 default property.
+# https://github.com/wuwentao/midea_ac_lan/issues/987
 
 # CAPABILITY_ONLY_TAGS: tags that only ever appear in B5 capability
 # advertisements, never as valid B1 query tags. Devices reply with an empty
@@ -922,6 +921,16 @@ _B1_DEFAULT_PROPERTIES: tuple[int, ...] = (
     int(CapabilityTag.fresh_air_2),
     int(CapabilityTag.wind_lr_angle),
     int(CapabilityTag.wind_ud_angle),
+)
+
+# Micro-climate air records queried by the isolated PropertiesAirQuery. purify
+# (0x0232) and humidify (0x0235) only; fresh_air_1 (0x0233) is omitted because it
+# is already a default B1 property (see _B1_DEFAULT_PROPERTIES). Sent only for
+# models whose ACModelCapabilities.supports_air_records is set, kept out of the
+# shared dynamic batches so one empty-list air reply cannot poison them.
+_AIR_RECORD_QUERY_TAGS: tuple[int, ...] = (
+    int(CapabilityTag.purify),
+    int(CapabilityTag.humidify),
 )
 
 # Maximum properties per B1 query batch. Verified device boundary on COLMO CA3
@@ -1060,6 +1069,29 @@ class PropertiesCapsQuery(_PropertiesCapsQueryBase):
 
 class PropertiesCapsQuery1(_PropertiesCapsQueryBase):
     """Second dynamic capability properties query batch."""
+
+
+class PropertiesAirQuery(_PropertiesCapsQueryBase):
+    """Isolated B1 query for micro-climate air records (purify, humidify).
+
+    The verified COLMO-class hardware (model 22019023 / subtype 44204) answers
+    B1 queries for purify (0x0232) and humidify (0x0235) but never advertises
+    them in its B5 capabilities, so collect_capability_properties never picks
+    them up. The device layer appends this fixed query only for models whose
+    ACModelCapabilities.supports_air_records is set. It stays separate from the
+    shared dynamic batches so a model that answers one air tag with an empty
+    list cannot suppress the shared default properties in the same frame; see
+    https://github.com/wuwentao/midea_ac_lan/issues/987. fresh_air_1 (0x0233)
+    is omitted because it is already a default B1 property queried by
+    PropertiesDefaultQuery.
+    """
+
+    def __init__(self, protocol_version: int) -> None:
+        """Initialize the isolated micro-climate air-record query."""
+        super().__init__(
+            protocol_version=protocol_version,
+            properties_subset=list(_AIR_RECORD_QUERY_TAGS),
+        )
 
 
 class MessageSubProtocol(MessageACBase):

@@ -28,6 +28,7 @@ from midealan.devices.ac.message import (
     MessageSubProtocolSet,
     PowerFormats,
     PowerQuery,
+    PropertiesAirQuery,
     PropertiesCapsQuery,
     PropertiesCapsQuery1,
     PropertiesDefaultQuery,
@@ -149,7 +150,7 @@ class TestMideaACDevice:
 
     def test_air_records_decode_from_a_live_notification(self) -> None:
         """Decode purify/humidify switches and the shared blower speed."""
-        device = self._make_device("test_model", 1)
+        device = self._make_device("22019023", 44204)
         status = device.process_message(
             bytes.fromhex(
                 "aa34ac00000000000105"
@@ -174,7 +175,7 @@ class TestMideaACDevice:
 
     def test_air_set_preserves_reported_sensor_fields(self) -> None:
         """Echo the device record and change only the power byte on a switch."""
-        device = self._make_device("test_model", 1)
+        device = self._make_device("22019023", 44204)
         device.process_message(
             bytes.fromhex(
                 "aa1aac00000000000105b5013202090228001e001e001c0001a21c",
@@ -193,7 +194,7 @@ class TestMideaACDevice:
 
     def test_shared_speed_write_targets_only_active_records(self) -> None:
         """Rewrite the shared speed byte of every currently-on record."""
-        device = self._make_device("test_model", 1)
+        device = self._make_device("22019023", 44204)
         device.process_message(
             bytes.fromhex(
                 "aa34ac00000000000105"
@@ -215,7 +216,7 @@ class TestMideaACDevice:
 
     def test_shared_speed_write_noop_when_all_air_off(self) -> None:
         """Send nothing when no air function is active to carry the speed."""
-        device = self._make_device("test_model", 1)
+        device = self._make_device("22019023", 44204)
         device.process_message(
             bytes.fromhex(
                 "aa34ac00000000000103b103320200090164001e001e001f00"
@@ -229,15 +230,19 @@ class TestMideaACDevice:
             device.set_attribute("auxiliary_fan_mode", "medium")
         send.assert_not_called()
 
-    def test_air_attributes_present_and_capability_driven(self) -> None:
-        """Expose the three air attributes on every model, options via B5."""
+    def test_air_capability_enabled_by_b5_advertisement(self) -> None:
+        """Enable the air options on any model that advertises them in B5.
+
+        This is the default capability-driven path, kept for generality: a model
+        that is not force-enabled in AC_MODEL_CAPABILITIES still gains the
+        controls if its B5 reply advertises the flags. The three air attributes
+        are always declared regardless.
+        """
         device = self._make_device("test_model", 1)
-        # Attributes are always declared (capability-/customize-driven), not
-        # gated by model or subtype.
         assert "humidify" in device.attributes
         assert "purify" in device.attributes
         assert "auxiliary_fan_mode" in device.attributes
-        # Without the B5 capability flags, no shared-blower options are offered.
+        # An ungated model with no advertisement offers no shared-blower options.
         assert device.auxiliary_fan_modes == []
         device.process_message(
             self._b5_capability_response(
@@ -250,29 +255,70 @@ class TestMideaACDevice:
         assert device.capabilities.get("humidify")
         assert device.auxiliary_fan_modes == ["low", "medium", "high", "full"]
 
-    def test_air_records_queried_only_when_advertised(self) -> None:
-        """Query purify/humidify via the dynamic B1 flow once advertised."""
+    def test_air_capabilities_seeded_for_colmo_model(self) -> None:
+        """Force-enable the air flags for the verified model without any B5.
+
+        The COLMO hardware (22019023 / 44204) never advertises these flags, so
+        the model gate seeds them at init and the controls become usable.
+        """
+        device = self._make_device("22019023", 44204)
+        assert device.capabilities.get("purify")
+        assert device.capabilities.get("fresh_air_1")
+        assert device.capabilities.get("humidify")
+        assert device.auxiliary_fan_modes == ["low", "medium", "high", "full"]
+
+    def test_air_isolated_query_appended_for_colmo(self) -> None:
+        """Append the isolated air query only for the gated model."""
+        device = self._make_device("22019023", 44204)
+        queries = device.build_query()
+        air_queries = [q for q in queries if isinstance(q, PropertiesAirQuery)]
+        assert len(air_queries) == 1
+        assert air_queries[0].properties == (
+            int(CapabilityTag.purify),
+            int(CapabilityTag.humidify),
+        )
+        # The air tags never ride in the shared dynamic batches; see
+        # https://github.com/wuwentao/midea_ac_lan/issues/987.
+        for query in queries:
+            if isinstance(query, (PropertiesCapsQuery, PropertiesCapsQuery1)):
+                assert int(CapabilityTag.purify) not in query.properties
+                assert int(CapabilityTag.humidify) not in query.properties
+
+    def test_air_feature_absent_on_other_models(self) -> None:
+        """Leave other models untouched: no seeding and no isolated query."""
         device = self._make_device("test_model", 1)
-        # Before any capability response, the air tags are not queried.
-        assert not any(
-            int(CapabilityTag.purify) in getattr(q, "properties", ())
-            for q in device.build_query()
+        assert not device.capabilities.get("purify")
+        assert not device.capabilities.get("humidify")
+        assert not device.capabilities.get("fresh_air_1")
+        assert device.auxiliary_fan_modes == []
+        assert not any(isinstance(q, PropertiesAirQuery) for q in device.build_query())
+        # The shared attributes still exist, at their defaults.
+        assert device.get_attribute("purify") is None
+        assert device.get_attribute("auxiliary_fan_mode") is None
+
+    def test_air_customize_can_disable_seeded_capability(self) -> None:
+        """Keep customize able to override a seeded air flag (high priority)."""
+        device = MideaACDevice(
+            name="COLMO Custom Device",
+            device_id=2,
+            ip_address="192.168.1.2",
+            port=12345,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V1,
+            model="22019023",
+            subtype=44204,
+            customize='{"capabilities": {"purify": false}}',
         )
-        device.process_message(
-            self._b5_capability_response(
-                CapabilityTag.purify,
-                CapabilityTag.humidify,
-            ),
-        )
-        queried: set[int] = set()
-        for query in device.build_query():
-            queried.update(getattr(query, "properties", ()))
-        assert int(CapabilityTag.purify) in queried
-        assert int(CapabilityTag.humidify) in queried
+        # Customize overrides the seed for purify; humidify/fresh_air remain, so
+        # the shared blower options stay available.
+        assert not device.capabilities.get("purify")
+        assert device.capabilities.get("humidify")
+        assert device.auxiliary_fan_modes == ["low", "medium", "high", "full"]
 
     def test_air_set_noop_without_a_reported_record(self) -> None:
         """Send nothing for a switch whose record the device never reported."""
-        device = self._make_device("test_model", 1)
+        device = self._make_device("22019023", 44204)
         # Only the humidify record was reported; a purify set has nothing to
         # echo, so no frame is built.
         device.process_message(

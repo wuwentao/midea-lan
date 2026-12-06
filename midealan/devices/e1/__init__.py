@@ -1,8 +1,9 @@
 """Midea lan E1 device."""
 
 import logging
+from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Unpack, cast
+from typing import TYPE_CHECKING, Any, Literal, Unpack, cast
 
 from midealan.const import DeviceType
 from midealan.device import MideaDevice, MideaDeviceInitKwargs
@@ -16,18 +17,174 @@ from .message import (
     WORK_STATUS_CANCEL_ORDER,
     WORK_STATUS_ORDER,
     WORK_STATUS_WORK,
+    MessageDrySetting,
     MessageE1Response,
     MessageLock,
     MessageOperator,
     MessagePower,
     MessageQuery,
     MessageStorage,
+    MessageStorageSetTime,
     MessageWork,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
 MAX_DELAY_MINUTES = 24 * 60
+MAX_STORAGE_HOURS = 72
+# Models whose exact vendor Lua encodes the independent dryswitch (0x81 body[9])
+# and air_set_hour (0x86 body[1]) commands and decodes the same status bits.
+# The value is the last Lua bodyBytes index the model's own script pads with
+# 0xFF for the dryswitch command. 7600644C is hardware-verified on subtype 3;
+# the others are confirmed against their per-model vendor scripts only, so they
+# stay opt-in in the integration.
+_DRY_STORAGE_SETTINGS_MODELS = {
+    "7600002B": 13,
+    "760001EC": 10,
+    "760RX20S": 10,
+}
+_DRY_STORAGE_SETTINGS_VERIFIED_DEVICE = ("7600644C", 3, 11)
+
+# Complete European program profile from the exact 760001EC Lua. Keep
+# established shared state values where their meaning is equivalent. Model
+# capabilities separately filter this profile to the programs advertised in
+# the Midea app.
+_EUROPEAN_MODES = {
+    0x00: "neutral_gear",
+    0x01: "auto_wash",
+    0x02: "strong_wash",
+    0x03: "universal_wash",
+    0x04: "eco_wash",
+    0x05: "glass_wash",
+    0x06: "90min",
+    0x07: "fast_wash",
+    0x08: "soak_wash",
+    0x09: "hour_wash",
+    0x0A: "3in1",
+    0x0B: "auto_heavy",
+    0x0C: "party",
+    0x0D: "whisper_wash",
+    0x0E: "auto_daily",
+    0x0F: "kill_germ",
+    0x10: "self_clean",
+    0x11: "auto_glass",
+    0x12: "baby_care",
+    0x13: "fruit_wash",
+    0x14: "45min",
+    0x15: "anion1",
+    0x16: "anion2",
+    0x17: "anion3",
+    0x19: "low_degree",
+    0x1A: "dry_only",
+    0x1B: "dry_only_2h",
+    0x1C: "dry_only_3h",
+    0x1D: "dry_only_4h",
+    0x1E: "hot_air_1",
+    0x1F: "hot_air_2",
+    0x20: "hot_air_3",
+}
+
+
+@dataclass(frozen=True)
+class E1ModelCapabilities:
+    """Model-specific E1 program and wash-option metadata."""
+
+    mode_codes: tuple[int, ...]
+    mode_profile: Literal["legacy", "european"] = "legacy"
+    additional_options: tuple[int, ...] = ()
+    estimated_energy: tuple[tuple[int, float], ...] = ()
+    estimated_water: tuple[tuple[int, float], ...] = ()
+
+
+# Program lists and consumption figures come from the corresponding product
+# manuals or Midea app. Consumption values are fixed estimates per completed
+# program, not measurements reported by the appliance.
+_MODEL_CAPABILITIES = {
+    "7600024L": E1ModelCapabilities(
+        mode_codes=(0x0D, 0x04, 0x08, 0x06, 0x02, 0x0B, 0x0A),
+        estimated_energy=(
+            (0x0D, 0.765),
+            (0x04, 0.99),
+            (0x02, 1.28),
+            (0x06, 0.91),
+            (0x08, 0.02),
+            (0x0A, 1.524),
+            (0x0B, 1.625),
+        ),
+        estimated_water=(
+            (0x0D, 9.9),
+            (0x04, 10.4),
+            (0x02, 13.9),
+            (0x06, 10.4),
+            (0x08, 3.4),
+            (0x0A, 10.3),
+            (0x0B, 13.3),
+        ),
+    ),
+    # MDWPF1433CSS-W-EU manual programme table. Only ECO is measured to
+    # EN 60436; the remaining figures are indicative.
+    "76000228": E1ModelCapabilities(
+        mode_codes=(0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0D, 0x0F, 0x10),
+        mode_profile="european",
+        additional_options=(0, 2),
+        estimated_energy=(
+            (0x02, 1.615),
+            (0x03, 1.23),
+            (0x04, 0.746),
+            (0x05, 0.995),
+            (0x06, 1.18),
+            (0x07, 0.82),
+            (0x08, 0.018),
+            (0x0D, 0.771),
+            (0x0F, 1.815),
+            (0x10, 1.405),
+        ),
+        estimated_water=(
+            (0x02, 18.6),
+            (0x03, 14.8),
+            (0x04, 10.2),
+            (0x05, 14.8),
+            (0x06, 11.9),
+            (0x07, 11.3),
+            (0x08, 4.1),
+            (0x0D, 10.2),
+            (0x0F, 14.9),
+            (0x10, 15.1),
+        ),
+    ),
+    "760001EC": E1ModelCapabilities(
+        mode_codes=(0x04, 0x01, 0x02, 0x06, 0x07, 0x0D, 0x05, 0x0F, 0x10, 0x15),
+        mode_profile="european",
+        additional_options=(0, 1, 2, 3),
+        estimated_energy=(
+            (0x04, 0.660),
+            (0x01, 1.51),
+            (0x02, 1.352),
+            (0x06, 1.120),
+            (0x07, 0.810),
+            (0x0D, 1.202),
+            (0x05, 0.910),
+            (0x0F, 1.281),
+            (0x10, 1.106),
+            # Contributor-supplied Ion Dishfresh estimate; unlike the wash
+            # figures above, it is not listed in the manual's program table.
+            (0x15, 0.030),
+        ),
+        # No measured water figure is available for 0x15. Omitting it avoids
+        # treating an unknown estimate as zero consumption.
+        estimated_water=(
+            (0x04, 8.0),
+            (0x01, 13.1),
+            (0x02, 13.5),
+            (0x06, 9.6),
+            (0x07, 9.9),
+            (0x0D, 11.4),
+            (0x05, 11.2),
+            (0x0F, 12.6),
+            (0x10, 9.7),
+        ),
+    ),
+}
 
 
 class DeviceAttributes(StrEnum):
@@ -44,8 +201,10 @@ class DeviceAttributes(StrEnum):
     uv = "uv"
     dry = "dry"
     dry_status = "dry_status"
+    dry_setting = "dry_setting"
     storage = "storage"
     storage_status = "storage_status"
+    storage_set_time = "storage_set_time"
     time_remaining = "time_remaining"
     progress = "progress"
     storage_remaining = "storage_remaining"
@@ -155,7 +314,7 @@ class MideaE1Device(MideaDevice):
                 DeviceAttributes.delay_remaining: 0,
                 DeviceAttributes.delay_minutes: 0,
                 DeviceAttributes.program: None,
-                DeviceAttributes.door_auto_open_setting: False,
+                DeviceAttributes.door_auto_open_setting: None,
                 DeviceAttributes.additional_setting: 0,
                 DeviceAttributes.wash_region_setting: 0,
                 DeviceAttributes.water_level_setting: 0,
@@ -177,6 +336,9 @@ class MideaE1Device(MideaDevice):
                 DeviceAttributes.light_strip_on: None,
             },
         )
+        if self._supports_dry_storage_settings():
+            self._attributes[DeviceAttributes.dry_setting] = None
+            self._attributes[DeviceAttributes.storage_set_time] = None
         self._modes = {
             0x00: "neutral_gear",  # BYTE_MODE_NEUTRAL_GEAR
             0x01: "auto_wash",  # BYTE_MODE_AUTO_WASH
@@ -225,7 +387,7 @@ class MideaE1Device(MideaDevice):
         }
         # Door auto-open to send with the next work/order command. Kept apart
         # from the door_auto_open attribute, which status replies overwrite.
-        self._door_auto_open_setting = False
+        self._door_auto_open_setting: bool | None = None
         # Wash parameters to send with the next work/order command. Kept apart
         # from their reported attributes, which status replies overwrite.
         self._wash_param_settings: dict[DeviceAttributes, int] = dict.fromkeys(
@@ -244,12 +406,56 @@ class MideaE1Device(MideaDevice):
         """
         return self._modes.copy()
 
+    @property
+    def _active_modes(self) -> dict[int, str]:
+        """Return the complete protocol mode profile for this model."""
+        capabilities = _MODEL_CAPABILITIES.get(self.model)
+        if capabilities and capabilities.mode_profile == "european":
+            return _EUROPEAN_MODES
+        return self._modes
+
+    @property
+    def supported_modes(self) -> dict[int, str]:
+        """Return work modes supported by this model in display order."""
+        capabilities = _MODEL_CAPABILITIES.get(self.model)
+        if capabilities is None:
+            return {code: name for code, name in self._modes.items() if code != 0}
+        modes = self._active_modes
+        return {code: modes[code] for code in capabilities.mode_codes if code in modes}
+
+    def get_attribute_options(self, attr: str) -> list[str]:
+        """Return model-specific options for a configurable E1 attribute."""
+        if attr in (DeviceAttributes.mode, DeviceAttributes.program):
+            return list(self.supported_modes.values())
+        if attr == DeviceAttributes.additional_setting:
+            capabilities = _MODEL_CAPABILITIES.get(self.model)
+            return (
+                [str(option) for option in capabilities.additional_options]
+                if capabilities
+                else []
+            )
+        return []
+
+    def get_estimated_consumption(
+        self,
+        kind: Literal["energy", "water"],
+    ) -> dict[int, float]:
+        """Return fixed per-program consumption estimates for this model."""
+        capabilities = _MODEL_CAPABILITIES.get(self.model)
+        if capabilities is None:
+            return {}
+        if kind == "energy":
+            return dict(capabilities.estimated_energy)
+        if kind == "water":
+            return dict(capabilities.estimated_water)
+        raise ValueError(kind)
+
     def build_query(self) -> list[MessageQuery]:
         """Midea E1 device build query."""
         return [MessageQuery(self._message_protocol_version)]
 
     def _check_mode(self, mode: int) -> None:
-        if mode not in self._modes:
+        if mode not in self._active_modes:
             msg = f"[e1] Unsupported work mode: {mode}"
             raise ValueWrongType(msg)
 
@@ -257,15 +463,34 @@ class MideaE1Device(MideaDevice):
         """Return the code of the current work mode, 0 if unknown."""
         mode_name = self.get_attribute(DeviceAttributes.mode)
         return next(
-            (code for code, name in self._modes.items() if name == mode_name),
-            0,
+            (code for code, name in self._active_modes.items() if name == mode_name),
+            next(
+                (code for code, name in self._modes.items() if name == mode_name),
+                0,
+            ),
         )
 
     def _resolve_mode(self, mode: object) -> int:
-        """Return the mode code for a code or name, validated."""
+        """Return a code using the legacy public ``modes`` name semantics."""
         if isinstance(mode, str):
             mode = next(
                 (code for code, name in self._modes.items() if name == mode),
+                next(
+                    (code for code, name in self._active_modes.items() if name == mode),
+                    -1,
+                ),
+            )
+        if isinstance(mode, bool) or not isinstance(mode, int):
+            msg = f"[e1] Unsupported work mode: {mode}"
+            raise ValueWrongType(msg)
+        self._check_mode(mode)
+        return mode
+
+    def _resolve_profile_mode(self, mode: object) -> int:
+        """Return a code using this model's active protocol profile."""
+        if isinstance(mode, str):
+            mode = next(
+                (code for code, name in self._active_modes.items() if name == mode),
                 -1,
             )
         if isinstance(mode, bool) or not isinstance(mode, int):
@@ -303,11 +528,12 @@ class MideaE1Device(MideaDevice):
     ) -> MessageWork:
         """Build the E1 work command from the current state.
 
-        Explicit callers may override ``mode``, ``delay_minutes`` and
-        ``door_auto_open``; anything left as ``None`` falls back to the stored
-        attribute, so a plain ``set_attribute`` write reuses the device state.
-        The wash parameters (additional, wash_region, water_level,
-        water_strong_level) always ride along from their stored values.
+        Explicit callers may override ``mode`` and ``delay_minutes``; values
+        left as ``None`` fall back to the stored attribute. ``door_auto_open``
+        is tri-state: None leaves the device setting unchanged, while True and
+        False explicitly enable or disable it. The wash parameters (additional,
+        wash_region, water_level, water_strong_level) always ride along from
+        their stored values.
         """
         message = MessageWork(self._message_protocol_version)
         message.work_status = work_status
@@ -315,9 +541,7 @@ class MideaE1Device(MideaDevice):
         message.delay_minutes = (
             self._stored_delay_minutes() if delay_minutes is None else delay_minutes
         )
-        message.door_auto_open = (
-            self._stored_door_auto_open() if door_auto_open is None else door_auto_open
-        )
+        message.door_auto_open = door_auto_open
         message.additional = self._wash_param_settings[DeviceAttributes.additional]
         message.wash_region = self._wash_param_settings[DeviceAttributes.wash_region]
         message.water_level = self._wash_param_settings[DeviceAttributes.water_level]
@@ -326,7 +550,12 @@ class MideaE1Device(MideaDevice):
         ]
         return message
 
-    def set_work_mode(self, mode: int | str, *, door_auto_open: bool = False) -> None:
+    def set_work_mode(
+        self,
+        mode: int | str,
+        *,
+        door_auto_open: bool | None = None,
+    ) -> None:
         """Set the dishwasher work mode and start the selected program.
 
         ``mode`` may be a numeric code or a mode name.
@@ -349,7 +578,7 @@ class MideaE1Device(MideaDevice):
             ),
         )
 
-    def start_work(self, *, door_auto_open: bool = False) -> None:
+    def start_work(self, *, door_auto_open: bool | None = None) -> None:
         """Start the dishwasher using its currently selected work mode.
 
         Raises
@@ -399,7 +628,7 @@ class MideaE1Device(MideaDevice):
         mode: int,
         minutes: int,
         *,
-        door_auto_open: bool = False,
+        door_auto_open: bool | None = None,
     ) -> None:
         """Start the given work mode after a delay in minutes.
 
@@ -463,7 +692,7 @@ class MideaE1Device(MideaDevice):
                 elif status == DeviceAttributes.progress:
                     self._attributes[status] = self._progress.get(value)
                 elif status == DeviceAttributes.mode:
-                    self._attributes[status] = self._modes.get(value)
+                    self._attributes[status] = self._active_modes.get(value)
                 else:
                     self._attributes[status] = getattr(message, str(status))
                 new_status[str(status)] = self._attributes[status]
@@ -478,15 +707,32 @@ class MideaE1Device(MideaDevice):
         """Return the stored delay in minutes, 0 if unset."""
         return self._stored_int(DeviceAttributes.delay_minutes)
 
-    def _stored_door_auto_open(self) -> bool:
-        """Return the door auto-open setting for the next command."""
+    def _stored_door_auto_open(self) -> bool | None:
+        """Return the door auto-open setting, or None to leave it unchanged."""
         return self._door_auto_open_setting
+
+    def _supports_dry_storage_settings(self) -> bool:
+        """Whether this model's vendor protocol exposes both extra settings."""
+        return self._dry_settings_fill_end() is not None
+
+    def _dry_settings_fill_end(self) -> int | None:
+        """Return the model's 0xFF fill end, or None for unsupported models."""
+        if self.model in _DRY_STORAGE_SETTINGS_MODELS:
+            return _DRY_STORAGE_SETTINGS_MODELS[self.model]
+        (
+            verified_model,
+            verified_subtype,
+            verified_fill_end,
+        ) = _DRY_STORAGE_SETTINGS_VERIFIED_DEVICE
+        if self.model == verified_model and self.subtype == verified_subtype:
+            return verified_fill_end
+        return None
 
     def _selected_mode(self) -> int:
         """Return the program to start: the selected one, else the reported mode."""
         program = self.get_attribute(DeviceAttributes.program)
         if isinstance(program, str):
-            return self._resolve_mode(program)
+            return self._resolve_profile_mode(program)
         return self._current_mode()
 
     def _start_selected(self) -> None:
@@ -540,11 +786,16 @@ class MideaE1Device(MideaDevice):
         and the ``*_setting`` wash parameters (``additional``, ``wash_region``,
         ``water_level``, ``water_strong_level``) are the readable settings for the
         next start (writing the plain names sets them too), while the plain names
-        report what the device last sent.
+        report what the device last sent. Supported appliances also accept
+        ``dry_setting`` and ``storage_set_time`` as immediate writes; their
+        readable values are updated only by device reports.
         """
+        if attr in (DeviceAttributes.dry_setting, DeviceAttributes.storage_set_time):
+            self._set_dry_storage_setting(DeviceAttributes(attr), value)
+            return
         if attr == DeviceAttributes.mode:
             self.set_work_mode(
-                self._resolve_mode(value),
+                self._resolve_profile_mode(value),
                 door_auto_open=self._stored_door_auto_open(),
             )
             return
@@ -552,11 +803,13 @@ class MideaE1Device(MideaDevice):
             self._set_status(str(value))
             return
         if attr == DeviceAttributes.program:
-            mode = self._resolve_mode(value)
+            mode = self._resolve_profile_mode(value)
             if mode == 0:
                 msg = "[e1] No work mode selected"
                 raise ValueWrongType(msg)
-            self._attributes[DeviceAttributes.program] = self._modes[mode]
+            program = self._active_modes[mode]
+            self._attributes[DeviceAttributes.program] = program
+            self.update_all({str(DeviceAttributes.program): program})
             return
         if attr in _SETTING_TO_WASH_PARAM:
             attr = _SETTING_TO_WASH_PARAM[DeviceAttributes(attr)]
@@ -567,7 +820,9 @@ class MideaE1Device(MideaDevice):
                 int(value) if isinstance(value, float) and value.is_integer() else value
             )
             self._check_delay(minutes)
-            self._attributes[DeviceAttributes.delay_minutes] = cast("int", minutes)
+            delay_minutes = cast("int", minutes)
+            self._attributes[DeviceAttributes.delay_minutes] = delay_minutes
+            self.update_all({str(DeviceAttributes.delay_minutes): delay_minutes})
             return
         if attr in _WASH_PARAM_ATTRS:
             number = (
@@ -601,6 +856,37 @@ class MideaE1Device(MideaDevice):
             message = MessageStorage(self._message_protocol_version)
             message.storage = value
             self.build_send(message)
+
+    def _set_dry_storage_setting(
+        self,
+        attr: DeviceAttributes,
+        value: bool | float | str,
+    ) -> None:
+        """Send a supported setting without changing the last reported state."""
+        fill_end = self._dry_settings_fill_end()
+        if attr not in self._attributes or fill_end is None:
+            msg = f"[e1] {attr} is unsupported on this model/subtype"
+            raise ValueWrongType(msg)
+        if attr == DeviceAttributes.dry_setting:
+            if not isinstance(value, bool):
+                raise ValueWrongType("[e1] Expected bool for dry_setting")
+            self.build_send(
+                MessageDrySetting(
+                    self._message_protocol_version,
+                    enabled=value,
+                    fill_end=fill_end,
+                ),
+            )
+            return
+        if (
+            isinstance(value, (bool, str))
+            or not 0 <= value <= MAX_STORAGE_HOURS
+            or int(value) != value
+        ):
+            msg = f"[e1] Expected whole storage hours from 0 to {MAX_STORAGE_HOURS}"
+            raise ValueWrongType(msg)
+        message = MessageStorageSetTime(self._message_protocol_version, int(value))
+        self.build_send(message)
 
 
 class MideaAppliance(MideaE1Device):

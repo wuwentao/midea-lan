@@ -1,17 +1,27 @@
 """Test x9b Device."""
 
-from unittest.mock import patch
+from collections.abc import Awaitable
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from midealan.const import ProtocolVersion
-from midealan.devices.x9b import DeviceAttributes, MideaAppliance, MideaX9BDevice
+from midealan.device import MessageResult, ResponseException
+from midealan.devices.x9b import (
+    DeviceAttributes,
+    MideaAppliance,
+    MideaX9BDevice,
+)
 from midealan.devices.x9b.message import (
     MessageQuery,
+    MessageQueryCameraOta,
+    MessageSetCooking,
     MessageSetParam,
     MessageSetState,
+    X9BProtocol,
 )
-from midealan.exceptions import ValueOutOfRange, ValueWrongType
+from midealan.exceptions import SocketException, ValueOutOfRange, ValueWrongType
+from midealan.message import MessageType
 
 
 class TestMideaX9BDevice:
@@ -46,25 +56,349 @@ class TestMideaX9BDevice:
         assert DeviceAttributes("work_mode") == "work_mode"
 
     def test_build_query(self) -> None:
-        """The device builds a single status query."""
+        """An unidentified device receives every known protocol probe."""
         queries = self.device.build_query()
-        assert len(queries) == 1
-        assert isinstance(queries[0], MessageQuery)
+        assert [type(query) for query in queries] == [
+            MessageQuery,
+            MessageQueryCameraOta,
+        ]
+        assert self.device.protocol_flags == {
+            X9BProtocol.STATUS: False,
+            X9BProtocol.STATUS_V4: False,
+            X9BProtocol.CAMERA_OTA: False,
+        }
+
+    @pytest.mark.parametrize(
+        ("model", "sn8", "subtype"),
+        [
+            ("test_model", "700ZG249", 1),
+            ("S50E5", None, 99),
+            ("70100277", None, 2),
+            ("0BS5053W", None, 3),
+            ("unlisted", None, 255),
+        ],
+    )
+    def test_identity_does_not_select_protocol(
+        self,
+        model: str,
+        sn8: str | None,
+        subtype: int,
+    ) -> None:
+        """SN8, model and subtype never decide a wire protocol."""
+        device = self._make_device(model=model, sn8=sn8, subtype=subtype)
+        assert device.protocol_flags == {
+            X9BProtocol.STATUS: False,
+            X9BProtocol.STATUS_V4: False,
+            X9BProtocol.CAMERA_OTA: False,
+        }
+        assert [type(query) for query in device.build_query()] == [
+            MessageQuery,
+            MessageQueryCameraOta,
+        ]
+
+    def test_status_capability_stops_unknown_camera_probe(self) -> None:
+        """A standard response leaves only the standard query for refreshes."""
+        self.device._protocol_flags[X9BProtocol.STATUS] = True
+        assert [type(query) for query in self.device.build_query()] == [MessageQuery]
+
+    def test_camera_ota_capability_keeps_both_queries(self) -> None:
+        """A camera OTA response keeps its extension and common status queries."""
+        self.device._protocol_flags[X9BProtocol.CAMERA_OTA] = True
+        assert [type(query) for query in self.device.build_query()] == [
+            MessageQuery,
+            MessageQueryCameraOta,
+        ]
 
     def test_process_message(self) -> None:
-        """Known attributes are copied and unknown keys ignored."""
+        """Status attributes and the status capability come from the response."""
         with patch("midealan.devices.x9b.MessageX9BResponse") as mock_response:
             instance = mock_response.return_value
             instance.protocol_version = ProtocolVersion.V3
+            instance.response_protocol = X9BProtocol.STATUS
+            instance.detected_protocols = {X9BProtocol.STATUS}
+            instance.protocol_evidence = {X9BProtocol.STATUS: "status frame"}
             instance.attributes = {
                 "work_mode": "above_tube",
                 "lock": "on",
                 "not_an_attribute": 1,
             }
             new_status = self.device.process_message(b"")
+            self.device.process_message(b"")
         assert new_status == {"work_mode": "above_tube", "lock": "on"}
         assert self.device.attributes["work_mode"] == "above_tube"
         assert "not_an_attribute" not in self.device.attributes
+        assert self.device.supports_protocol(X9BProtocol.STATUS)
+        assert self.device._last_response_protocol == X9BProtocol.STATUS
+
+    def test_distinctive_response_enables_camera_ota_flag(self) -> None:
+        """A camera OTA response enables only its independent query capability."""
+        with patch("midealan.devices.x9b.MessageX9BResponse") as mock_response:
+            instance = mock_response.return_value
+            instance.protocol_version = ProtocolVersion.V3
+            instance.response_protocol = X9BProtocol.CAMERA_OTA
+            instance.detected_protocols = {X9BProtocol.CAMERA_OTA}
+            instance.protocol_evidence = {
+                X9BProtocol.CAMERA_OTA: "camera OTA frame",
+            }
+            instance.attributes = {
+                "ota_status_hardware": "camera",
+                "camera_version": "V1.2.3",
+            }
+            self.device.process_message(b"camera response")
+        assert self.device.supports_protocol(X9BProtocol.CAMERA_OTA)
+        assert not self.device.supports_protocol(X9BProtocol.STATUS_V4)
+        assert [type(query) for query in self.device.build_query()] == [
+            MessageQuery,
+            MessageQueryCameraOta,
+        ]
+        mock_response.assert_called_once_with(
+            b"camera response",
+            status_v4_protocol=False,
+        )
+
+    def test_status_v4_controls_are_read_only(self) -> None:
+        """Unverified VALUE_VERSION=4 controls are ignored until device testing."""
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute("power", value=True)
+        mock_send.assert_not_called()
+
+    def test_status_v4_blocks_direct_set_commands(self) -> None:
+        """The outbound path also blocks V4 structured and custom set commands."""
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        with patch.object(device, "send_message") as mock_send:
+            device.build_send(MessageSetCooking(ProtocolVersion.V3))
+            mock_send.assert_not_called()
+            device.send_command(MessageType.set, bytearray([0x01]))
+            mock_send.assert_not_called()
+            device.build_send(MessageQuery(ProtocolVersion.V3), query=True)
+            mock_send.assert_called_once()
+            assert mock_send.call_args.kwargs == {"query": True}
+
+    def test_camera_ota_alone_does_not_block_standard_set(self) -> None:
+        """An OTA extension response alone does not select the V4 write layout."""
+        self.device._protocol_flags[X9BProtocol.CAMERA_OTA] = True
+        with patch.object(self.device, "send_message") as mock_send:
+            self.device.build_send(MessageSetState(ProtocolVersion.V3))
+        mock_send.assert_called_once()
+
+    def test_status_v4_detection_clears_standard_only_attributes(self) -> None:
+        """Values decoded before V4 layout detection do not survive the switch."""
+        self.device._attributes["probe"] = 1
+        with patch("midealan.devices.x9b.MessageX9BResponse") as mock_response:
+            instance = mock_response.return_value
+            instance.protocol_version = ProtocolVersion.V3
+            instance.response_protocol = X9BProtocol.STATUS
+            instance.detected_protocols = {
+                X9BProtocol.STATUS,
+                X9BProtocol.STATUS_V4,
+            }
+            instance.protocol_evidence = {
+                X9BProtocol.STATUS: "status frame",
+                X9BProtocol.STATUS_V4: "complete V4 status tail",
+            }
+            instance.attributes = {
+                "ota_status_hardware": "camera",
+                "camera_version": "V1.2.3",
+            }
+            status = self.device.process_message(b"V4 status response")
+        assert status["probe"] is None
+        assert self.device.attributes["probe"] is None
+        assert [type(query) for query in self.device.build_query()] == [MessageQuery]
+
+    def test_tcp_reconnect_preserves_detected_status_layout(self) -> None:
+        """Socket recovery keeps positive flags and does not repeat silent probes."""
+        self.device._protocol_flags[X9BProtocol.STATUS] = True
+        self.device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        self.device._unsupported_protocol = ["MessageQueryCameraOta"]
+        self.device.close_socket()
+        assert self.device.protocol_flags == {
+            X9BProtocol.STATUS: True,
+            X9BProtocol.STATUS_V4: True,
+            X9BProtocol.CAMERA_OTA: False,
+        }
+        assert self.device._unsupported_protocol == []
+        assert [type(query) for query in self.device.build_query()] == [MessageQuery]
+
+    def test_query_response_validation_uses_capability_response(self) -> None:
+        """Heartbeats do not validate an x9b query without a matching flag."""
+        self.device._last_response_protocol = None
+        assert (
+            self.device._is_query_response_valid(MessageQuery(ProtocolVersion.V3))
+            is False
+        )
+        assert (
+            self.device._is_query_response_valid(
+                MessageQueryCameraOta(ProtocolVersion.V3),
+            )
+            is False
+        )
+        self.device._probe_response_protocols.add(X9BProtocol.STATUS)
+        assert (
+            self.device._is_query_response_valid(MessageQuery(ProtocolVersion.V3))
+            is True
+        )
+        assert (
+            self.device._is_query_response_valid(
+                MessageQueryCameraOta(ProtocolVersion.V3),
+            )
+            is False
+        )
+        self.device._probe_response_protocols = {X9BProtocol.CAMERA_OTA}
+        assert self.device._is_query_response_valid(
+            MessageQueryCameraOta(ProtocolVersion.V3),
+        )
+        assert self.device._is_query_response_valid(
+            MessageSetState(ProtocolVersion.V3),
+        )
+
+    @pytest.mark.asyncio
+    async def test_probe_wait_ignores_heartbeat_until_matching_status_response(
+        self,
+    ) -> None:
+        """A heartbeat does not finish a probe before its status frame arrives."""
+        self.device._active_probe_protocol = X9BProtocol.STATUS
+        self.device._probe_response_protocols.clear()
+        reader = MagicMock()
+        reader.read = AsyncMock(side_effect=[b"heartbeat", b"status"])
+        self.device._reader = reader
+
+        def parse_message(message: bytes) -> MessageResult:
+            if message == b"status":
+                self.device._probe_response_protocols.add(X9BProtocol.STATUS)
+            return MessageResult.SUCCESS
+
+        with patch.object(self.device, "parse_message", side_effect=parse_message):
+            await self.device._await_query_reply()
+
+        assert reader.read.call_count == 2
+        assert self.device._is_query_response_valid(
+            MessageQuery(ProtocolVersion.V3),
+        )
+
+    @pytest.mark.asyncio
+    async def test_probe_wait_deadline_is_not_extended_by_heartbeat(self) -> None:
+        """Repeated unrelated frames cannot extend a checked query indefinitely."""
+        self.device._active_probe_protocol = X9BProtocol.STATUS
+        self.device._probe_response_protocols.clear()
+        reader = MagicMock()
+        reader.read = AsyncMock(return_value=b"heartbeat")
+        self.device._reader = reader
+        # A heartbeat parses as SUCCESS but is not the awaited STATUS reply, so
+        # the loop reads again against the SAME deadline. Drive the probe's own
+        # clock: deadline at t=0, first read budgets the full QUERY_TIMEOUT, then
+        # 3s elapse so the second read budgets only the remainder, then past the
+        # deadline so it times out. Fake wait_for to record each per-read budget
+        # and pass the frame through, so only the probe's clock is exercised --
+        # the event loop's own loop.time() is never touched.
+        clock = iter([0.0, 0.0, 3.0, 6.0])
+        recorded_timeouts: list[float] = []
+
+        # Mirrors asyncio.wait_for's signature exactly so it can replace it; the
+        # `timeout` parameter name is required for that, hence the ASYNC109 skip.
+        async def fake_wait_for(
+            awaitable: Awaitable[bytes],
+            timeout: float,  # noqa: ASYNC109
+        ) -> bytes:
+            recorded_timeouts.append(timeout)
+            return await awaitable
+
+        with (
+            patch.object(
+                self.device,
+                "parse_message",
+                return_value=MessageResult.SUCCESS,
+            ),
+            patch("midealan.device.time.monotonic", side_effect=lambda: next(clock)),
+            patch("midealan.device.asyncio.wait_for", side_effect=fake_wait_for),
+            pytest.raises(TimeoutError),
+        ):
+            await self.device._await_query_reply()
+
+        # Two reads happened; the second's budget is strictly smaller than the
+        # first (the deadline did not reset), and then the probe gave up.
+        assert reader.read.await_count == 2
+        assert recorded_timeouts == [5.0, 2.0]
+        assert recorded_timeouts[1] < recorded_timeouts[0]
+
+    @pytest.mark.asyncio
+    async def test_probe_wait_propagates_parse_error_without_matching_response(
+        self,
+    ) -> None:
+        """Malformed replies retain common transport error handling."""
+        self.device._active_probe_protocol = X9BProtocol.STATUS
+        self.device._probe_response_protocols.clear()
+        reader = MagicMock()
+        reader.read = AsyncMock(return_value=b"invalid")
+        self.device._reader = reader
+        with (
+            patch.object(
+                self.device,
+                "parse_message",
+                return_value=MessageResult.ERROR,
+            ),
+            pytest.raises(ResponseException),
+        ):
+            await self.device._await_query_reply()
+
+    def test_query_reply_ready_falls_back_without_active_probe(self) -> None:
+        """With no active probe, the common first-success rule applies."""
+        self.device._active_probe_protocol = None
+        # The base rule resolves on the first fully parsed frame only.
+        assert self.device._query_reply_ready(MessageResult.SUCCESS) is True
+        assert self.device._query_reply_ready(MessageResult.PADDING) is False
+
+    def test_query_reply_ready_requires_success_result(self) -> None:
+        """An active probe resolves only on a SUCCESS result for its family."""
+        self.device._active_probe_protocol = X9BProtocol.STATUS
+        self.device._probe_response_protocols = {X9BProtocol.STATUS}
+        # The matching family was recorded, so a SUCCESS batch resolves it.
+        assert self.device._query_reply_ready(MessageResult.SUCCESS) is True
+        # A batch that parsed the family frame but ended in ERROR must keep
+        # waiting (so it raises ResponseException) rather than count as answered.
+        assert self.device._query_reply_ready(MessageResult.ERROR) is False
+        # SUCCESS without the family's own response recorded is not enough.
+        self.device._probe_response_protocols.clear()
+        assert self.device._query_reply_ready(MessageResult.SUCCESS) is False
+
+    def test_build_send_non_probe_query_clears_active_probe(self) -> None:
+        """A non-protocol query does not inherit a preceding x9b probe family."""
+        self.device._active_probe_protocol = X9BProtocol.STATUS
+        with patch.object(self.device, "send_message"):
+            self.device.build_send(MessageQuery(ProtocolVersion.V3), query=True)
+            self.device.build_send(
+                MessageQueryCameraOta(ProtocolVersion.V3),
+                query=True,
+            )
+            self.device.build_send(
+                MessageQuery(ProtocolVersion.V3),
+                query=True,
+            )
+            self.device.build_send(
+                MessageSetState(ProtocolVersion.V3),
+                query=True,
+            )
+        assert self.device._active_probe_protocol is None
+
+    @pytest.mark.asyncio
+    async def test_probe_wait_raises_if_socket_is_missing_or_closed(self) -> None:
+        """Socket failure remains visible to the common reconnect loop."""
+        self.device._active_probe_protocol = X9BProtocol.STATUS
+        self.device._reader = None
+        with pytest.raises(SocketException):
+            await self.device._await_query_reply()
+        reader = MagicMock()
+        reader.read = AsyncMock(return_value=b"")
+        self.device._reader = reader
+        with pytest.raises(ConnectionResetError):
+            await self.device._await_query_reply()
+
+    def test_build_send_non_query_uses_common_transport(self) -> None:
+        """Standard SET traffic still uses the inherited transport path."""
+        with patch.object(self.device, "send_message"):
+            self.device.build_send(MessageSetState(ProtocolVersion.V3))
 
     def test_set_power(self) -> None:
         """Setting power sends a state message with the power flag."""
@@ -198,3 +532,25 @@ class TestMideaX9BDevice:
         with patch.object(self.device, "build_send") as mock_send:
             self.device.set_attribute("does_not_exist", 1)
         mock_send.assert_not_called()
+
+    @staticmethod
+    def _make_device(
+        *,
+        model: str,
+        sn8: str | None = None,
+        subtype: int = 1,
+    ) -> MideaX9BDevice:
+        """Build a device with a selectable identity."""
+        return MideaX9BDevice(
+            name="Profile Device",
+            device_id=2,
+            ip_address="192.168.1.2",
+            port=12345,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V3,
+            model=model,
+            subtype=subtype,
+            sn8=sn8,
+            customize="",
+        )

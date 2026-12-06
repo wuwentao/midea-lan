@@ -1,17 +1,18 @@
 """Midea lan device."""
 
+import asyncio
+import contextlib
 import logging
-import socket
-import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from enum import IntEnum, StrEnum
+from threading import Lock
 from typing import Any, ClassVar, NotRequired, TypedDict, Unpack
 
 from typing_extensions import deprecated
 
 from .const import DeviceType, ProtocolVersion
-from .exceptions import SocketException
+from .exceptions import MessageWrongFormat, MideaLanError, SocketException
 from .message import (
     TOSHIBA_FRAME_MAGIC,
     MessageApplianceResponse,
@@ -25,15 +26,54 @@ from .message import (
 )
 from .packet_builder import PacketBuilder
 from .security import (
+    HEADER_8370_1ST_BYTE,
+    HEADER_8370_2ND_BYTE,
+    HEADER_8370_4TH_BYTE,
     MSGTYPE_ENCRYPTED_REQUEST,
     MSGTYPE_HANDSHAKE_REQUEST,
+    MSGTYPE_HANDSHAKE_RESPONSE,
+    MSGTYPE_PLAINTEXT,
     LocalSecurity,
 )
+from .tls import (
+    FRAME_MAGIC,
+    HEADER_LENGTH,
+    MSG_TYPE_DATA_TRANSMIT,
+    MSG_TYPE_DATA_TRANSMIT_RESPONSE,
+    MSG_TYPE_HEARTBEAT,
+    MSG_TYPE_HEARTBEAT_RESPONSE,
+    SIGNATURE_LENGTH,
+    CertBundle,
+    MSDatagram,
+    TLSSession,
+)
 
-MIN_AUTH_RESPONSE = 20
+# V3 (8370) handshake reply: a fixed 72-byte frame whose bytes [8:72] are the
+# 64-byte key material fed to tcp_key(). StreamReader.read() may return it in
+# pieces, so authenticate() reads exactly this many bytes (see readexactly).
+AUTH_RESPONSE_LENGTH = 72
+AUTH_KEY_OFFSET = 8
+AUTH_ERROR_RESPONSE_LENGTH = 13
+AUTH_HEADER_LENGTH = 6
+# Upper bound for a single stream read of the classic (non-TLS) frame batch; a
+# device answers a query with at most a few hundred bytes, far under this.
+STREAM_READ_LIMIT = 512
 MIN_MSG_LENGTH = 56
 MESSAGE_TYPE_INDEX = 9  # offset of the message-type byte in the 10-byte header
 MIN_V2_FACTUAL_MSG_LENGTH = 6
+# The MSDatagram length lives in header bytes [4:6] (little-endian); a complete
+# TLS frame is at least the 40-byte header plus its 16-byte trailing signature.
+TLS_LENGTH_OFFSET = 4
+TLS_MIN_FRAME_LENGTH = HEADER_LENGTH + SIGNATURE_LENGTH
+# A device answers a data-transmit query (0x0020) with the high-bit reply type
+# 0x8020 (MSG_TYPE_DATA_TRANSMIT_RESPONSE); both carry an appliance payload we
+# must dispatch, so the TLS body filter accepts either.
+TLS_DATA_TRANSMIT_TYPES = frozenset(
+    {MSG_TYPE_DATA_TRANSMIT, MSG_TYPE_DATA_TRANSMIT_RESPONSE},
+)
+# A TLS handshake reply can exceed the classic 512-byte recv window because it
+# carries the module certificate chain.
+TLS_RECV_BUFFER = 4096
 RESPONSE_TIMEOUT = 12  # main loop socket recv timeout, 12 * 10s = 120s
 SOCKET_TIMEOUT = 10  # socket connection default timeout
 # fix https://github.com/wuwentao/midea_ac_lan/issues/658#issuecomment-4555804288
@@ -53,8 +93,37 @@ QUERY_PROBE_RETRIES = 2
 # probe (issue #658). A recovered device must not have to wait for a ten-minute
 # backoff -- users reloaded the integration by hand instead.
 MAX_RECONNECT_SLEEP = 60
+# Cloud-only run mode pays a much larger and more variable round-trip than a LAN
+# frame: every query/control is an HTTPS POST to the Midea cloud (the library
+# cloud client bounds each POST with its own retrying ClientTimeout), and the
+# first call additionally pays a one-off lazy cloud-login round-trip. Bounding
+# the reply wait by QUERY_TIMEOUT (tuned for a fast LAN reply) would cancel the
+# reply future while that POST is still in flight and mis-record the protocol as
+# unsupported, so cloud-only mode widens the per-query reply budget to cover a
+# cold login plus a transparent send over a slow network.
+CLOUD_QUERY_TIMEOUT = 40
+# Cloud-only run mode has no socket heartbeat to prove liveness, so availability
+# is derived from how recently a cloud reply arrived. A device is marked
+# unavailable only after this many refresh intervals pass with no reply, which
+# tolerates one or two dropped cloud round-trips before flapping. Expressed as a
+# multiple of the user-configured refresh interval (not a fixed number of
+# seconds) so it scales with the chosen poll cadence.
+CLOUD_STALE_REFRESH_LIMIT = 3
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    """Return the loop running in this thread, or None when off-loop.
+
+    ``set_attribute`` stays synchronous and may be invoked from a Home Assistant
+    executor thread; this lets ``send_message_v2`` tell whether it must marshal
+    the write onto the device's loop instead of writing from the wrong thread.
+    """
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
 
 
 class AuthException(Exception):
@@ -108,9 +177,10 @@ class MideaDeviceInitKwargs(TypedDict):
     sn8: NotRequired[str | None]
     manufacturer_code: NotRequired[str | None]
     cloud_name: NotRequired[str | None]
+    protocol_code: NotRequired[int | str | None]
 
 
-class MideaDevice(threading.Thread):
+class MideaDevice:
     """Midea device."""
 
     TOSHIBA_MANUFACTURER_CODE = "0008"
@@ -128,13 +198,21 @@ class MideaDevice(threading.Thread):
         **kwargs: Unpack[MideaDeviceInitKwargs],
     ) -> None:
         """Midea device initialization."""
-        threading.Thread.__init__(self)
         self._attributes = attributes or {}
-        self._socket: socket.socket | None = None
+        # asyncio stream endpoints replace the blocking socket: the device runs
+        # as a single task on Home Assistant's event loop instead of its own OS
+        # thread, so a per-connection reader/writer pair is all the transport
+        # state the service loop needs.
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
+        # Synchronous setters may inspect the connection from an executor while
+        # the event loop connects or closes it. Protect endpoint/loop snapshots
+        # and synchronous session publication/reset; never hold this lock while
+        # writing or awaiting network I/O.
+        self._stream_state_lock = Lock()
         self._ip_address = kwargs["ip_address"]
         self._port = kwargs["port"]
         self._security = LocalSecurity()
-        self._socket_lock = threading.RLock()
         self._token = bytes.fromhex(kwargs["token"])
         self._key = bytes.fromhex(kwargs["key"])
         self._buffer = b""
@@ -144,6 +222,15 @@ class MideaDevice(threading.Thread):
         self._device_protocol_version = kwargs["device_protocol"]
         self._model = kwargs["model"]
         self._subtype = kwargs["subtype"]
+        # The discovery protocol code selects the vendor Lua revision for
+        # families whose SET layout is not identical to their status layout.
+        protocol_code = kwargs.get("protocol_code")
+        try:
+            self._protocol_code = (
+                int(protocol_code) if protocol_code is not None else None
+            )
+        except ValueError:
+            self._protocol_code = None
         self._message_protocol_version: int = 0
         self._updates: list[Callable[[dict[str, Any]], None]] = []
         self._unsupported_protocol: list[str] = []
@@ -157,6 +244,25 @@ class MideaDevice(threading.Thread):
         self._previous_refresh = 0.0
         self._previous_heartbeat = 0.0
         self.name = self._device_name
+        # The supervisor coroutine (connect loop + serve loop) started by
+        # open() and cancelled by close(); the event loop it runs on, captured
+        # at open() so a write arriving from an executor thread can be marshalled
+        # back onto it; an optional refresh scheduled from inside message
+        # handling (see queue_refresh); and a lock that serializes a periodic
+        # refresh against one queued mid-connection so their query sends cannot
+        # interleave on the same connection.
+        self._task: asyncio.Task[None] | None = None
+        # _loop proves the supervisor exists (queue_refresh gates on it);
+        # _stream_loop is the loop that owns the live reader/writer and routes
+        # off-loop writes. They coincide under open(), but a direct connect()
+        # (no supervisor) sets only _stream_loop, so keep them separate.
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stream_loop: asyncio.AbstractEventLoop | None = None
+        self._refresh_task: asyncio.Task[None] | None = None
+        self._refresh_lock = asyncio.Lock()
+        # Serialize open()/close() so a reopen cannot slip in while a close is
+        # still tearing down (which would leave _is_run True with no task).
+        self._lifecycle_lock = asyncio.Lock()
         self.set_mac(kwargs.get("mac"))
         # Discovery may report a fixed-width serial padded with NUL bytes or an
         # empty ``apc_sn`` attribute; normalize these to None (mirrors set_mac).
@@ -187,6 +293,105 @@ class MideaDevice(threading.Thread):
         )
         self._last_response_toshiba: bool | None = False
         self._selected_toshiba_wire_type: DeviceType | int | None = None
+        # udp_version>=4 "TLS" transport: ``device_selector`` provisions the
+        # certificate bundle after construction via ``apply_cert_bundle``
+        # (device subclasses forward ``MideaDeviceInitKwargs`` and do not take
+        # ``cert_bundle`` themselves). A provisioned bundle selects the 0x75
+        # cert/ECDH handshake instead of the 8370 token handshake, and all
+        # control frames become AES-128-CCM MSWifiDatagrams keyed by the
+        # negotiated session key.
+        self._cert_bundle: CertBundle | None = None
+        self._tls_enabled = False
+        self._tls_codec: MSDatagram | None = None
+        # Optional cloud control fallback: when the LAN socket is unavailable
+        # (e.g. a udp_version>=4 "TLS" device whose data channel never answers),
+        # ``device_selector`` can inject a coroutine factory via
+        # ``set_cloud_send_factory``.  Calling the factory with a serialized
+        # appliance frame returns a coroutine that posts the frame to the Midea
+        # cloud transparent proxy and resolves to the decoded reply (or None).
+        # ``build_send`` schedules that coroutine on the device event loop as a
+        # fire-and-forget task. On the device loop (the refresh path) it awaits
+        # the reply via ``_cloud_reply_future``; an off-loop caller with no
+        # socket (``set_attribute`` from a Home Assistant executor thread)
+        # marshals the send onto the captured loop only when the device runs in
+        # cloud-only mode (``set_cloud_only``), and is otherwise rejected.
+        self._cloud_send_factory: (
+            Callable[[bytes], Coroutine[Any, Any, bytes | None]] | None
+        ) = None
+        # Set by build_send (on-loop cloud path) so _await_query_reply can wait
+        # for the fire-and-forget task's outcome. The task resolves it with the
+        # decoded reply frame, or with None when the cloud held no synchronous
+        # answer or the send failed -- so _await_query_reply never mistakes an
+        # unanswered or errored send for a received probe reply.
+        self._cloud_reply_future: asyncio.Future[bytes | None] | None = None
+        # Bumped by close_socket on every connection reset. build_send captures
+        # it when it schedules a cloud task; the task drops its reply if the
+        # value has moved on. The unchecked periodic refresh never awaits or
+        # cancels its cloud future, so this is the only guard that stops a reply
+        # scheduled before a reset from dispatching afterwards (which would clear
+        # _appliance_query and make the next reconnect skip protocol detection).
+        self._cloud_send_generation = 0
+        # Cloud-only run mode: when True, _supervise drives the device entirely
+        # over the cloud factory with no LAN socket (set by set_cloud_only, used
+        # for udp_version>=4 "TLS" devices whose LAN data channel never answers).
+        self._cloud_only = False
+        # Monotonic timestamp of the most recent dispatched cloud reply. Cloud
+        # mode has no socket heartbeat, so availability is derived from this (see
+        # _update_cloud_availability); 0.0 means no reply has arrived yet.
+        self._last_cloud_reply = 0.0
+        # Per-query reply-wait budget. LAN replies are fast (QUERY_TIMEOUT);
+        # set_cloud_only widens this to CLOUD_QUERY_TIMEOUT for cloud round-trips.
+        self._query_timeout = QUERY_TIMEOUT
+
+    def set_cloud_send_factory(
+        self,
+        factory: Callable[[bytes], Coroutine[Any, Any, bytes | None]] | None,
+    ) -> None:
+        """Install the cloud transparent-control coroutine factory.
+
+        ``device_selector`` calls this right after construction (next to
+        ``apply_cert_bundle``).  The factory takes one serialized appliance
+        frame and returns a coroutine that posts the frame to the Midea cloud
+        transparent proxy, resolving to the decoded reply frame (or None when
+        the cloud held no synchronous answer).
+
+        ``build_send`` uses it only as a fallback when the LAN socket is
+        unavailable, so a LAN-reachable device is completely unaffected.
+        """
+        self._cloud_send_factory = factory
+
+    def set_cloud_only(self, enabled: bool = True) -> None:
+        """Run the device entirely over the cloud factory, with no LAN socket.
+
+        ``device_selector`` calls this (next to ``set_cloud_send_factory``) for a
+        device whose LAN data channel never answers -- the udp_version>=4 "TLS"
+        appliances that complete the handshake but reply to no control frame.
+        When enabled, ``_supervise`` never opens a socket: it probes the protocol
+        once and then refreshes periodically through the cloud factory, and an
+        off-loop ``set_attribute`` marshals its send onto the device loop instead
+        of failing.
+
+        This is an explicit opt-in: a device that merely has a cloud fallback
+        factory installed (for LAN-first routing) is *not* forced cloud-only.
+        """
+        self._cloud_only = enabled
+        # A cloud round-trip (and the first lazy login) outlasts a LAN reply, so
+        # widen the per-query reply budget in cloud-only mode and restore the LAN
+        # value when it is turned back off.
+        self._query_timeout = CLOUD_QUERY_TIMEOUT if enabled else QUERY_TIMEOUT
+
+    def apply_cert_bundle(self, cert_bundle: CertBundle | None) -> None:
+        """Provision the udp_version>=4 "TLS" certificate bundle.
+
+        ``device_selector`` calls this right after construction. Keeping it off
+        the constructor lets device subclasses forward ``MideaDeviceInitKwargs``
+        (a ``dict[str, str | None]``) without the bundle widening every caller's
+        kwargs type. A non-None bundle selects the TLS transport: the device
+        runs the 0x75 cert/ECDH handshake instead of the 8370 token handshake
+        and control frames become AES-128-CCM MSWifiDatagrams.
+        """
+        self._cert_bundle = cert_bundle
+        self._tls_enabled = cert_bundle is not None
 
     _fahrenheit_default: ClassVar[bool] = False
 
@@ -243,6 +448,17 @@ class MideaDevice(threading.Thread):
         return self._available
 
     @property
+    def cloud_only(self) -> bool:
+        """Whether the device runs entirely over the cloud (no LAN socket).
+
+        Set via ``set_cloud_only`` for udp_version>=4 "TLS" appliances whose LAN
+        data channel never answers. Exposed so an integration and its debug log
+        can tell a cloud-driven device apart from a LAN one, since the two run on
+        very different latency and failure models.
+        """
+        return self._cloud_only
+
+    @property
     def device_id(self) -> int:
         """Device ID."""
         return self._device_id
@@ -261,6 +477,11 @@ class MideaDevice(threading.Thread):
     def subtype(self) -> int:
         """Device subtype."""
         return self._subtype
+
+    @property
+    def protocol_code(self) -> int | None:
+        """Discovery protocol code identifying the vendor Lua revision."""
+        return self._protocol_code
 
     @property
     def mac(self) -> str | None:
@@ -296,6 +517,14 @@ class MideaDevice(threading.Thread):
             if factual_msg_len < MIN_V2_FACTUAL_MSG_LENGTH:
                 break
             alleged_msg_len = msg[4] + (msg[5] << 8)
+            # The length field itself lives at bytes [4:6], so a declared length
+            # below the minimum frame size is corrupt. Reject it instead of
+            # slicing: a declared length of 0 would append an empty frame and
+            # leave `msg` unchanged, spinning this loop forever on the shared
+            # event loop. Raising mirrors the TLS path ("TLS frame length below
+            # minimum") and lets the serve/connect loop close_socket + reconnect.
+            if alleged_msg_len < MIN_V2_FACTUAL_MSG_LENGTH:
+                raise MessageWrongFormat("V2 frame length below minimum")
             if factual_msg_len >= alleged_msg_len:
                 result.append(msg[:alleged_msg_len])
                 msg = msg[alleged_msg_len:]
@@ -303,67 +532,87 @@ class MideaDevice(threading.Thread):
                 break
         return result, msg
 
-    def connect(self, check_protocol: bool = False) -> bool:
+    async def connect(self, check_protocol: bool = False) -> bool:
         """Connect to device."""
         connected = False
-        sock: socket.socket | None = None
-        with self._socket_lock:
-            was_running = self._is_run
-            try:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                self._socket = sock
-                sock.settimeout(SOCKET_TIMEOUT)
+        try:
+            _LOGGER.debug(
+                "[%s] Connecting to %s:%s",
+                self._device_id,
+                self._ip_address,
+                self._port,
+            )
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(self._ip_address, self._port),
+                timeout=SOCKET_TIMEOUT,
+            )
+            # Record the loop that owns this stream so an off-loop write
+            # (set_attribute from a Home Assistant executor thread) is routed
+            # back here even when connect() runs without open() / a supervisor.
+            stream_loop = asyncio.get_running_loop()
+            with self._stream_state_lock:
+                self._reader = reader
+                self._writer = writer
+                self._stream_loop = stream_loop
+            _LOGGER.debug("[%s] Connected", self._device_id)
+            if self._tls_enabled:
+                await self.authenticate_tls()
+            elif self._device_protocol_version == ProtocolVersion.V3:
+                await self.authenticate()
+            # 1. midea_ac_lan add device verify token with connect and auth
+            # 2. init connection, check_protocol
+            if check_protocol:
+                await self.refresh_status(check_protocol=check_protocol)
+            # Authentication and protocol probing may overlap an off-thread
+            # close. Report success only if this exact stream is still the
+            # active connection at the success linearization point.
+            with self._stream_state_lock:
+                connected = self._reader is reader and self._writer is writer
+            if not connected:
                 _LOGGER.debug(
-                    "[%s] Connecting to %s:%s",
+                    "[%s] Connection closed during setup",
                     self._device_id,
-                    self._ip_address,
-                    self._port,
                 )
-                sock.connect((self._ip_address, self._port))
-                _LOGGER.debug("[%s] Connected", self._device_id)
-                if self._device_protocol_version == ProtocolVersion.V3:
-                    self.authenticate()
-                # 1. midea_ac_lan add device verify token with connect and auth
-                # 2. init connection, check_protocol
-                if check_protocol:
-                    self.refresh_status(check_protocol=check_protocol)
-                if was_running and not self._is_run:
-                    _LOGGER.debug(
-                        "[%s] Connection closed before lifecycle completed",
-                        self._device_id,
-                    )
-                else:
-                    connected = True
-            except TimeoutError:
-                _LOGGER.debug("[%s] Connection timed out", self._device_id)
-            except OSError:  # refresh_status exception
-                _LOGGER.debug("[%s] Connection error", self._device_id)
-            except AuthException:  # authenticate exception
-                _LOGGER.warning("[%s] Authentication failed", self._device_id)
-            except SocketException:  # refresh_status exception
-                _LOGGER.debug("[%s] Connect socket exception", self._device_id)
-            except NoSupportedProtocol:  # refresh_status exception
-                _LOGGER.warning("[%s] No supported query protocol", self._device_id)
-            except Exception as e:
-                _LOGGER.exception(
-                    "[%s] Unknown error during connect device",
-                    self._device_id,
-                    exc_info=e,
-                )
-            finally:
-                # Any failure path leaves connected False; release the socket once
-                # here instead of repeating close_socket() in every handler.
-                if not connected and sock is not None:
-                    self.close_socket(sock)
+        except TimeoutError:
+            _LOGGER.debug("[%s] Connection timed out", self._device_id)
+        except OSError:  # refresh_status exception
+            _LOGGER.debug("[%s] Connection error", self._device_id)
+        except AuthException:  # authenticate exception
+            _LOGGER.warning("[%s] Authentication failed", self._device_id)
+        except SocketException:  # refresh_status exception
+            _LOGGER.debug("[%s] Connect socket exception", self._device_id)
+        except NoSupportedProtocol:  # refresh_status exception
+            _LOGGER.warning("[%s] No supported query protocol", self._device_id)
+        except Exception as e:
+            _LOGGER.exception(
+                "[%s] Unknown error during connect device",
+                self._device_id,
+                exc_info=e,
+            )
+        finally:
+            # Any failure path leaves connected False; release the stream once
+            # here instead of repeating close_socket() in every handler.
+            if not connected:
+                self.close_socket()
         # enable/disable device in init connection
         if check_protocol:
             self.set_available(connected)
         return connected
 
-    def authenticate(self) -> None:
+    async def authenticate(self) -> None:
         """Authenticate to device. V3 only."""
-        request = self._security.encode_8370(self._token, MSGTYPE_HANDSHAKE_REQUEST)
-        if not self._socket:
+        # A handshake always starts at counter zero. Without this reset, a
+        # reconnect reused the previous session's request counter in the 0x0
+        # frame and some modules rejected otherwise valid token/key material.
+        with self._stream_state_lock:
+            self._security.reset_8370_session()
+            request = self._security.encode_8370(
+                self._token,
+                MSGTYPE_HANDSHAKE_REQUEST,
+            )
+            writer = self._writer
+            reader = self._reader
+        if writer is None or reader is None:
             _LOGGER.debug(
                 "[%s] authenticate failure, device socket is none",
                 self._device_id,
@@ -371,125 +620,615 @@ class MideaDevice(threading.Thread):
             # raise exception to connect loop
             raise SocketException
         _LOGGER.debug("[%s] Authentication handshaking", self._device_id)
-        self._socket.send(request)
-        response = self._socket.recv(512)
+        writer.write(request)
+        response = b""
+        try:
+            response = await asyncio.wait_for(
+                self._recv_8370_auth_frame(reader),
+                timeout=SOCKET_TIMEOUT,
+            )
+            # Socket teardown may run from an executor thread. Keep the final
+            # stream check and key publication atomic with close_socket() so a
+            # detached handshake cannot reinstall session state after reset.
+            with self._stream_state_lock:
+                if self._writer is not writer or self._reader is not reader:
+                    raise SocketException(
+                        "8370 auth response belongs to a stale stream",
+                    )
+                self._security.tcp_key(
+                    response[AUTH_KEY_OFFSET:],
+                    self._key,
+                )
+        except (asyncio.IncompleteReadError, MideaLanError) as exc:
+            failed_response = (
+                exc.partial
+                if isinstance(exc, asyncio.IncompleteReadError)
+                else response
+            )
+            _LOGGER.warning(
+                "[%s] Received auth response len %d error, bytes: %s",
+                self._device_id,
+                len(failed_response),
+                failed_response.hex(),
+            )
+            raise AuthException from exc
         _LOGGER.debug(
             "[%s] Received auth response with %d bytes: %s",
             self._device_id,
             len(response),
             response.hex(),
         )
-        if len(response) < MIN_AUTH_RESPONSE:
-            _LOGGER.warning(
-                "[%s] Received auth response len %d error, bytes: %s",
-                self._device_id,
-                len(response),
-                response.hex(),
-            )
-            raise AuthException
-        response = response[8:72]
-        self._security.tcp_key(response, self._key)
         _LOGGER.debug("[%s] Authentication success", self._device_id)
 
-    def send_message(self, data: bytes, query: bool = False) -> None:
-        """Send message."""
-        if self._device_protocol_version == ProtocolVersion.V3:
-            self.send_message_v3(data, msg_type=MSGTYPE_ENCRYPTED_REQUEST, query=query)
-        else:
-            self.send_message_v2(data, query=query)
+    async def _recv_8370_auth_frame(
+        self,
+        reader: asyncio.StreamReader | None = None,
+    ) -> bytes:
+        """Read and validate one handshake response without consuming a next frame."""
+        reader = reader or self._reader
+        if reader is None:
+            raise SocketException
+        header = await reader.readexactly(AUTH_HEADER_LENGTH)
+        if header[:2] != bytes((HEADER_8370_1ST_BYTE, HEADER_8370_2ND_BYTE)):
+            raise MessageWrongFormat("not an 8370 auth response")
+        if header[4] != HEADER_8370_4TH_BYTE or header[5] >> 4 != 0:
+            raise MessageWrongFormat("invalid 8370 auth header")
+        msgtype = header[5] & 0xF
+        frame_length = int.from_bytes(header[2:4], "big") + 8
+        expected_length = {
+            MSGTYPE_HANDSHAKE_RESPONSE: AUTH_RESPONSE_LENGTH,
+            MSGTYPE_PLAINTEXT: AUTH_ERROR_RESPONSE_LENGTH,
+        }.get(msgtype)
+        if expected_length is None:
+            raise MessageWrongFormat(
+                f"unexpected 8370 auth msgtype 0x{msgtype:x}",
+            )
+        if frame_length != expected_length:
+            raise MessageWrongFormat("unexpected 8370 auth response length")
+        frame = header + await reader.readexactly(frame_length - len(header))
+        if msgtype == MSGTYPE_PLAINTEXT and frame[AUTH_KEY_OFFSET:] != b"ERROR":
+            raise MessageWrongFormat("unexpected plaintext 8370 auth response")
+        return frame
 
-    def send_message_v2(self, data: bytes, query: bool = False) -> None:
-        """Send message V2."""
-        if not self._socket:
+    async def authenticate_tls(self) -> None:
+        """Run the udp_version>=4 cert/ECDH handshake and derive the session key.
+
+        Unlike :meth:`authenticate`, this uses no device token/key: the session
+        key is negotiated live from the provisioned app certificate and the
+        device's module certificate (see :class:`midealan.tls.TLSSession`).
+        """
+        with self._stream_state_lock:
+            writer = self._writer
+        cert_bundle = self._cert_bundle
+        if writer is None or cert_bundle is None:
             _LOGGER.debug(
-                "[%s] send_message_v2 failure, device socket is none, data: %s",
+                "[%s] authenticate_tls failure, socket or cert bundle is none",
+                self._device_id,
+            )
+            raise SocketException
+        session = TLSSession(cert_bundle, self._device_id)
+        _LOGGER.debug("[%s] TLS handshake: sending cert request", self._device_id)
+        try:
+            # The stream writer buffers the whole handshake frame; a drain()
+            # after each write flushes the (large) cert request so the peer is
+            # not left waiting on a partially sent frame.
+            writer.write(session.build_cert_request())
+            await writer.drain()
+            reply = await self._recv_tls_frame()
+            _LOGGER.debug(
+                "[%s] TLS handshake: cert response %d bytes: %s",
+                self._device_id,
+                len(reply),
+                reply.hex(),
+            )
+            session.process_cert_response(reply)
+            writer.write(session.build_finish())
+            await writer.drain()
+            finish_reply = await self._recv_tls_frame()
+            _LOGGER.debug(
+                "[%s] TLS handshake: finish response %d bytes: %s",
+                self._device_id,
+                len(finish_reply),
+                finish_reply.hex(),
+            )
+            session.process_finish(finish_reply)
+        except MideaLanError as e:
+            _LOGGER.warning(
+                "[%s] TLS handshake failed: %s",
+                self._device_id,
+                repr(e),
+            )
+            raise AuthException from e
+        codec = MSDatagram(
+            self._device_id,
+            ap_private_key=cert_bundle.ap_private_key,
+            session_key=session.session_key,
+        )
+        # A synchronous close may run from another thread while authentication
+        # awaits network I/O. Publish the negotiated codec only if its stream is
+        # still current; otherwise it could be reused briefly by a reconnect.
+        with self._stream_state_lock:
+            if self._writer is not writer:
+                _LOGGER.debug(
+                    "[%s] TLS handshake completed for a stale connection",
+                    self._device_id,
+                )
+                raise SocketException
+            self._tls_codec = codec
+        _LOGGER.debug("[%s] TLS handshake success", self._device_id)
+
+    async def _recv_tls_frame(self) -> bytes:
+        """Read one complete MSWifiDatagram frame from the socket.
+
+        A single read may return a partial frame (the cert chain is large) or
+        several frames at once; read until the declared length arrives and keep
+        any trailing bytes in the buffer for the next read.
+        """
+        if not self._reader:
+            raise SocketException
+        while True:
+            if len(self._buffer) >= TLS_MIN_FRAME_LENGTH:
+                if self._buffer[0:2] != FRAME_MAGIC:
+                    raise MessageWrongFormat("not a 5a5a datagram")
+                length = int.from_bytes(
+                    self._buffer[TLS_LENGTH_OFFSET : TLS_LENGTH_OFFSET + 2],
+                    "little",
+                )
+                if length < TLS_MIN_FRAME_LENGTH:
+                    # A declared length below the header+signature floor is
+                    # corrupt framing, not a short read; waiting for more bytes
+                    # would spin forever, so reject the frame outright.
+                    raise MessageWrongFormat("TLS frame length below minimum")
+                if len(self._buffer) >= length:
+                    frame = self._buffer[:length]
+                    self._buffer = self._buffer[length:]
+                    return frame
+            chunk = await asyncio.wait_for(
+                self._reader.read(TLS_RECV_BUFFER),
+                timeout=SOCKET_TIMEOUT,
+            )
+            if len(chunk) == 0:
+                raise SocketException
+            self._buffer += chunk
+
+    def send_message(
+        self,
+        data: bytes,
+        query: bool = False,
+        on_sent: Callable[[], None] | None = None,
+    ) -> None:
+        """Send message."""
+        if self._tls_enabled:
+            if on_sent is None:
+                self.send_message_tls(data, query=query)
+            else:
+                self.send_message_tls(data, query=query, on_sent=on_sent)
+        elif self._device_protocol_version == ProtocolVersion.V3:
+            if on_sent is None:
+                self.send_message_v3(
+                    data,
+                    msg_type=MSGTYPE_ENCRYPTED_REQUEST,
+                    query=query,
+                )
+            else:
+                self.send_message_v3(
+                    data,
+                    msg_type=MSGTYPE_ENCRYPTED_REQUEST,
+                    query=query,
+                    on_sent=on_sent,
+                )
+        elif on_sent is None:
+            self.send_message_v2(data, query=query)
+        else:
+            self.send_message_v2(data, query=query, on_sent=on_sent)
+
+    def send_message_tls(
+        self,
+        data: bytes,
+        query: bool = False,
+        on_sent: Callable[[], None] | None = None,
+    ) -> None:
+        """Wrap a plaintext appliance frame as an AES-128-CCM MSWifiDatagram."""
+        _ = query
+        # Read codec, writer, and loop under one lock so a concurrent
+        # close_socket cannot clear the codec between the connection check and
+        # the deferred encode, leaving an off-loop send with a stale snapshot.
+        with self._stream_state_lock:
+            codec = self._tls_codec
+            writer = self._writer
+            loop = self._stream_loop
+        if codec is None:
+            _LOGGER.debug(
+                "[%s] send_message_tls failure, TLS session not established",
+                self._device_id,
+            )
+            raise SocketException
+        if writer is None or loop is None:
+            _LOGGER.debug(
+                "[%s] send failure, device stream is incomplete, data: %s",
                 self._device_id,
                 data.hex(),
             )
-            # raise exception to main loop
             raise SocketException
-        try:
-            # query msg, set timeout to QUERY_TIMEOUT
-            if query:
-                self._socket.settimeout(QUERY_TIMEOUT)
-            self._socket.send(data)
-        except TimeoutError:
-            _LOGGER.debug(
-                "[%s] send_message_v2 timed out",
-                self._device_id,
+        if _running_loop() is not loop:
+            # MSDatagram.encode advances per-session counters. Keep that state
+            # change next to the write on the stream loop so heartbeat and
+            # executor-originated commands cannot allocate counters in one
+            # order and reach the wire in another.
+            loop.call_soon_threadsafe(
+                self._run_scheduled_tls_send,
+                writer,
+                codec,
+                data,
+                on_sent,
             )
-            # raise exception to main loop
-            raise
-        except ConnectionResetError as e:
-            _LOGGER.debug(
-                "[%s] send_message_v2 ConnectionResetError: %s",
-                self._device_id,
-                e,
+            return
+        frame = codec.encode(data, MSG_TYPE_DATA_TRANSMIT)
+        writer.write(frame)
+        if on_sent is not None:
+            on_sent()
+
+    def send_message_v2(
+        self,
+        data: bytes,
+        query: bool = False,
+        on_sent: Callable[[], None] | None = None,
+    ) -> None:
+        """Send message V2.
+
+        Stays synchronous so ``set_attribute`` and every device package that
+        builds a frame keep their current (non-coroutine) shape. The payload is
+        already encrypted by the caller's thread; only the stream write is
+        loop-bound. ``set_attribute`` runs on a Home Assistant executor thread,
+        where writing to the StreamWriter directly would corrupt its transport,
+        so a write arriving off the device loop is marshalled onto it with
+        ``call_soon_threadsafe``. A write issued from the loop itself (connect,
+        probe, heartbeat, periodic refresh) goes straight through. The
+        ``query`` flag no longer toggles a socket timeout -- that moved to the
+        awaited read in the checked probe path -- but is kept for signature
+        stability across the send helpers.
+        """
+        _ = query
+        writer, loop = self._require_stream_connection(data)
+        if _running_loop() is not loop:
+            # Off the stream's owning loop (executor thread): asyncio transports
+            # are not thread-safe, so hand the write to that loop. Capturing the
+            # writer also prevents a delayed callback from reaching a replacement
+            # connection after reconnect.
+            loop.call_soon_threadsafe(
+                self._run_scheduled_send,
+                writer,
+                lambda: data,
+                on_sent,
             )
-            # raise exception to main loop
-            raise
-        except OSError as e:
-            _LOGGER.debug(
-                "[%s] send_message_v2 OSError: %s",
-                self._device_id,
-                e,
-            )
-            # raise exception to main loop
-            raise
-        except Exception as e:
-            _LOGGER.exception(
-                "[%s] send_message_v2 Unexpected socket error",
-                self._device_id,
-                exc_info=e,
-            )
-            # raise exception to main loop
-            raise
+            return
+        writer.write(data)
+        if on_sent is not None:
+            on_sent()
 
     def send_message_v3(
         self,
         data: bytes,
         msg_type: int = MSGTYPE_ENCRYPTED_REQUEST,
         query: bool = False,
+        on_sent: Callable[[], None] | None = None,
     ) -> None:
         """Send message V3."""
-        data = self._security.encode_8370(data, msg_type)
-        self.send_message_v2(data, query=query)
+        _ = query
+        writer, loop = self._require_stream_connection(data)
+        if _running_loop() is not loop:
+            # encode_8370 advances the request counter, so defer both encoding
+            # and writing to the stream loop as one ordered operation.
+            loop.call_soon_threadsafe(
+                self._run_scheduled_send,
+                writer,
+                lambda: self._security.encode_8370(data, msg_type),
+                on_sent,
+            )
+            return
+        writer.write(self._security.encode_8370(data, msg_type))
+        if on_sent is not None:
+            on_sent()
 
-    def build_send(self, cmd: MessageRequest, query: bool = False) -> None:
-        """Serialize and send."""
+    def _require_stream_connection(
+        self,
+        data: bytes,
+    ) -> tuple[asyncio.StreamWriter, asyncio.AbstractEventLoop]:
+        """Return one atomic writer/loop snapshot before mutating counters."""
+        with self._stream_state_lock:
+            writer = self._writer
+            loop = self._stream_loop
+        if writer is None or loop is None:
+            _LOGGER.debug(
+                "[%s] send failure, device stream is incomplete, data: %s",
+                self._device_id,
+                data.hex(),
+            )
+            raise SocketException
+        return writer, loop
+
+    def _run_scheduled_tls_send(
+        self,
+        expected_writer: asyncio.StreamWriter,
+        expected_codec: MSDatagram,
+        data: bytes,
+        on_sent: Callable[[], None] | None,
+    ) -> None:
+        """Encode and write one TLS frame if its connection is still active."""
+        if self._tls_codec is not expected_codec:
+            _LOGGER.debug(
+                "[%s] Dropping send from a stale TLS session",
+                self._device_id,
+            )
+            return
+        self._run_scheduled_send(
+            expected_writer,
+            lambda: expected_codec.encode(data, MSG_TYPE_DATA_TRANSMIT),
+            on_sent,
+        )
+
+    def _run_scheduled_send(
+        self,
+        expected_writer: asyncio.StreamWriter,
+        build_frame: Callable[[], bytes],
+        on_sent: Callable[[], None] | None = None,
+    ) -> None:
+        """Build and write a frame on the stream loop for the active connection."""
+        if self._writer is not expected_writer:
+            _LOGGER.debug(
+                "[%s] Dropping send from a stale connection",
+                self._device_id,
+            )
+            return
+        try:
+            expected_writer.write(build_frame())
+            if on_sent is not None:
+                on_sent()
+        except (MideaLanError, OSError, RuntimeError, ValueError):
+            # A fire-and-forget executor send cannot return an exception to its
+            # caller. The callback is synchronous on the stream loop, so the
+            # captured writer is still current here; tear it down and let the
+            # supervisor reconnect.
+            _LOGGER.debug(
+                "[%s] Scheduled send failed",
+                self._device_id,
+                exc_info=True,
+            )
+            self.close_socket()
+
+    def build_send(
+        self,
+        cmd: MessageRequest,
+        query: bool = False,
+        on_sent: Callable[[], None] | None = None,
+    ) -> None:
+        """Serialize and send, optionally acknowledging the stream write."""
         data = cmd.serialize()
         _LOGGER.debug("[%s] Sending: %s, query is %s", self._device_id, cmd, query)
-        msg = PacketBuilder(self._device_id, data).finalize()
-        self.send_message(msg, query=query)
-
-    def _await_query_reply(self) -> None:
-        """Block until the current query is answered (checked pass only).
-
-        Loops over socket reads until parse_message reports SUCCESS, then
-        restores SOCKET_TIMEOUT. A PADDING result keeps reading; any other
-        result raises ResponseException. A missing socket or a closed peer
-        raises to the connect/main loop. TimeoutError from recv propagates to
-        the caller, which records the query as unsupported.
-        """
-        while True:
-            if not self._socket:
-                _LOGGER.debug("[%s] device socket is none", self._device_id)
-                # raise exception to connect/main loop
+        # LAN-first fallback: use cloud only when there is genuinely no open
+        # socket.  A connected device (self._reader is not None) always uses
+        # the socket paths below, regardless of self._available, so a brief
+        # window between connect() and check_protocol completing never
+        # spuriously diverts a live connection to the cloud.
+        if self._cloud_send_factory is not None and self._reader is None:
+            # Pick the loop that will run the cloud coroutine *before* creating
+            # it, so no un-awaited coroutine is left behind on any early exit.
+            # The cloud branch is only reached with no socket, and connect()/
+            # close_socket() set and clear _reader and _stream_loop together, so
+            # _stream_loop is always None here; the live event loop is whatever
+            # is running this call (refresh_status awaits build_send on the
+            # device loop). An off-loop caller (set_attribute from an executor
+            # thread) with no socket has no loop to marshal the send onto -- that
+            # socketless cloud-only run mode is a follow-up PR -- so reject it
+            # explicitly instead of dropping the command. A LAN-reachable device
+            # never enters this branch (self._reader is not None).
+            loop = _running_loop()
+            if loop is None:
+                # Off the device event loop: a synchronous set_attribute from a
+                # Home Assistant executor thread. With no socket to write to,
+                # only a cloud-only device can honor the send -- marshal it onto
+                # the captured device loop and return without waiting. The
+                # executor thread must not block on the cloud round-trip, and a
+                # set expects no synchronous reply (state refreshes on the next
+                # periodic poll), so no _cloud_reply_future is created. A device
+                # that is not cloud-only, has no captured loop, or has already
+                # been closed (_is_run is False, e.g. a late set after close())
+                # has nowhere to run the coroutine, so reject the send
+                # explicitly rather than drop it.
+                if self._cloud_only and self._is_run and self._loop is not None:
+                    # Snapshot the generation under the same lock close_socket
+                    # bumps it in, so a reply landing after a reset is dropped.
+                    with self._stream_state_lock:
+                        generation = self._cloud_send_generation
+                    coro = self._cloud_send_factory(bytes(data))
+                    # Fire-and-forget across threads. The returned
+                    # concurrent.futures.Future is intentionally discarded:
+                    # calling .result() would block the executor thread on the
+                    # cloud round-trip.
+                    asyncio.run_coroutine_threadsafe(
+                        self._run_cloud_send_and_dispatch(coro, None, generation),
+                        self._loop,
+                    )
+                    return
+                _LOGGER.debug(
+                    "[%s] cloud send requested off the event loop with no "
+                    "usable cloud loop (not cloud-only, already closed, or no "
+                    "captured loop); rejecting",
+                    self._device_id,
+                )
                 raise SocketException
-            msg = self._socket.recv(512)
+            # On the device event loop (e.g. refresh_status -> _run_refresh).
+            # Fire-and-forget: the task dispatches any reply and resolves
+            # _cloud_reply_future so _await_query_reply can wait for the cloud
+            # answer instead of immediately failing with SocketException.
+            reply_future: asyncio.Future[bytes | None] = loop.create_future()
+            self._cloud_reply_future = reply_future
+            # Snapshot the connection generation so a reply that lands after an
+            # intervening close_socket() is recognized as stale and dropped.
+            generation = self._cloud_send_generation
+            coro = self._cloud_send_factory(bytes(data))
+            loop.create_task(
+                self._run_cloud_send_and_dispatch(coro, reply_future, generation),
+            )
+            return
+        if self._tls_enabled:
+            # The TLS transport CCM-wraps the bare appliance frame directly; it
+            # does not use the ``5a5a0111`` V1 transport envelope (that wrapper
+            # would be an unrecognized inner payload the device drops silently).
+            if on_sent is None:
+                self.send_message_tls(bytes(data), query=query)
+            else:
+                self.send_message_tls(bytes(data), query=query, on_sent=on_sent)
+            return
+        msg = PacketBuilder(self._device_id, data).finalize()
+        if on_sent is None:
+            self.send_message(msg, query=query)
+        else:
+            self.send_message(msg, query=query, on_sent=on_sent)
+
+    async def _run_cloud_send_and_dispatch(
+        self,
+        coro: Coroutine[Any, Any, bytes | None],
+        reply_future: asyncio.Future[bytes | None] | None,
+        generation: int,
+    ) -> None:
+        """Await the cloud-send coroutine, dispatch any reply, resolve the future.
+
+        Run as a fire-and-forget task by ``build_send``. On the device event
+        loop (the refresh path) ``reply_future`` is a real future resolved with
+        the decoded reply frame, or with ``None`` when the cloud returned no
+        synchronous answer or the send raised, so ``_await_query_reply`` can tell
+        a genuine reply from an unanswered or failed send and never records the
+        latter as a received probe reply. For an off-loop set marshalled across
+        threads (``set_attribute`` in cloud-only mode) ``reply_future`` is
+        ``None``: the set awaits no reply, so any decoded frame is still
+        dispatched but no future is resolved. The future is resolved exactly
+        once; a resend after a probe
+        timeout installs a fresh future, and the stale task's result is dropped
+        (the future it holds is already done), so overlapping attempts cannot
+        cross-contaminate.
+
+        A late reply is not dispatched once its future is cancelled (a probe
+        that outran QUERY_TIMEOUT cancels the future it waited on) or once the
+        connection generation has moved on (``close_socket`` ran since this send
+        was scheduled). Both guard against a slow cloud round-trip mutating
+        device state on behalf of an abandoned attempt; the generation check
+        also covers the unchecked periodic refresh, whose future is never
+        awaited or cancelled, so that a reply landing after a reset cannot clear
+        ``_appliance_query`` and make the next reconnect skip protocol
+        detection.
+        """
+        reply: bytes | None = None
+        try:
+            reply = await coro
+            # Skip dispatch when the waiter already gave up (future cancelled on
+            # probe timeout) or the connection was reset since scheduling (stale
+            # generation); a reply from an abandoned attempt must not update
+            # device state. An off-loop set has no future (None), so only the
+            # cancelled check is skipped for it, never the generation check.
+            if (
+                reply
+                and (reply_future is None or not reply_future.cancelled())
+                and generation == self._cloud_send_generation
+            ):
+                _LOGGER.debug(
+                    "[%s][cloud] reply dispatched (%d bytes)",
+                    self._device_id,
+                    len(reply),
+                )
+                self._dispatch_decoded_message(reply)
+                # A current-generation reply that updated state proves the cloud
+                # link is live; cloud-only availability is derived from this.
+                self._mark_cloud_reply()
+        except Exception:
+            # A cloud transport/decode error must surface to the waiter as "no
+            # reply" (handled like a LAN timeout), not propagate off the
+            # detached task where no one retrieves it.
+            _LOGGER.exception(
+                "[%s][cloud] transparent send failed",
+                self._device_id,
+            )
+            reply = None
+        finally:
+            # An off-loop set passes no future; there is nothing to resolve.
+            if reply_future is not None and not reply_future.done():
+                reply_future.set_result(reply)
+
+    def _query_reply_ready(self, result: MessageResult) -> bool:
+        """Return whether the current query's awaited reply has arrived.
+
+        The default resolves on the first fully parsed frame (``SUCCESS``),
+        which matches a family whose status query is answered by a single
+        reply. A device that interleaves other frames before its business reply
+        -- a heartbeat, or a reply to a different query family -- overrides this
+        to keep reading until its own reply is seen, so a mere keep-alive does
+        not end the probe prematurely.
+        """
+        return result == MessageResult.SUCCESS
+
+    async def _await_query_reply(self) -> None:
+        """Wait until the current query is answered (checked pass only).
+
+        Reads from the stream until :meth:`_query_reply_ready` accepts the
+        parsed result, bounded by QUERY_TIMEOUT across all reads of this reply.
+        A PADDING result (partial frame) keeps reading; a fully parsed frame
+        that is not yet the awaited reply also keeps reading; any other result
+        raises ResponseException. A missing stream or a closed peer raises to
+        the connect/main loop. A timeout propagates to the caller, which records
+        the query as unsupported.
+
+        When no LAN socket is present but a cloud send is in flight
+        (``_cloud_reply_future`` is set), waits for that future instead of the
+        socket. The cloud dispatch task resolves it with the decoded reply, or
+        with None when the cloud held no synchronous answer or the send failed;
+        a None outcome is treated as a timed-out reply (raises TimeoutError), so
+        a failed or empty cloud send is never recorded as a received reply.
+        """
+        deadline = time.monotonic() + self._query_timeout
+        # Cloud-only path: no open socket, but build_send fired a cloud task.
+        if not self._reader:
+            future = self._cloud_reply_future
+            if future is not None:
+                self._cloud_reply_future = None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    future.cancel()
+                    raise TimeoutError
+                # wait_for cancels the future on timeout; a stale task's late
+                # result then has nowhere to land (its future is already done),
+                # so it cannot satisfy a later probe attempt waiting on a fresh
+                # future.
+                reply = await asyncio.wait_for(future, timeout=remaining)
+                if not reply:
+                    # Sent, but no synchronous answer (offline/async) or the
+                    # send failed: same signal as a LAN probe that never replied.
+                    raise TimeoutError
+                return
+            _LOGGER.debug("[%s] device socket is none", self._device_id)
+            # raise exception to connect/main loop
+            raise SocketException
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            msg = await asyncio.wait_for(
+                self._reader.read(STREAM_READ_LIMIT),
+                timeout=remaining,
+            )
             if len(msg) == 0:
                 raise ConnectionResetError("Connection closed by peer.")
+            self._message_received()
             result = self.parse_message(msg)
-            # Prevent infinite loop
-            if result == MessageResult.SUCCESS:
+            if self._query_reply_ready(result):
                 break
-            if result == MessageResult.PADDING:
+            # Prevent infinite loop: keep reading only while frames are still
+            # arriving (a partial frame, or a non-matching frame a strict device
+            # chooses to wait past); anything else is an unexpected reply.
+            if result in (MessageResult.PADDING, MessageResult.SUCCESS):
                 continue
             raise ResponseException
-        # recovery SOCKET_TIMEOUT after recv msg
-        self._socket.settimeout(SOCKET_TIMEOUT)
 
-    def _probe_query_reply(
+    async def _probe_query_reply(
         self,
         cmd: MessageRequest,
         real_cmds: list,
@@ -516,7 +1255,7 @@ class MideaDevice(threading.Thread):
         max_attempts = 1 if self._probe_answered else QUERY_PROBE_RETRIES
         while True:
             try:
-                self._await_query_reply()
+                await self._await_query_reply()
             except TimeoutError:
                 if attempt < max_attempts:
                     _LOGGER.debug(
@@ -659,7 +1398,7 @@ class MideaDevice(threading.Thread):
                 break
         return fallback, stage_index
 
-    def refresh_status(self, check_protocol: bool = False) -> None:
+    async def refresh_status(self, check_protocol: bool = False) -> None:
         """Refresh device status.
 
         Queries are built and sent in dependency order so each stage's reply
@@ -669,10 +1408,19 @@ class MideaDevice(threading.Thread):
         the recurring status queries are built (they may need the decoded
         capabilities) and sent. In the checked pass each stage's reply is
         awaited before the next stage is built, via _advance_query_stage(). In
-        the unchecked periodic refresh no reply is awaited inline -- the run
+        the unchecked periodic refresh no reply is awaited inline -- the serve
         loop parses them -- so any still-armed stage is built and sent back to
         back.
+
+        The refresh lock serializes a periodic refresh against one queued from
+        inside message handling (see queue_refresh), so their query sends cannot
+        interleave on the same connection.
         """
+        async with self._refresh_lock:
+            await self._run_refresh(check_protocol=check_protocol)
+
+    async def _run_refresh(self, check_protocol: bool = False) -> None:
+        """Build and send the query stages for one refresh pass."""
         cmds: list = []
         real_cmds: list = []
         status_appended = False
@@ -734,15 +1482,18 @@ class MideaDevice(threading.Thread):
             index += 1
             query_sent = False
             if cmd.__class__.__name__ not in self._unsupported_protocol:
-                # set socket QUERY_TIMEOUT for query msg
-                # build_send exception should be catch by connect/run
+                # The checked pass awaits the reply with QUERY_TIMEOUT below;
+                # build_send exception should be caught by connect/_supervise.
                 self.build_send(cmd, query=True)
                 query_sent = True
                 # init check_protocol, skip timeout exception
                 if check_protocol:
                     # only catch TimeoutError for check_protocol
-                    # unexpected exception in recv/settimeout, catch by main loop
-                    error, repeated_timeout = self._probe_query_reply(cmd, real_cmds)
+                    # unexpected exception in read, catch by main loop
+                    error, repeated_timeout = await self._probe_query_reply(
+                        cmd,
+                        real_cmds,
+                    )
                     error_count += error
                     if repeated_timeout and cmd in real_cmds:
                         timeout_count += 1
@@ -776,7 +1527,7 @@ class MideaDevice(threading.Thread):
                         status_appended,
                     )
             if not check_protocol and query_sent and index < len(cmds):
-                time.sleep(self.periodic_query_delay())
+                await asyncio.sleep(self.periodic_query_delay())
             # All the REAL status queries failed. The appliance query is excluded: it
             # answers even when the device serves no status protocol, so counting it
             # left error_count one short of len(cmds) and the failure was masked --
@@ -813,11 +1564,23 @@ class MideaDevice(threading.Thread):
                         error_count = 0
                         timeout_count = 0
                         continue
-                _LOGGER.warning(
-                    "[%s] all the query cmds failed %s, please report bug",
-                    self._device_id,
-                    cmds,
-                )
+                if self._cloud_only:
+                    # Over the cloud this is routinely transient: the lazy login
+                    # may not have completed yet, or the cloud briefly returned
+                    # no synchronous answer. _cloud_probe_protocol retries with
+                    # backoff, so log it quietly (and tagged) instead of asking
+                    # the user to report a bug the way the LAN path does.
+                    _LOGGER.debug(
+                        "[%s][cloud] no reply to %s yet; will retry",
+                        self._device_id,
+                        cmds,
+                    )
+                else:
+                    _LOGGER.warning(
+                        "[%s] all the query cmds failed %s, please report bug",
+                        self._device_id,
+                        cmds,
+                    )
                 raise NoSupportedProtocol
 
     def pre_process_message(self, msg: bytearray) -> bool:
@@ -838,6 +1601,40 @@ class MideaDevice(threading.Thread):
             self._appliance_query = False
             _LOGGER.debug("[%s] Appliance query Received: %s", self._device_id, message)
             self._message_protocol_version = message.protocol_version
+            # The 0xA0 reply restates the device type + subtype inside the body;
+            # the rest of the body is per-device encrypted Lua. Both values are
+            # already known from discovery/cloud and the full body is dumped by
+            # the "Appliance query Received" line above, so there is nothing new
+            # to log when they agree -- the known value stays authoritative and
+            # is reused as is. Only surface a divergence, and only at debug. The
+            # body carries the appliance's self-reported identity, which can
+            # legitimately differ from the Wi-Fi module / discovery values (a
+            # 0xb0 module may report appliance type 0xb2, and a subtype the
+            # broadcast did not), so a difference is expected, not an error, and
+            # the known value is never overridden. A short body leaves the parsed
+            # value None, which is not a divergence.
+            if (
+                message.info_device_type is not None
+                and message.info_device_type != self._device_type
+            ):
+                _LOGGER.debug(
+                    "[%s] 0xA0 body device type 0x%02x differs from known 0x%02x "
+                    "(may be expected; debug reference only, not an error)",
+                    self._device_id,
+                    message.info_device_type,
+                    self._device_type,
+                )
+            if (
+                message.info_device_subtype is not None
+                and message.info_device_subtype != self._subtype
+            ):
+                _LOGGER.debug(
+                    "[%s] 0xA0 body subtype %s differs from known %s "
+                    "(may be expected; debug reference only, not an error)",
+                    self._device_id,
+                    message.info_device_subtype,
+                    self._subtype,
+                )
             _LOGGER.debug(
                 "[%s] device model %s subtype %s sn8 %s manufacturer_code %s "
                 "cloud_name %s, device protocol %s, msg protocol %s",
@@ -853,8 +1650,96 @@ class MideaDevice(threading.Thread):
             return False
         return True
 
+    def _dispatch_decoded_message(self, decrypted: bytes) -> None:
+        """Pre-process and dispatch one decrypted appliance frame."""
+        cont = True
+        if self._appliance_query:
+            cont = self.pre_process_message(bytearray(decrypted))
+        if not cont:
+            return
+        _LOGGER.debug(
+            "[%s] process message %s for device %s,"
+            "model %s, subtype %s, "
+            "device protocol %s, message protocol %s",
+            self._device_id,
+            decrypted.hex(),
+            self._device_name,
+            self._model,
+            self._subtype,
+            self._device_protocol_version,
+            self._message_protocol_version,
+        )
+        status = self.process_message(decrypted)
+        if len(status) > 0:
+            self.update_all(status)
+        else:
+            _LOGGER.debug("[%s] Unidentified protocol", self._device_id)
+
+    def _parse_tls_message(self, msg: bytes) -> MessageResult:
+        """Decode buffered AES-128-CCM MSWifiDatagrams and dispatch each one.
+
+        The decrypted body (after the 2-byte session counter is stripped by the
+        codec) is the same plaintext appliance frame the non-TLS path produces,
+        so it feeds the existing ``process_message`` pipeline unchanged.
+        """
+        if self._tls_codec is None:
+            raise SocketException
+        self._buffer += msg
+        dispatched = False
+        while len(self._buffer) >= TLS_MIN_FRAME_LENGTH:
+            if self._buffer[0:2] != FRAME_MAGIC:
+                _LOGGER.warning(
+                    "[%s] Dropping non-5a5a TLS buffer: %s",
+                    self._device_id,
+                    self._buffer.hex(),
+                )
+                self._buffer = b""
+                break
+            length = int.from_bytes(
+                self._buffer[TLS_LENGTH_OFFSET : TLS_LENGTH_OFFSET + 2],
+                "little",
+            )
+            if length < TLS_MIN_FRAME_LENGTH:
+                # Corrupt framing: a sub-minimum length can never complete, so
+                # drop the buffer instead of retaining it and letting a chatty
+                # peer grow it without bound (mirrors the bad-magic reset).
+                _LOGGER.warning(
+                    "[%s] Dropping TLS buffer with length below minimum: %s",
+                    self._device_id,
+                    self._buffer.hex(),
+                )
+                self._buffer = b""
+                break
+            if len(self._buffer) < length:
+                # Valid length, frame not fully arrived yet: keep and wait.
+                break
+            frame = self._buffer[:length]
+            self._buffer = self._buffer[length:]
+            parsed = self._tls_codec.decode(frame)
+            if parsed.msg_type == MSG_TYPE_HEARTBEAT_RESPONSE:
+                # A heartbeat reply carries no appliance payload, but it proves
+                # the device is alive; count it so run() resets its timeout
+                # counter instead of eventually reconnecting an idle device.
+                dispatched = True
+                continue
+            if parsed.msg_type not in TLS_DATA_TRANSMIT_TYPES or not parsed.body:
+                # Handshake replies carry no appliance payload.
+                continue
+            try:
+                self._dispatch_decoded_message(parsed.body)
+                dispatched = True
+            except Exception:
+                _LOGGER.exception(
+                    "[%s] Error in process TLS message %s",
+                    self._device_id,
+                    parsed.body.hex(),
+                )
+        return MessageResult.SUCCESS if dispatched else MessageResult.PADDING
+
     def parse_message(self, msg: bytes) -> MessageResult:
         """Parse message."""
+        if self._tls_enabled:
+            return self._parse_tls_message(msg)
         if self._device_protocol_version == ProtocolVersion.V3:
             messages, self._buffer = self._security.decode_8370(self._buffer + msg)
         else:
@@ -1022,6 +1907,14 @@ class MideaDevice(threading.Thread):
         """Process message."""
         raise NotImplementedError
 
+    def _message_received(self) -> None:
+        """Record that a stream read resumed before decoded dispatch.
+
+        The hook runs immediately after ``StreamReader.read()`` returns. Device
+        implementations that compare reads with deferred writes must still let
+        already-runnable reads execute before constructing a control payload.
+        """
+
     def send_command(self, cmd_type: MessageType, cmd_body: bytearray) -> None:
         """Send command."""
         cmd = MessageQuestCustom(
@@ -1043,6 +1936,13 @@ class MideaDevice(threading.Thread):
 
     def send_heartbeat(self) -> None:
         """Send heartbeat."""
+        if self._tls_enabled:
+            if self._tls_codec is None:
+                raise SocketException
+            # A TLS heartbeat is an empty-bodied MSWifiDatagram of type 0x7B.
+            frame = self._tls_codec.encode(b"", MSG_TYPE_HEARTBEAT)
+            self.send_message_v2(frame)
+            return
         msg = PacketBuilder(self._device_id, bytearray([0x00])).finalize(msg_type=0)
         self.send_message(msg)
 
@@ -1077,73 +1977,143 @@ class MideaDevice(threading.Thread):
         """Enable device."""
         self.set_available(available)
 
-    def open(self) -> None:
-        """Open thread."""
-        if not self._is_run:
-            self._is_run = True
-            threading.Thread.start(self)
+    async def open(self) -> None:
+        """Start the device service task on the running event loop."""
+        async with self._lifecycle_lock:
+            if not self._is_run:
+                self._is_run = True
+                # Capture the loop so a write arriving from a Home Assistant
+                # executor thread (set_attribute) can be marshalled back onto it.
+                self._loop = asyncio.get_running_loop()
+                self._task = self._loop.create_task(self._supervise())
 
-    def close(self) -> None:
-        """Close thread."""
-        if self._is_run:
-            self._is_run = False
-            self.close_socket()
+    async def close(self) -> None:
+        """Stop the device service task and release the connection."""
+        async with self._lifecycle_lock:
+            if self._is_run:
+                self._is_run = False
+                # Cancel a refresh queued from message handling before the task,
+                # so it cannot resend on a connection we are about to drop.
+                await self._cancel_refresh()
+                try:
+                    if self._task is not None:
+                        self._task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await self._task
+                finally:
+                    # Release the handle and stream even if the supervisor task
+                    # exited with an error (e.g. an update callback raised): a
+                    # second close() returns early, so this must not be skipped.
+                    self._task = None
+                    self.close_socket()
 
     def _should_run(self) -> bool:
         """Return whether the service loop should keep running.
 
-        ``_is_run`` is flipped to False from another thread by ``close()``.
-        Reading it through this method (instead of the bare attribute) keeps
-        the loop-exit checks reachable to static analysis, which would
-        otherwise narrow the attribute to True inside the loop.
+        ``_is_run`` is flipped to False by ``close()``. Reading it through this
+        method (instead of the bare attribute) keeps the loop-exit checks
+        reachable to static analysis, which would otherwise narrow the
+        attribute to True inside the loop.
         """
         return self._is_run
 
-    def close_socket(self, sock: socket.socket | None = None) -> None:
-        """Close socket."""
-        with self._socket_lock:
-            if sock is None:
-                sock = self._socket
-            if sock is None or self._socket is sock:
-                self._unsupported_protocol = []
-                # Re-arm the appliance query too. It is cleared in
-                # pre_process_message and was never set back, so a reconnected device
-                # would skip protocol detection and re-probe with build_query() alone.
-                self._appliance_query = True
-                # Re-arm one-time init queries (e.g. AC B5 capability probes) so a
-                # reconnected device re-probes instead of reusing stale results.
-                self.reset_init_query()
-                self._buffer = b""
-        if sock is not None:
+    def queue_refresh(self) -> None:
+        """Schedule a status refresh from inside message handling.
+
+        ``process_message`` is synchronous and runs inside the serve loop's
+        parse, so a device that wants to re-read state after a control reply
+        (e.g. 0x13) cannot await ``refresh_status`` directly. Scheduling it as a
+        task runs it on the next loop iteration -- effectively immediately, as
+        the serve loop is about to await its next read -- and the refresh lock
+        keeps its sends from interleaving with a periodic refresh. A refresh
+        already in flight is left to finish rather than stacking a second one.
+        """
+        loop = self._loop
+        if loop is None:
+            return
+        if _running_loop() is not loop:
             try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError as e:
-                # shutdown() raises ENOTCONN if the peer already went away;
-                # that's fine, we still close() below.
-                _LOGGER.debug(
-                    "[%s] Error while shutting down socket: %s",
-                    self._device_id,
-                    e,
-                )
-            try:
-                sock.close()
-                _LOGGER.debug("[%s] Socket closed", self._device_id)
-            # catch OSError, AttributeError, ValueError to avoid race condition
-            except (OSError, AttributeError, ValueError) as e:
-                _LOGGER.debug("[%s] Error while closing socket: %s", self._device_id, e)
-            finally:
-                with self._socket_lock:
-                    # Avoid clearing a socket installed by a concurrent reconnect.
-                    if self._socket is sock:
-                        self._socket = None
-                        # Publish the loss before reconnecting can make the device
-                        # available again. A stale socket must not affect it. The
-                        # publish stays under the lock so a concurrent reconnect
-                        # cannot interleave a later available=True we then clobber.
-                        # Guard on _available so one failed reconnect cycle does not
-                        # emit duplicate unavailable notifications.
-                        if self._is_run and self._available:
-                            self.set_available(False)
+                loop.call_soon_threadsafe(self._queue_refresh_on_loop, loop)
+            except RuntimeError:
+                # The loop may close between reading _loop and dispatching.
+                return
+            return
+        self._queue_refresh_on_loop(loop)
+
+    def _queue_refresh_on_loop(
+        self,
+        expected_loop: asyncio.AbstractEventLoop,
+    ) -> None:
+        """Create one refresh task on the device loop."""
+        # Keep the lifecycle and duplicate-task checks on the owning loop.
+        # close() clears _is_run, then awaits _cancel_refresh(); a callback
+        # delivered during that await must not start untracked socket work.
+        if self._loop is not expected_loop or not self._is_run:
+            return
+        if self._refresh_task is not None and not self._refresh_task.done():
+            return
+        self._refresh_task = expected_loop.create_task(self._queued_refresh())
+
+    async def _queued_refresh(self) -> None:
+        """Run a queued refresh, logging transport errors instead of raising.
+
+        A connection failure here is surfaced (and recovered) by the serve
+        loop's own read, so swallow the expected transport exceptions rather
+        than letting them escape to the loop's unhandled-task handler.
+        """
+        try:
+            await self.refresh_status()
+        except (OSError, SocketException, NoSupportedProtocol, ResponseException):
+            _LOGGER.debug("[%s] Queued refresh failed", self._device_id)
+
+    async def _cancel_refresh(self) -> None:
+        """Cancel a queued refresh task if one is pending."""
+        task = self._refresh_task
+        self._refresh_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    def close_socket(self) -> None:
+        """Close the stream and re-arm per-connection probe state."""
+        # Detach the connection first. A synchronous setter may be running in
+        # an executor while the loop tears down; it must fail before recording
+        # new pending state or scheduling work on this obsolete connection.
+        with self._stream_state_lock:
+            writer = self._writer
+            self._reader = None
+            self._writer = None
+            self._stream_loop = None
+            self._tls_codec = None
+            # Keep session teardown atomic with endpoint detachment and with
+            # authenticate() publishing a newly derived classic-V3 key.
+            self._security.reset_8370_session()
+            # Invalidate any cloud reply scheduled on the connection being torn
+            # down, so it cannot dispatch into the next connection's state.
+            self._cloud_send_generation += 1
+        self._unsupported_protocol = []
+        # Re-arm the appliance query too. It is cleared in pre_process_message
+        # and was never set back, so a reconnected device would skip protocol
+        # detection and re-probe with build_query() alone.
+        self._appliance_query = True
+        # Re-arm one-time init queries (e.g. AC B5 capability probes) so a
+        # reconnected device re-probes instead of reusing stale results.
+        self.reset_init_query()
+        self._buffer = b""
+        if writer is not None:
+            # close() releases the transport synchronously on the next loop
+            # iteration; wait_closed() is not needed for the fd to be freed, and
+            # avoiding it keeps this method callable off a cancellation path.
+            with contextlib.suppress(OSError):
+                writer.close()
+            _LOGGER.debug("[%s] Socket closed", self._device_id)
+            # Publish the loss so a stale connection cannot leave the device
+            # looking available. Guard on _available so one failed reconnect
+            # cycle does not emit duplicate unavailable notifications; _is_run
+            # keeps an explicit close() (which clears it first) silent.
+            if self._is_run and self._available:
+                self.set_available(False)
 
     def set_ip_address(self, ip_address: str) -> None:
         """Set IP address."""
@@ -1160,9 +2130,9 @@ class MideaDevice(threading.Thread):
         """Set refresh interval."""
         self._refresh_interval = refresh_interval
 
-    def _check_refresh(self, now: float) -> None:
+    async def _check_refresh(self, now: float) -> None:
         if 0 < self._refresh_interval <= now - self._previous_refresh:
-            self.refresh_status()
+            await self.refresh_status()
             self._previous_refresh = now
 
     def _check_heartbeat(self, now: float) -> None:
@@ -1170,16 +2140,46 @@ class MideaDevice(threading.Thread):
             self.send_heartbeat()
             self._previous_heartbeat = now
 
-    def _connect_loop(self) -> None:
+    def _mark_cloud_reply(self) -> None:
+        """Record that a cloud reply just dispatched (cloud-only liveness).
+
+        Called from ``_run_cloud_send_and_dispatch`` for a current-generation,
+        non-abandoned reply. ``_update_cloud_availability`` compares this
+        timestamp against the refresh cadence to decide availability.
+        """
+        self._last_cloud_reply = time.monotonic()
+
+    def _update_cloud_availability(self) -> None:
+        """Derive cloud-only availability from how recent the last reply is.
+
+        Cloud-only mode has no socket heartbeat, so a device counts as available
+        while a reply arrived within ``CLOUD_STALE_REFRESH_LIMIT`` refresh
+        intervals and unavailable once that many intervals pass silent. The
+        transition is published only on a change -- mirroring ``close_socket``'s
+        dedup -- so a steady state emits no repeated notifications. With refresh
+        disabled (``_refresh_interval <= 0``) there is no expected cadence to
+        judge staleness against, so availability is left as the initial probe
+        set it.
+        """
+        if self._refresh_interval <= 0:
+            return
+        fresh = (
+            time.monotonic() - self._last_cloud_reply
+            < self._refresh_interval * CLOUD_STALE_REFRESH_LIMIT
+        )
+        if fresh != self._available:
+            self.set_available(fresh)
+
+    async def _connect_loop(self) -> None:
         """Connect loop until device online."""
         # connect loop until online
         connection_retries = 0
-        while self._socket is None and self._is_run:
+        while self._writer is None and self._is_run:
             _LOGGER.debug("[%s] Socket is None, try to connect", self._device_id)
             # Re-check _should_run(): close() may have requested shutdown after
-            # the while guard was evaluated, so skip opening a socket / network
-            # I/O once teardown is in progress.
-            if self._should_run() and self.connect(check_protocol=True) is False:
+            # the while guard was evaluated, so skip opening a connection /
+            # network I/O once teardown is in progress.
+            if self._should_run() and await self.connect(check_protocol=True) is False:
                 connection_retries += 1
                 # Sleep time with exponential backoff, capped by
                 # MAX_RECONNECT_SLEEP so an appliance that comes back is retried
@@ -1197,60 +2197,71 @@ class MideaDevice(threading.Thread):
                 for _ in range(sleep_time):
                     if not self._should_run():
                         break
-                    time.sleep(1)
+                    await asyncio.sleep(1)
 
-    def run(self) -> None:
-        """Run loop brief description.
+    async def _supervise(self) -> None:
+        """Service task brief description.
 
-        1. first/init connection, self._socket is None
+        1. first/init connection, self._writer is None
             1.1 connect() device loop, pass, enable device
             1.2 auth for v3 device, MUST pass for v3 device
             1.3 init refresh_status, send query and check supported protocol
-                1.3.1 set socket timeout to QUERY_TIMEOUT before send query
+                1.3.1 the checked probe awaits each reply with QUERY_TIMEOUT
                 1.3.2 get response and add timeout query cmd to not supported
-                1.3.1 parse recv response/status for supported protocol
-        2. after socket/device connected, check for heartbeat/refresh_status
+                1.3.1 parse read response/status for supported protocol
+        2. after device connected, check for heartbeat/refresh_status
         3. job1: check refresh_interval
-            3.1 socket/device connection should exist
-            3.2 send only supported query and refresh status in main loop recv
-            3.3 set socket timeout before socket recv
+            3.1 connection should exist
+            3.2 send only supported query and refresh status in serve loop read
+            3.3 each read is bounded by SOCKET_TIMEOUT
         4. job2: check heartbeat interval
-            4.1 socket/device connection should exist
+            4.1 connection should exist
             4.2 send heartbeat packet to keep alive
 
         scenario/bug fix:
-        1. while True loop should sleep 0.1 second to prevent cpu usage issue
+        1. a read bounded by SOCKET_TIMEOUT yields the loop instead of busy-waiting
         2. device running and power off become offline, status update
         3. device disconnected and power on, become online, status update
-        4. set command call build_send, main loop recv socket msg and refresh
+        4. set command call build_send, serve loop reads the reply and refreshes
 
+        Only close() cancels this task; CancelledError (a BaseException) passes
+        through every handler below and ends the task, while transient transport
+        errors break the inner loop to reconnect.
+
+        A cloud-only device never opens a socket, so it is driven by a dedicated
+        supervisor instead of the connect/read loop below.
         """
+        if self._cloud_only:
+            await self._cloud_supervise()
+            return
         # service loop
         while self._is_run:
             # connect loop until device online
-            self._connect_loop()
+            await self._connect_loop()
             if not self._should_run():
                 break
-            # socket recv msg timeout counter
+            # read timeout counter
             timeout_counter = 0
             start = time.time()
             self._previous_refresh = self._previous_heartbeat = start
-            # refresh/recv msg loop after connected
+            # refresh/read msg loop after connected
             while True:
                 try:
-                    if not self._socket:
+                    if not self._reader:
                         _LOGGER.debug("[%s] Socket is none", self._device_id)
                         raise SocketException  # noqa: TRY301
                     now = time.time()
                     # refresh_status only send supported query msg
-                    self._check_refresh(now)
+                    await self._check_refresh(now)
                     self._check_heartbeat(now)
-                    # set SOCKET_TIMEOUT before recv socket msg
-                    self._socket.settimeout(SOCKET_TIMEOUT)
-                    # refresh status after set/query
-                    msg = self._socket.recv(512)
+                    # each read is bounded by SOCKET_TIMEOUT
+                    msg = await asyncio.wait_for(
+                        self._reader.read(STREAM_READ_LIMIT),
+                        timeout=SOCKET_TIMEOUT,
+                    )
                     if len(msg) == 0:
                         raise ConnectionResetError("Connection closed by peer")  # noqa: TRY301
+                    self._message_received()
                     # parse msg and update latest status
                     result = self.parse_message(msg)
                     if result == MessageResult.SUCCESS:
@@ -1270,15 +2281,15 @@ class MideaDevice(threading.Thread):
                     self.close_socket()
                     break
                 except NoSupportedProtocol:
-                    # Drop the socket and reconnect, as every other exception here
-                    # does. Continuing on the same socket could never recover: once
-                    # every command is in _unsupported_protocol, refresh_status takes
-                    # the SKIP branch for all of them and performs NO socket I/O, so
-                    # no socket error can ever be raised to break the loop and the
-                    # device stayed stuck until Home Assistant restarted.
+                    # Drop the connection and reconnect, as every other exception
+                    # here does. Continuing could never recover: once every
+                    # command is in _unsupported_protocol, refresh_status takes
+                    # the SKIP branch for all of them and performs NO I/O, so no
+                    # transport error can ever be raised to break the loop and
+                    # the device stayed stuck until Home Assistant restarted.
                     # close_socket() clears _unsupported_protocol and re-arms
-                    # _appliance_query, so the reconnect is a genuine fresh probe --
-                    # the same effect as the user power-cycling the device.
+                    # _appliance_query, so the reconnect is a genuine fresh probe
+                    # -- the same effect as the user power-cycling the device.
                     _LOGGER.debug("[%s] No Supported protocol", self._device_id)
                     self.close_socket()
                     break
@@ -1299,9 +2310,139 @@ class MideaDevice(threading.Thread):
                     self.close_socket()
                     break
 
+    async def _cloud_probe_protocol(self) -> bool:
+        """Probe the protocol over the cloud, retrying with capped backoff.
+
+        There is no socket to open, so there is no ``_connect_loop``: the staged
+        probe (``refresh_status(check_protocol=True)``) runs over the cloud
+        factory because ``self._reader`` is None and this runs on the device
+        loop. Each failed attempt re-arms the per-connection probe state via
+        ``close_socket()`` (a no-op on the absent socket) and backs off with the
+        same capped exponential cadence as ``_connect_loop``.
+
+        Returns True once the device answers the probe, or False if ``close()``
+        stopped the retries first.
+        """
+        connection_retries = 0
+        while self._is_run:
+            try:
+                await self.refresh_status(check_protocol=True)
+            except (NoSupportedProtocol, TimeoutError, SocketException, OSError):
+                self.close_socket()
+                # With no socket, close_socket() cannot flip availability, so a
+                # cloud outage during the (re-)probe would otherwise leave the
+                # device "available" forever. Re-derive it from reply freshness
+                # each failed attempt: once replies go stale past the limit the
+                # device is marked unavailable (gated and dedup'd, and a no-op
+                # while refresh is disabled).
+                self._update_cloud_availability()
+                connection_retries += 1
+                sleep_time = min(
+                    5 * (2 ** (connection_retries - 1)),
+                    MAX_RECONNECT_SLEEP,
+                )
+                _LOGGER.warning(
+                    "[%s][cloud] protocol probe failed, sleep %s seconds and retry",
+                    self._device_id,
+                    sleep_time,
+                )
+                for _ in range(sleep_time):
+                    if not self._should_run():
+                        break
+                    await asyncio.sleep(1)
+                continue
+            return True
+        return False
+
+    async def _cloud_supervise(self) -> None:
+        """Service task for a cloud-only device (no LAN socket).
+
+        A udp_version>=4 "TLS" device completes the LAN handshake but answers no
+        control frame, so there is no socket to open. This mirrors ``_supervise``
+        with the connect/read loop replaced by the cloud factory:
+
+        1. Protocol detection (``_cloud_probe_protocol``): the same staged probe
+           a LAN connect runs, except ``build_send`` routes each query to the
+           cloud and ``_await_query_reply`` waits on the per-send future. Retried
+           with backoff until it answers. On success the device is marked
+           available.
+        2. Periodic refresh: ``_check_refresh`` gates on ``_refresh_interval``
+           exactly as the LAN loop does, so cloud polling keeps the same cadence;
+           each query's reply is dispatched by its own fire-and-forget cloud
+           task. ``_update_cloud_availability`` derives availability from reply
+           freshness in place of the socket heartbeat. A transport/protocol
+           error re-arms the probe state and loops back to phase 1.
+
+        Only ``close()`` ends this task: the ``CancelledError`` it raises is a
+        ``BaseException``, so it passes through the ``Exception`` handlers below
+        and unwinds the task, exactly as in ``_supervise``.
+        """
+        if self._cloud_send_factory is None:
+            _LOGGER.error(
+                "[%s][cloud] cloud-only run mode requires a cloud send factory; "
+                "the device will not start",
+                self._device_id,
+            )
+            return
+        # One-off mode marker so a debug log makes it unmistakable that this
+        # device is driven over the cloud (not the LAN), and records the cloud
+        # timing in effect -- the two behave very differently under latency.
+        _LOGGER.debug(
+            "[%s][cloud] cloud-only run mode started "
+            "(refresh %ss, reply timeout %ss, stale after %sx refresh)",
+            self._device_id,
+            self._refresh_interval,
+            self._query_timeout,
+            CLOUD_STALE_REFRESH_LIMIT,
+        )
+        while self._is_run:
+            # Phase 1: probe the protocol (re-armed by close_socket each pass).
+            if not await self._cloud_probe_protocol():
+                break  # close() stopped the retries
+            if not self._should_run():
+                break
+            # The device answered the probe: it is up.
+            self.set_available(True)
+            # Phase 2: periodic cloud refresh + reply-driven availability until a
+            # transport/protocol error forces a fresh probe.
+            self._previous_refresh = time.time()
+            while self._is_run:
+                try:
+                    now = time.time()
+                    await self._check_refresh(now)
+                    self._update_cloud_availability()
+                    await asyncio.sleep(1)
+                except (NoSupportedProtocol, SocketException, OSError):
+                    _LOGGER.debug(
+                        "[%s][cloud] refresh error, re-probing",
+                        self._device_id,
+                    )
+                    self.close_socket()
+                    break
+                except Exception as e:
+                    _LOGGER.exception(
+                        "[%s][cloud] unexpected error",
+                        self._device_id,
+                        exc_info=e,
+                    )
+                    self.close_socket()
+                    break
+
     def set_attribute(self, attr: str, value: bool | float | str) -> None:
         """Set attribute."""
         raise NotImplementedError
+
+    async def async_set_attribute(
+        self,
+        attr: str,
+        value: bool | float | str,
+    ) -> None:
+        """Set an attribute from an asyncio caller.
+
+        Device families with an asynchronous transaction override this method;
+        the default keeps existing synchronous device implementations intact.
+        """
+        await asyncio.to_thread(self.set_attribute, attr, value)
 
     def get_attribute(self, attr: str) -> bool | int | str | list[int] | None:
         """Get attribute."""

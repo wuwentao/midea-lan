@@ -6,6 +6,13 @@
 
 > [English README](./README.md)
 
+## 导航
+
+- [快速开始](#快速开始)
+- [开发环境](#开发环境)
+- [贡献指南](#贡献指南)
+- [赞助本项目](#赞助本项目)
+
 通过局域网控制你的美的 M-Smart 智能家电。
 
 本lib库是 https://github.com/wuwentao/midea_ac_lan 项目的一部分。
@@ -88,8 +95,92 @@ midealan --help
 uv run python -m midealan.cli -h
 ```
 
-可用子命令为 `discover`、`decode`、`save`、`download` 和 `setattr`。使用
-`midealan <子命令> --help`（或对应的 `uv run` 命令）查看各子命令参数。
+可用子命令为 `discover`、`info`、`decode`、`save`、`download` 和 `setattr`。使用
+`midealan <子命令> --help`（或对应的 `uv run` 命令）查看各子命令参数。在本仓库开发环境中，
+请将以下示例中的 `midealan` 替换为 `uv run python -m midealan.cli`。
+
+#### 云账号凭据
+
+`discover`（针对 V3 设备）、`info` 和 `download` 需要登录美的云账号，以获取设备的
+token/key 或云端信息。它们共用以下参数：
+
+- `--username` / `-u`、`--password` / `-p` 和 `--cloud` / `-cn`。
+- `--debug` / `-d` 开启调试日志（所有子命令均可用）。
+
+`--cloud` 支持的值为：`美的美居`、`SmartHome`、`Midea Air`、`NetHome Plus` 和
+`Ariston Clima`。
+
+未提供完整的用户凭据时，CLI 会使用内置预制账号，并默认连接 `SmartHome`。若要选择其他
+云服务，请通过命令行或配置文件同时提供云名称、用户名和密码这三项凭据。
+
+`save` 会把凭据写入 `midea-lan.json` 配置文件，之后的命令便可省略这些参数。不加 `--user`
+时写入当前目录的 `midea-lan.json`；加 `--user` 时写入用户配置目录。任何命令都会自动读取该
+文件，并仅补全你在命令行中未提供的用户名、密码和云名称。
+
+```bash
+# 将凭据保存到当前目录（./midea-lan.json）
+midealan save --cloud "美的美居" --username "user@example.com" --password "secret"
+
+# 改为保存到用户配置目录
+midealan save --user --cloud "美的美居" --username "user@example.com" --password "secret"
+```
+
+#### 在局域网发现设备
+
+`discover` 会扫描局域网，对每台受支持的设备完成鉴权，并打印读取到的属性。无法识别的设备会
+连同跳过原因一并列出。V3 设备需要云账号凭据，命令才能获取其 token/key。
+
+```bash
+# 扫描整个局域网
+midealan discover --cloud "美的美居" --username "user@example.com" --password "secret"
+
+# 仅查询单台设备
+midealan discover --host 192.0.2.121 \
+  --cloud "美的美居" --username "user@example.com" --password "secret"
+```
+
+`--get_sn` 只读取设备序列号，而不读取完整属性。2024 年后的 TLS 设备在局域网上的序列号是加密
+的，无法通过这种方式读取；请改用 `info` 显示的云端序列号。
+
+#### 列出云账号下的设备
+
+`info` 会登录云账号，并按设备所属的家庭（分组）分别列出每台设备。因此当账号下有多个家庭时，
+各家庭的设备会显示在各自的标题下，而不是混在一个列表里。对每台设备会打印名称、设备类型、
+型号、sn8、Wi-Fi 模组版本和在线状态。Wi-Fi 版本仅 `美的美居` 云会返回，其他云留空。
+
+```bash
+midealan info --cloud "美的美居" --username "user@example.com" --password "secret"
+```
+
+```text
+Home 63535541 (Home A): 2 device(s)
+  Device 1: name Living Room AC, type 0xAC, model KFR-72L, sn8 22270043, wifi_version 059009012205, online True
+  Device 2: name Washer, type 0xDB, model MD100, sn8 38127874, wifi_version None, online False
+Home 107400725 (Home B): 1 device(s)
+  Device 3: name Kitchen Hood, type 0xEA, model CXW-200, sn8 12345678, wifi_version None, online True
+Found 3 device(s) across 2 home(s) in the cloud account.
+```
+
+#### 解码抓取到的报文
+
+`decode` 可离线解析原始十六进制报文，无需联网或云账号。设备类型取自报文的第三个字节。
+
+```bash
+midealan decode aa20ac00000000000003418100ff03ff000200000000000000000000000003cd9d
+```
+
+#### 设置设备属性
+
+`setattr` 会发现 `host` 处的设备，将某个 `attribute` 设置为 `value`，等待设置生效后打印刷新
+后的状态。`--attr-type` 控制 `value` 的解析方式：`int`（默认）、`bool` 或 `str`。V3 设备的
+发现步骤需要云账号凭据。
+
+```bash
+midealan setattr 192.0.2.121 power true --attr-type bool \
+  --cloud "美的美居" --username "user@example.com" --password "secret"
+```
+
+`download` 子命令的详细说明见下一节。
 
 ### 下载云端 Lua 与插件文件
 
@@ -103,50 +194,88 @@ uv run python -m midealan.cli -h
 
 ```text
 midealan download [--debug] --username USERNAME --password PASSWORD \
-  --cloud-name CLOUD [--host HOST | --device-sn SERIAL [--device-type HEX]]
+  --cloud CLOUD [--host HOST | --sn SERIAL [--type HEX] | \
+  --type HEX [--model SN8] [--subtype VALUE]]
 ```
 
-在本仓库开发环境中，请将以下示例中的 `midealan` 替换为
-`uv run python -m midealan.cli`。
+以下方式是并列选择；新增的身份参数不会取代原有的完整 SN 下载方式：
 
-`--cloud-name` 支持的值为：`美的美居`、`SmartHome`、`Midea Air`、`NetHome Plus` 和
+- `--host HOST`：发现一台 LAN 设备并使用其身份信息下载。
+- `--sn SERIAL`：直接使用完整 SN 下载。仅当 SN 或云账号无法确定设备类型时，
+  才需要额外传入 `--type HEX`。
+- `--type HEX --model SN8 [--subtype VALUE]`：已知 8 位
+  SN8/appModel 时，无需完整 SN 即可下载。
+- `--type HEX --subtype VALUE`：没有 SN/SN8 时下载 subtype/通用 Lua；
+  此方式无法精确选择插件。
+- 不传设备选择参数：处理云账号内的全部设备。
+
+`--cloud` 支持的值为：`美的美居`、`SmartHome`、`Midea Air`、`NetHome Plus` 和
 `Ariston Clima`。
 
 按局域网地址发现并下载一台设备：
 
 ```bash
 midealan download \
-  --cloud-name "美的美居" --username "user@example.com" --password "password" \
+  --cloud "美的美居" --username "user@example.com" --password "password" \
   --host 192.0.2.121
 ```
 
-按云账号内的设备序列号下载：
+直接使用完整 SN 下载云账号内的单台设备（原有 SN 下载方式继续完整支持）：
 
 ```bash
 midealan download \
-  --cloud-name "SmartHome" --username "user@example.com" --password "password" \
-  --device-sn "0000005112429652937220340014X2X3"
+  --cloud "SmartHome" --username "user@example.com" --password "password" \
+  --sn "0000005112429652937220340014X2X3"
 ```
 
 当序列号无法正确推导设备类型时，可以显式传入十六进制设备类型：
 
 ```bash
 midealan download \
-  --cloud-name "SmartHome" --username "user@example.com" --password "password" \
-  --device-sn "0000005112429652937220340014X2X3" --device-type AC
+  --cloud "SmartHome" --username "user@example.com" --password "password" \
+  --sn "0000005112429652937220340014X2X3" --type AC
 ```
 
-省略 `--host` 和 `--device-sn` 时，会处理云账号内的全部设备：
+如果已知设备类型和 8 位 SN8/appModel，则不需要提供完整 SN。这里的
+`--model` 是云端用于匹配协议与插件的型号标识，并非商品宣传型号：
 
 ```bash
 midealan download \
-  --cloud-name "SmartHome" --username "user@example.com" --password "password"
+  --cloud "美的美居" --username "user@example.com" --password "password" \
+  --type AC --model 22013279 --subtype 8
 ```
 
-同时传入 `--host` 和 `--device-sn` 时，`--host` 优先；程序会通过局域网发现获取序列号、
-设备类型和型号。按序列号下载时，设备类型按以下顺序确定：`--device-type`、云账号中匹配
-设备的信息、序列号中的旧格式类型字节。序列号格式错误或不支持旧格式回退时，类型会使用
-`0`，因此已知类型时应传入 `--device-type`。
+对应协议为
+[`T_0000_AC_22013279_2025030601.lua`](https://github.com/wuwentao/midea-lua/blob/main/lua/0xAC/T_0000_AC_22013279_2025030601.lua)。
+
+subtype 指设备的 `deviceSubType`（云端字段名为 `modelNumber`）。该值通常为数字，
+部分海外云使用字母数字型号。当 SN8 已足以
+匹配型号专用 Lua 时可省略 subtype。也可以只用类型和 subtype，在没有 SN/SN8 时下载
+对应的 subtype Lua 或通用 Lua：
+
+```bash
+midealan download \
+  --cloud "美的美居" --username "user@example.com" --password "password" \
+  --type DB --subtype 16695
+```
+
+DB subtype `16695` 对应
+[`T_0000_DB_41.lua`](https://github.com/wuwentao/midea-lua/blob/main/lua/0xDB/T_0000_DB_41.lua)。
+
+插件只按设备类型与 SN8 匹配，不使用 subtype。因此未提供 `--model` 时，CLI
+会跳过插件下载，避免把云端返回的其他通用插件误认为目标设备插件。
+
+省略所有设备身份参数时，会处理云账号内的全部设备：
+
+```bash
+midealan download \
+  --cloud "SmartHome" --username "user@example.com" --password "password"
+```
+
+同时传入 `--host` 和其他身份参数时，`--host` 优先；程序会通过局域网发现获取序列号、
+设备类型、型号和 subtype。按序列号下载时，设备类型按以下顺序确定：
+`--type`、云账号中匹配设备的信息、序列号中的旧格式类型字节。序列号格式错误或
+不支持旧格式回退时，类型会使用 `0`，因此已知类型时应传入 `--type`。
 
 批量下载时，每台设备独立处理；某台设备的 Lua 或插件下载失败只会记录日志，后续设备仍会
 继续处理。`美的美居` 与 `SmartHome` 支持 Lua 和插件下载。旧版 `Midea Air`、
@@ -174,9 +303,12 @@ cd midea-lan
 [中文版 CONTRIBUTING](.github/CONTRIBUTING.zh.md)
 
 提交 PR 时请按仓库模板填写协议来源、关联 Issue、测试、100% 增量覆盖率及 CodeRabbit
-评审处理情况。会影响 Home Assistant 集成的改动应同时提交并链接 `midea_ac_lan` PR，
-但不要修改其 `manifest.json` 中的依赖版本。合并后不会立即发版；维护者会积累一定数量的
-PR 后定期手工发布，并在发布后统一同步依赖版本。
+评审处理情况。会影响 Home Assistant 集成的改动应同时提交并链接 `midea_ac_lan` PR。
+当前 `midea-lan` lib PR 尚未合并时，对应的 `midea_ac_lan` 集成 PR 可以把 `manifest.json` 中的 `midea-lan` 指向你的 fork/分支，以便运行 CI
+和端到端测试。集成仓库的 CI 与本地开发环境直接从 `manifest.json` 安装运行时依赖；其
+`pyproject.toml` 与 `uv.lock` 只包含开发和测试依赖，不包含 `midea-lan`。库 PR 合并后，只需
+将 manifest 改为 `wuwentao/midea-lan@main`（若已指向则无需修改）。集成 PR 只能在 manifest
+指向上游 `main` 或包含集成 PR 所依赖全部库改动的正式发布版本时才能合并，因此无需等待库发布。lib PR 合并后不会立即发布库版本，但集成 PR 无需等待：将 manifest 切换到上游 `main` 后即可继续验证。维护者会根据已合并的 PR 定期发布集成版本：生成 changelog，将 manifest 中的 `midea-lan` 更新为包含所需库改动的正式发布版本，并发布 `midea_ac_lan` release。
 
 ### 新增设备支持
 
@@ -189,3 +321,12 @@ PR 后定期手工发布，并在发布后统一同步依赖版本。
 
 - [新增设备类型支持指南（中文）](docs/adding-a-new-device.zh-Hans.md)
 - [Adding a New Device Type（English）](docs/adding-a-new-device.md)
+
+## 赞助本项目
+
+如果这个项目对你有帮助，欢迎赞助项目的持续开发、日常维护和社区支持。
+
+<p>
+  <a href="https://buymeacoffee.com/wuwentao"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="40"></a>
+  <a href="https://www.paypal.me/wuwentao2000"><img src="https://www.paypalobjects.com/webstatic/mktg/Logo/pp-logo-200px.png" alt="PayPal" height="40"></a>
+</p>

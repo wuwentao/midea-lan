@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 from enum import IntEnum
 from types import MappingProxyType
 
-from midealan.const import MAX_BYTE_VALUE, DeviceType
+from midealan.const import MAX_BYTE_VALUE, MAX_DOUBLE_BYTE_VALUE, DeviceType
 from midealan.crc8 import calculate
 from midealan.message import (
     ListTypes,
@@ -39,6 +39,9 @@ BB_FRESH_AIR_EXHAUST_SPEED_INDEX = 47
 BB_COMPRESSOR_TARGET_FREQUENCY_INDEX = 10
 BB_COMPRESSOR_FREQUENCY_INDEX = 11
 BB_BASIC_FAN_SPEED_INDEX = 7
+BB_HUMIDIFY_INDEX = 4
+BB_HUMIDIFY_MASK = 0x01
+BB_TARGET_HUMIDITY_INDEX = 13
 BB_INDOOR_TEMPERATURE_HIGH_INDEX = 8
 BB_INDOOR_HUMIDITY_INDEX = 30
 BB_SN8_FLAG_INDEX = 80
@@ -146,6 +149,19 @@ XC1_SUBBODY_TYPE_INDEX = 3
 XC1_HUMIDITY_INDEX = 4
 # Group 5 byte 10 is non-zero while the outdoor unit is defrosting (heat mode).
 XC1_DEFROST_INDEX = 10
+# Compact group 5 layout captured on Q11, including its inner checksum.
+# Q-family and generic AC 24 Lua share this query. The C1-02 service layout in
+# T_0000_AC_22019023_2022030801.lua uses different offsets and must not match.
+XC1_GROUP_FIVE_DIAGNOSTIC_HEADER = b"\xc1\x21\x01\x45"
+XC1_GROUP_FIVE_DIAGNOSTIC_LENGTH = 22
+XC1_GROUP_FIVE_FAN_TARGET_INDEX = 8
+XC1_GROUP_FIVE_DEFROST_PHASES = frozenset({0, 1, 2, 3})
+XC1_GROUP_FIVE_CURRENT_RUNTIME_INDEX = 13
+XC1_GROUP_FIVE_CURRENT_RUNTIME_STEP_S = 64
+XC1_GROUP_FIVE_RUNTIME_START = 14
+XC1_GROUP_FIVE_RUNTIME_END = 16
+# Neither endpoint has been validated as a usable hours reading.
+XC1_GROUP_FIVE_UNVERIFIED_HOURS = frozenset({0, MAX_DOUBLE_BYTE_VALUE})
 XC1_CONSUMPTION_MIN_LENGTH = 19
 XC1_OPERATING_TIME_MIN_LENGTH = 19
 
@@ -385,6 +401,7 @@ class CapabilityTag(IntEnum):
     # Live self-clean status. Reported in B0 (set echo) and B1 (query) bodies.
     # The same tag in a B5 capability body only advertises support, not state.
     self_clean = 0x0039
+    unknown_40 = 0x0040
     child_prevent_cold_wind = 0x003A
     error_code = 0x003F
     mode_query = 0x0041
@@ -2494,6 +2511,32 @@ class GroupBody(MessageBody):
             self.indoor_humidity = body[4] if body[4] != 0 else None
             if len(body) > XC1_DEFROST_INDEX:
                 self.defrosting = body[XC1_DEFROST_INDEX] != 0
+            if (
+                len(body) == XC1_GROUP_FIVE_DIAGNOSTIC_LENGTH
+                and body.startswith(XC1_GROUP_FIVE_DIAGNOSTIC_HEADER)
+                and calculate(body[:-1]) == body[-1]
+            ):
+                # The plugin reports a fan target, including zero during defrost.
+                self.outdoor_fan_target_speed = (
+                    body[XC1_GROUP_FIVE_FAN_TARGET_INDEX] * XC1_FAN_SPEED_FACTOR
+                )
+                # Q11 engineCurWorkedTime: unsigned 64-second steps, modulo 256.
+                self.compressor_current_runtime = (
+                    body[XC1_GROUP_FIVE_CURRENT_RUNTIME_INDEX]
+                    * XC1_GROUP_FIVE_CURRENT_RUNTIME_STEP_S
+                )
+                # Q11 plugin 3.7.261105: defrostingStep and engineTotalWorkedTime.
+                phase = body[XC1_DEFROST_INDEX]
+                hours = int.from_bytes(
+                    body[XC1_GROUP_FIVE_RUNTIME_START:XC1_GROUP_FIVE_RUNTIME_END],
+                    "little",
+                )
+                self.defrost_phase = (
+                    phase if phase in XC1_GROUP_FIVE_DEFROST_PHASES else None
+                )
+                self.compressor_cumulative_hours = (
+                    None if hours in XC1_GROUP_FIVE_UNVERIFIED_HOURS else hours
+                )
 
     def _parse_group_one(self, body: bytearray) -> None:
         """Parse group 1 data: compressor and refrigerant circuit.
@@ -2603,6 +2646,23 @@ class SubProtocolBody(MessageBody):
                 self.mode = 0
             self.target_temperature = (subprotocol_body[6] - 30) / 2
             self.fan_speed = subprotocol_body[7]
+            # Verified on model 22396945 (subtype 1): the X11 status frame
+            # carries the humidify switch at byte 4 and the target humidity
+            # percentage at byte 13. X20 shares the basic fields above but
+            # does not carry these two.
+            # The BB trailer is two bytes and MessageResponse keeps one of them
+            # when it strips the outer checksum, so the final byte here is not
+            # payload; require one more byte than the last field index so a
+            # short frame cannot expose its trailer as target_humidity.
+            if (
+                data_type == ListTypes.X11
+                and subprotocol_body_len > BB_TARGET_HUMIDITY_INDEX + 1
+            ):
+                self.humidify = (
+                    subprotocol_body[BB_HUMIDIFY_INDEX] & BB_HUMIDIFY_MASK
+                ) > 0
+                target_humidity = subprotocol_body[BB_TARGET_HUMIDITY_INDEX]
+                self.target_humidity = target_humidity or None
             self.timer = (
                 (subprotocol_body[25] & 0x04) > 0
                 if subprotocol_body_len > TIMER_MIN_SUBPROTOCOL_LENGTH
@@ -2683,6 +2743,12 @@ class MessageACResponse(MessageResponse):
     humidify: bool
     auxiliary_fan_speed: int
     air_records: dict[int, bytearray]
+    defrosting: bool
+    indoor_humidity: int | None
+    defrost_phase: int | None
+    compressor_cumulative_hours: int | None
+    outdoor_fan_target_speed: int
+    compressor_current_runtime: int
 
     def __init__(
         self,

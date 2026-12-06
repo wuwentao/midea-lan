@@ -12,12 +12,18 @@ what the protocol actually reports.
 """
 
 import logging
+from collections.abc import Callable
 from enum import StrEnum
 from typing import Any, Unpack
 
 from midealan.const import DeviceType
-from midealan.device import MideaDevice, MideaDeviceInitKwargs
+from midealan.device import (
+    MessageResult,
+    MideaDevice,
+    MideaDeviceInitKwargs,
+)
 from midealan.exceptions import ValueOutOfRange, ValueWrongType
+from midealan.message import MessageRequest, MessageType
 
 from .message import (
     ALL_ATTRIBUTES,
@@ -32,9 +38,11 @@ from .message import (
     U16_MIN,
     WORK_STATUS_WRITE,
     MessageQuery,
+    MessageQueryCameraOta,
     MessageSetParam,
     MessageSetState,
     MessageX9BResponse,
+    X9BProtocol,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -50,6 +58,20 @@ ATTR_FIRE_POWER = "fire_power"
 DeviceAttributes = StrEnum(  # type: ignore[misc]
     "DeviceAttributes",
     {name: name for name in ALL_ATTRIBUTES},
+)
+
+# Fields decoded by the V1/V2 layout but not present in VALUE_VERSION=4. Clear
+# them if a response enables the V4 status layout after standard data was seen.
+STATUS_V4_UNSUPPORTED_ATTRIBUTES = (
+    DeviceAttributes("probe"),
+    DeviceAttributes("turntable"),
+    DeviceAttributes("probe_temperature"),
+    DeviceAttributes("cur_probe_temperature"),
+    DeviceAttributes("high_temperature_lock"),
+    DeviceAttributes("high_temperature"),
+    DeviceAttributes("probe_mode"),
+    DeviceAttributes("ramadan"),
+    DeviceAttributes("hot_wind"),
 )
 
 
@@ -68,23 +90,150 @@ class MideaX9BDevice(MideaDevice):
             **kwargs,
             attributes=dict.fromkeys(ALL_ATTRIBUTES),
         )
+        self._protocol_flags = dict.fromkeys(X9BProtocol, False)
+        self._last_response_protocol: X9BProtocol | None = None
+        self._active_probe_protocol: X9BProtocol | None = None
+        self._probe_response_protocols: set[X9BProtocol] = set()
 
-    def build_query(self) -> list[MessageQuery]:
-        """Midea 0x9B device build query."""
-        return [MessageQuery(self._message_protocol_version)]
+    @property
+    def protocol_flags(self) -> dict[X9BProtocol, bool]:
+        """Return a copy of the response-detected protocol capabilities."""
+        return self._protocol_flags.copy()
+
+    def supports_protocol(self, protocol: X9BProtocol) -> bool:
+        """Return whether a response has enabled ``protocol``."""
+        return self._protocol_flags[protocol]
+
+    def build_query(self) -> list[MessageQuery | MessageQueryCameraOta]:
+        """Build probes from response-detected capabilities.
+
+        An unidentified device receives every known query family, with the
+        common ``01`` status query first so a silent optional extension cannot
+        delay the first usable state. A complete status response stops unknown
+        extension probes on later refreshes. Only a positive ``65 00 02``
+        response keeps the camera OTA query recurring.
+
+        To add another 0x9B wire protocol, add its query here, recognize its
+        response in :class:`MessageX9BResponse`, and add one independent
+        :class:`X9BProtocol` flag. No model, SN8 or subtype table is involved.
+        """
+        queries: list[MessageQuery | MessageQueryCameraOta] = [
+            MessageQuery(self._message_protocol_version),
+        ]
+        status_detected = self.supports_protocol(X9BProtocol.STATUS)
+        camera_ota_detected = self.supports_protocol(X9BProtocol.CAMERA_OTA)
+        if not status_detected or camera_ota_detected:
+            queries.append(MessageQueryCameraOta(self._message_protocol_version))
+        return queries
 
     def process_message(self, msg: bytes) -> dict[str, Any]:
         """Midea 0x9B device process message."""
-        message = MessageX9BResponse(msg)
+        message = MessageX9BResponse(
+            msg,
+            status_v4_protocol=self.supports_protocol(X9BProtocol.STATUS_V4),
+        )
+        new_status: dict[str, Any] = {}
+        self._last_response_protocol = message.response_protocol
+        self._probe_response_protocols.update(message.detected_protocols)
+        status_v4_was_enabled = self.supports_protocol(X9BProtocol.STATUS_V4)
+        for protocol in message.detected_protocols:
+            if self.supports_protocol(protocol):
+                continue
+            self._protocol_flags[protocol] = True
+            _LOGGER.debug(
+                "[%s] Enabled x9b protocol flag %s from response: %s",
+                self.device_id,
+                protocol,
+                message.protocol_evidence[protocol],
+            )
+        if not status_v4_was_enabled and self.supports_protocol(
+            X9BProtocol.STATUS_V4,
+        ):
+            for attribute in STATUS_V4_UNSUPPORTED_ATTRIBUTES:
+                self._attributes[attribute] = None
+                new_status[attribute] = None
         self._message_protocol_version = message.protocol_version
         _LOGGER.debug("[%s] Received: %s", self.device_id, message)
-        new_status: dict[str, Any] = {}
         for name, value in message.attributes.items():
             if name not in self._attributes:
                 continue
-            self._attributes[name] = value
-            new_status[name] = value
+            attribute = DeviceAttributes(name)
+            self._attributes[attribute] = value
+            new_status[attribute] = value
         return new_status
+
+    def build_send(
+        self,
+        cmd: MessageRequest,
+        query: bool = False,
+        on_sent: Callable[[], None] | None = None,
+    ) -> None:
+        """Track probe replies and block unverified V4-layout controls."""
+        if (
+            self.supports_protocol(X9BProtocol.STATUS_V4)
+            and cmd.message_type == MessageType.set
+        ):
+            _LOGGER.warning(
+                "[%s] Ignoring unverified x9b VALUE_VERSION=4 command %s",
+                self.device_id,
+                cmd.__class__.__name__,
+            )
+            return
+        if query:
+            self._last_response_protocol = None
+            self._probe_response_protocols.clear()
+            if isinstance(cmd, MessageQueryCameraOta):
+                self._active_probe_protocol = X9BProtocol.CAMERA_OTA
+            elif isinstance(cmd, MessageQuery):
+                self._active_probe_protocol = X9BProtocol.STATUS
+            else:
+                self._active_probe_protocol = None
+            _LOGGER.debug(
+                "[%s] Sending x9b protocol probe %s, AA frame: %s",
+                self.device_id,
+                cmd.__class__.__name__,
+                cmd.serialize().hex(),
+            )
+        super().build_send(cmd, query=query, on_sent=on_sent)
+
+    def _query_reply_ready(self, result: MessageResult) -> bool:
+        """Resolve a checked probe only on its matching business reply.
+
+        While a probe targets a specific family, a bare heartbeat or a reply to
+        a different family parses as SUCCESS but must not end the probe: keep
+        reading until this family's own response is recorded in
+        ``_probe_response_protocols``. With no active probe, fall back to the
+        base rule (resolve on the first fully parsed frame).
+        """
+        expected = self._active_probe_protocol
+        if expected is None:
+            return super()._query_reply_ready(result)
+        # One read can batch a valid status frame and a trailing ERROR: the
+        # frame records its protocol, but the batch result is ERROR. Require
+        # SUCCESS as well so a batch ending in ERROR keeps waiting (then raises
+        # ResponseException) instead of counting the probe as answered.
+        return result == MessageResult.SUCCESS and (
+            expected in self._probe_response_protocols
+        )
+
+    def _is_query_response_valid(self, cmd: MessageRequest) -> bool:
+        """Require a matching x9b business response, not only a heartbeat."""
+        expected: X9BProtocol | None = None
+        if isinstance(cmd, MessageQueryCameraOta):
+            expected = X9BProtocol.CAMERA_OTA
+        elif isinstance(cmd, MessageQuery):
+            expected = X9BProtocol.STATUS
+        if expected is None:
+            return super()._is_query_response_valid(cmd)
+        valid = expected in self._probe_response_protocols
+        if not valid:
+            _LOGGER.debug(
+                "[%s] x9b probe %s had no matching %s business response",
+                self.device_id,
+                cmd.__class__.__name__,
+                expected,
+            )
+        return valid
 
     def set_attribute(self, attr: str, value: bool | float | str) -> None:
         """Midea 0x9B device set attribute.
@@ -95,6 +244,16 @@ class MideaX9BDevice(MideaDevice):
         Structured start-cooking recipes take multiple coordinated fields and
         are issued through :class:`~midealan.devices.x9b.message.MessageSetCooking`.
         """
+        if self.supports_protocol(X9BProtocol.STATUS_V4):
+            # The VALUE_VERSION=4 Lua defines controls, but issue #290 only
+            # contains query/heartbeat traffic. Keep this protocol read-only
+            # until hardware feedback verifies command offsets and semantics.
+            _LOGGER.warning(
+                "[%s] Ignoring unverified x9b VALUE_VERSION=4 control %s",
+                self.device_id,
+                attr,
+            )
+            return
         message: MessageSetState | MessageSetParam | None = self._build_state_message(
             attr,
             value,
@@ -196,6 +355,7 @@ __all__ = [
     "DeviceAttributes",
     "MideaAppliance",
     "MideaX9BDevice",
+    "X9BProtocol",
 ]
 
 

@@ -35,6 +35,7 @@ from .message import (
     HumidityQuery,
     MessageACResponse,
     MessageSubProtocolSet,
+    PowerFormats,
     PowerQuery,
     PropertiesCapsQuery,
     PropertiesCapsQuery1,
@@ -137,6 +138,7 @@ class DeviceAttributes(StrEnum):
     wind_avoid = "wind_avoid"
     indoor_humidity = "indoor_humidity"
     humidify = "humidify"
+    target_humidity = "target_humidity"
     purify = "purify"
     auxiliary_fan_mode = "auxiliary_fan_mode"
     breezeless = "breezeless"
@@ -183,8 +185,12 @@ class DeviceAttributes(StrEnum):
     indoor_fan_speed = "indoor_fan_speed"
     target_indoor_fan_speed = "target_indoor_fan_speed"
     water_pump_running = "water_pump_running"
-    # group 5: defrost state
+    # group 5: defrost state and compressor runtime
     defrosting = "defrosting"
+    defrost_phase = "defrost_phase"
+    compressor_cumulative_hours = "compressor_cumulative_hours"
+    outdoor_fan_target_speed = "outdoor_fan_target_speed"
+    compressor_current_runtime = "compressor_current_runtime"
     # group 7: real time compressor power
     compressor_power = "compressor_power"
 
@@ -255,6 +261,12 @@ STALE_A0_SCREEN_DISPLAY_MODELS = frozenset(
         ("00000Q1B", 44204),
         ("00000Q1F", 44204),
     },
+)
+# These models report C1/0x44 energy counters and realtime power as
+# big-endian binary values. Method 12 decodes energy in 0.01 kWh and power in
+# 0.1 W, matching the verified device protocol for this model family.
+POWER_ANALYSIS_METHOD_12_MODELS = frozenset(
+    {"00000Q16", "00000Q1B", "00000Q1F"},
 )
 TIMER_ATTRIBUTES = (
     DeviceAttributes.power_on_timer,
@@ -339,6 +351,13 @@ class MideaACDevice(MideaDevice):
         100: "100",
     }
 
+    _defrost_phases: ClassVar[dict[int, str]] = {
+        0: "inactive",
+        1: "starting",
+        2: "active",
+        3: "ending",
+    }
+
     def __init__(
         self,
         *,
@@ -380,6 +399,8 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.wind_straight: None,
                 DeviceAttributes.wind_avoid: None,
                 DeviceAttributes.indoor_humidity: None,
+                DeviceAttributes.humidify: False,
+                DeviceAttributes.target_humidity: None,
                 DeviceAttributes.breezeless: False,
                 DeviceAttributes.total_energy_consumption: None,
                 DeviceAttributes.total_operating_consumption: None,
@@ -393,13 +414,17 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.fresh_air_mode: None,
                 DeviceAttributes.fresh_air_1: None,
                 DeviceAttributes.fresh_air_2: None,
-                # Micro-climate air functions. Declared unconditionally and
-                # left None until the device reports its records (same pattern
-                # as fresh_air_1/2); the HA integration hides them via its
-                # required_attribute until a value arrives. Not gated on any
-                # (model, subtype).
+                # Micro-climate air functions (COLMO-class shared blower).
+                # purify (0x0232) and auxiliary_fan_mode (the shared blower
+                # speed) stay at their defaults until the device reports a
+                # record; humidify (0x0235) reuses the humidify attribute
+                # declared above. The verified hardware exposes these records
+                # over B1 but never advertises them in B5, so the capability
+                # and the query that make them usable are gated on
+                # ACModelCapabilities.supports_air_records (see __init__ and
+                # build_query). Other models are untouched: the records are
+                # never queried, so these attributes are never populated.
                 DeviceAttributes.purify: None,
-                DeviceAttributes.humidify: None,
                 DeviceAttributes.auxiliary_fan_mode: None,
                 DeviceAttributes.wind_lr_angle: None,
                 DeviceAttributes.wind_ud_angle: None,
@@ -428,6 +453,12 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.target_indoor_fan_speed: None,
                 DeviceAttributes.water_pump_running: None,
                 DeviceAttributes.defrosting: None,
+                # Optional C1-45 diagnostics use the response layout, not the
+                # model/subtype, to identify support; silent devices stay None.
+                DeviceAttributes.defrost_phase: None,
+                DeviceAttributes.compressor_cumulative_hours: None,
+                DeviceAttributes.outdoor_fan_target_speed: None,
+                DeviceAttributes.compressor_current_runtime: None,
                 DeviceAttributes.compressor_power: None,
             },
         )
@@ -477,8 +508,12 @@ class MideaACDevice(MideaDevice):
         # manual setpoint limits from customize (highest priority)
         self._customize_min_temperature: float | None = None
         self._customize_max_temperature: float | None = None
-        self._power_analysis_method: int = 1
-        self._default_power_analysis_method: int = 1
+        self._default_power_analysis_method: int = (
+            PowerFormats.BINARY1
+            if str(self.model) in POWER_ANALYSIS_METHOD_12_MODELS
+            else PowerFormats.BCD
+        )
+        self._power_analysis_method: int = self._default_power_analysis_method
         # 0x7e temperature decoding is restricted to verified models.
         self._uses_new_protocol_temperature = (
             str(self.model) in NEW_PROTOCOL_TEMPERATURE_MODELS
@@ -917,6 +952,9 @@ class MideaACDevice(MideaDevice):
                 # rate_select
                 elif attr == DeviceAttributes.rate_select:
                     self._attributes[attr] = self._rate_select_map().get(value)
+                # Expose the Lua defrostingStep values as stable semantic states.
+                elif attr == DeviceAttributes.defrost_phase:
+                    self._attributes[attr] = MideaACDevice._defrost_phases.get(value)
                 else:
                     self._attributes[attr] = value
                 new_status[str(attr)] = self._attributes[attr]
@@ -1860,6 +1898,8 @@ class MideaACDevice(MideaDevice):
             DeviceAttributes.indoor_temperature,
             DeviceAttributes.outdoor_temperature,
             DeviceAttributes.indoor_humidity,
+            DeviceAttributes.humidify,
+            DeviceAttributes.target_humidity,
             DeviceAttributes.full_dust,
             DeviceAttributes.total_energy_consumption,
             DeviceAttributes.current_energy_consumption,
@@ -1877,6 +1917,10 @@ class MideaACDevice(MideaDevice):
             DeviceAttributes.target_indoor_fan_speed,
             DeviceAttributes.water_pump_running,
             DeviceAttributes.defrosting,
+            DeviceAttributes.defrost_phase,
+            DeviceAttributes.compressor_cumulative_hours,
+            DeviceAttributes.outdoor_fan_target_speed,
+            DeviceAttributes.compressor_current_runtime,
             DeviceAttributes.compressor_power,
         ]:
             if attr == DeviceAttributes.prompt_tone:

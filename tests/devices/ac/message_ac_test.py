@@ -2484,6 +2484,96 @@ class TestMessageACResponse:
         assert hasattr(response, "defrosting")
         assert response.defrosting is defrosting
 
+    @pytest.mark.parametrize(
+        ("phase", "hours_word", "expected_phase", "expected_hours"),
+        [
+            (0, 0x0000, 0, None),
+            (1, 0x0001, 1, 1),
+            (2, 0x00FF, 2, 255),
+            (3, 0x0100, 3, 256),
+            (4, 0xFFFE, None, 65534),
+            (0xFF, 0xFFFF, None, None),
+        ],
+    )
+    def test_message_query_c1_0x45_diagnostic_boundaries(
+        self,
+        phase: int,
+        hours_word: int,
+        expected_phase: int | None,
+        expected_hours: int | None,
+    ) -> None:
+        """Keep unsupported field values separate from the legacy boolean."""
+        self.header[9] = 0x03
+        body = bytearray.fromhex("c1210145004aae356400000000501a1200cc9c000182")
+        body[10] = phase
+        body[14:16] = hours_word.to_bytes(2, "little")
+        body[-1] = calculate(body[:-1])
+
+        response = MessageACResponse(self.header + body + bytes(1))
+
+        assert response.defrosting is bool(phase)
+        assert response.defrost_phase == expected_phase
+        assert response.compressor_cumulative_hours == expected_hours
+
+    @pytest.mark.parametrize(
+        ("header", "body_length", "message_type"),
+        [
+            ("c1210145", 11, 0x03),  # Defrost byte is present, hours are not.
+            ("c1210145", 15, 0x03),  # Only the low hours byte is present.
+            ("c1210145", 16, 0x03),  # Both hours bytes, but a truncated body.
+            ("c1210145", 23, 0x03),  # Unverified longer layout.
+            ("c1020145", 22, 0x03),  # C1-02 service protocol, not group data.
+            ("c1020145", 80, 0x03),  # Long service response layout.
+            ("c1010145", 22, 0x03),  # Different C1 selector.
+            ("c1210245", 22, 0x03),  # Different C1 format byte.
+            ("c1210144", 22, 0x03),  # Different C1 group.
+            ("c1210145", 22, 0x04),  # Not a query response.
+        ],
+    )
+    def test_message_query_c1_0x45_diagnostics_require_verified_layout(
+        self,
+        header: str,
+        body_length: int,
+        message_type: int,
+    ) -> None:
+        """Do not publish extended fields from short or unrelated responses."""
+        self.header[9] = message_type
+        body = bytearray(max(23, body_length))
+        body[:4] = bytes.fromhex(header)
+        body[4] = 55
+        body[10] = 2
+        body[14] = 0x1A
+
+        body = body[:body_length]
+        if body_length >= 22:
+            # Keep CRC valid so these cases exercise the layout guard itself.
+            body[-1] = calculate(body[:-1])
+        response = MessageACResponse(self.header + body + bytes(1))
+
+        assert not hasattr(response, "defrost_phase")
+        assert not hasattr(response, "compressor_cumulative_hours")
+        assert not hasattr(response, "outdoor_fan_target_speed")
+        assert not hasattr(response, "compressor_current_runtime")
+        if header.endswith("45") and message_type == 0x03:
+            assert response.defrosting is True
+            assert response.indoor_humidity == 55
+
+    def test_message_query_c1_0x45_diagnostics_require_valid_crc(self) -> None:
+        """Ignore corrupt compact diagnostic bodies with a matching header."""
+        self.header[9] = 0x03
+        body = bytearray.fromhex("c1210145004aae356400000000501a1200cc9c000182")
+        body[-1] ^= 0x01
+
+        response = MessageACResponse(self.header + body + bytes(1))
+
+        for attr in (
+            "defrost_phase",
+            "compressor_cumulative_hours",
+            "outdoor_fan_target_speed",
+            "compressor_current_runtime",
+        ):
+            assert not hasattr(response, attr)
+
     def test_message_query_c1_0x45_short_body_no_defrost(self) -> None:
         """Test Message parse query C1 0x45 without the defrost byte."""
         self.header[9] = 0x03
@@ -3163,6 +3253,92 @@ class TestMessageACResponse:
         assert response.bb_fresh_air_exhaust_power is False
         assert hasattr(response, "bb_fresh_air_exhaust_speed")
         assert response.bb_fresh_air_exhaust_speed == 100
+
+    def test_captured_bb_0x11_humidify_response(self) -> None:
+        """Test a captured X11 response with humidify on and off at 50% target."""
+        frame = bytearray.fromhex(
+            "aa3aac00000000000805bb3000ffff1101800000010453663200000000320001"
+            "010001652c53326600040000000000000000000000000200627c",
+        )
+
+        response = MessageACResponse(frame)
+
+        assert hasattr(response, "humidify")
+        assert response.humidify is True
+        assert hasattr(response, "target_humidity")
+        assert response.target_humidity == 50
+
+        # Clear bit 0 while leaving another switch bit set.
+        frame[20] = 0x02
+        response = MessageACResponse(frame)
+        assert hasattr(response, "humidify")
+        assert response.humidify is False
+        assert hasattr(response, "target_humidity")
+        assert response.target_humidity == 50
+
+    def test_bb_0x11_short_body_skips_humidify(self) -> None:
+        """Test the X11 humidity length guard directly on SubProtocolBody.
+
+        A subprotocol body one byte short of the target-humidity index must
+        still parse the basic fields but must not expose humidify or
+        target_humidity; a trailing byte there is not payload.
+        """
+        # 6-byte BB head + 14-byte body: one byte below the humidity guard.
+        short = bytearray(6 + 14)
+        short[5] = 0x11  # data type X11
+        short[6 + 0] = 0x01  # power on
+        short[6 + 4] = 0x01  # humidify bit set but body too short to read it
+        short[6 + 13] = 0x32  # would be target humidity if the guard were gone
+
+        short_body = SubProtocolBody(short)
+
+        assert short_body.power is True
+        assert not hasattr(short_body, "humidify")
+        assert not hasattr(short_body, "target_humidity")
+
+        # 6-byte BB head + 15-byte body: the guard boundary, fields appear.
+        full = bytearray(6 + 15)
+        full[5] = 0x11
+        full[6 + 0] = 0x01  # power on
+        full[6 + 4] = 0x01  # humidify on
+        full[6 + 13] = 0x32  # target humidity 50
+
+        full_body = SubProtocolBody(full)
+
+        assert full_body.power is True
+        assert full_body.humidify is True
+        assert full_body.target_humidity == 50
+
+    def test_captured_bb_0x11_humidify_zero_target(self) -> None:
+        """Test that a zero X11 target humidity is reported as unknown."""
+        frame = bytearray.fromhex(
+            "aa3aac00000000000805bb3000ffff1101800000010453663200000000320001"
+            "010001652c53326600040000000000000000000000000200627c",
+        )
+        # Frame offset 29 is subprotocol_body[13], the target humidity byte.
+        frame[29] = 0x00
+
+        response = MessageACResponse(frame)
+
+        assert hasattr(response, "humidify")
+        assert response.humidify is True
+        assert hasattr(response, "target_humidity")
+        assert response.target_humidity is None
+
+    def test_captured_bb_0x20_skips_humidify(self) -> None:
+        """Test that an X20 response does not expose the humidify fields."""
+        frame = bytearray.fromhex(
+            "aa3aac00000000000805bb3000ffff1101800000010453663200000000320001"
+            "010001652c53326600040000000000000000000000000200627c",
+        )
+        # Frame offset 15 is the BB data type byte; X20 shares the basic
+        # fields but does not carry humidify or target humidity.
+        frame[15] = 0x20
+
+        response = MessageACResponse(frame)
+
+        assert not hasattr(response, "humidify")
+        assert not hasattr(response, "target_humidity")
 
     def test_message_query_bb_0x10(self) -> None:
         """Test Message parse query BB 0x20."""

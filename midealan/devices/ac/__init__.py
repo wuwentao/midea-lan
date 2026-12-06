@@ -447,6 +447,7 @@ class MideaACDevice(MideaDevice):
             dict.fromkeys(self._model_capabilities.attributes),
         )
         self._fresh_air_version: DeviceAttributes | None = None
+        self._a5_power_seen = False
         self._pending_self_clean: tuple[bool, float] | None = None
         # Set once a B0/B1/B5 body reports the countdown timers.
         self._timers_in_new_protocol = False
@@ -815,6 +816,20 @@ class MideaACDevice(MideaDevice):
         new_status = {}
         has_fresh_air = False
         body_type = getattr(message, "body_type", None)
+
+        if body_type == ListTypes.A5 and hasattr(message, "realtime_power"):
+            # Reuse validated notify1/A5 telemetry for every AC identity.
+            self._a5_power_seen = True
+        elif self._a5_power_seen and body_type == ListTypes.C1:
+            # Keep A5 outdoor-unit power when C1 group 0x44 reports zero. The
+            # original Q1A capture in issue #318 showed that group returning
+            # zero on every integration poll. Group 0x41 frequency zero still
+            # marks the shared outdoor compressor as stopped; a C0 indoor-unit
+            # power-off must not clear it while another split may still run.
+            if getattr(message, "compressor_frequency", None) == 0:
+                message.realtime_power = 0
+            elif hasattr(message, "realtime_power"):
+                del message.realtime_power
 
         if getattr(message, "has_new_protocol_temperature", False):
             self._prefer_new_protocol_temperature = True

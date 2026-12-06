@@ -15,6 +15,7 @@ import platformdirs
 from colorlog import ColoredFormatter
 
 from midealan.cloud import (
+    COUNTRY_CODE_VALUES,
     SUPPORTED_CLOUDS,
     MideaCloud,
     get_default_cloud,
@@ -98,6 +99,7 @@ class MideaCLI:
             session=self.session,
             account=self.namespace.username,
             password=self.namespace.password,
+            country_code=getattr(self.namespace, "country_code", None),
         )
 
     async def _get_keys(self, device_id: int) -> dict[int, dict[str, Any]]:
@@ -387,6 +389,7 @@ class MideaCLI:
             "username": self.namespace.username,
             "password": self.namespace.password,
             "cloud_name": self.namespace.cloud_name,
+            "country_code": self.namespace.country_code,
         }
         json_data = json.dumps(data)
         file = get_config_file_path(not self.namespace.user)
@@ -930,6 +933,12 @@ def main() -> NoReturn:
         type=str,
         help=SUPPRESS,
         choices=SUPPORTED_CLOUDS.keys(),
+    )
+    common_parser.add_argument(
+        "--country-code",
+        type=str.upper,
+        choices=COUNTRY_CODE_VALUES,
+        help="Set the two-letter country code for SmartHome cloud routing",
     )
 
     # Setup discover parser

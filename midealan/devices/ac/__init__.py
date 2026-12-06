@@ -244,19 +244,14 @@ AC_MODEL_CAPABILITIES = {
         uses_bb_protocol=True,
         has_bb_fresh_air=True,
     ),
-    # COLMO air conditioner: exposes purify/humidify/fresh-air micro-climate
-    # records over isolated B1 queries but advertises none of them in B5.
-    # Force-enable the air feature for this exact model/subtype; other models
-    # keep the default capability-driven behaviour and never query the records.
-    # Add further verified model/subtype rows here to extend support.
+    # COLMO air conditioner (see supports_air_records). Add further verified
+    # model/subtype rows here to extend air-record support.
     # https://github.com/wuwentao/midea_ac_lan/issues/1158
     ("22019023", 44204): ACModelCapabilities(supports_air_records=True),
 }
 
-# Capability flag names seeded for supports_air_records models, so the air
-# controls (purify/fresh_air/humidify) are offered and their records decoded
-# even though the hardware advertises none of them in B5. Customize still wins
-# over these (see the capabilities property), so a user can force one off.
+# Capability flags seeded for supports_air_records models so the air controls
+# are offered (see __init__; customize can still override them).
 _AIR_CAPABILITY_FLAGS: tuple[str, ...] = (
     CapabilityTag.purify.name,
     CapabilityTag.fresh_air_1.name,
@@ -437,16 +432,9 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.fresh_air_mode: None,
                 DeviceAttributes.fresh_air_1: None,
                 DeviceAttributes.fresh_air_2: None,
-                # Micro-climate air functions (COLMO-class shared blower).
-                # purify (0x0232) and auxiliary_fan_mode (the shared blower
-                # speed) stay at their defaults until the device reports a
-                # record; humidify (0x0235) reuses the humidify attribute
-                # declared above. The verified hardware exposes these records
-                # over B1 but never advertises them in B5, so the capability
-                # and the query that make them usable are gated on
-                # ACModelCapabilities.supports_air_records (see __init__ and
-                # build_query). Other models are untouched: the records are
-                # never queried, so these attributes are never populated.
+                # Micro-climate air controls; None until the device reports a
+                # record, which only supports_air_records models query (see
+                # build_query). humidify reuses the attribute declared above.
                 DeviceAttributes.purify: None,
                 DeviceAttributes.auxiliary_fan_mode: None,
                 DeviceAttributes.wind_lr_angle: None,
@@ -486,12 +474,9 @@ class MideaACDevice(MideaDevice):
             },
         )
         self._model_key = (str(self.model), int(self.subtype))
-        # Raw shared-blower air records (purify/fresh_air/humidify) keyed by
-        # tag, as last reported by the device. A set echoes the stored record
-        # and changes only the power/speed bytes, so model sub-fields (CO2/PM
-        # thresholds, modes) are never cleared. The cache is filled purely from
-        # what the device reports; which models query the records at all is
-        # gated by ACModelCapabilities.supports_air_records (see build_query).
+        # Raw air records keyed by tag, as last reported by the device, so a
+        # set can echo them and rewrite only power/speed (see
+        # _make_air_record_set).
         self._air_records: dict[int, bytearray] = {}
         self._model_capabilities = AC_MODEL_CAPABILITIES.get(
             self._model_key,
@@ -515,10 +500,8 @@ class MideaACDevice(MideaDevice):
         # mostly booleans, but some are ints (e.g. rate_select level count) or a
         # nested per-mode setpoint-limit map (the "temperature" key).
         self._capabilities: dict[str, CapabilityValue] = {}
-        # Force-enable the micro-climate air flags for verified models. The
-        # hardware never advertises them in B5, so seed them here; the B5 reply
-        # only ever merges into this dict (never clears it), so an empty reply
-        # keeps the seed, and customize still overrides it.
+        # Seed the air flags for supports_air_records models. B5 only merges
+        # into this dict (never clears it), so an empty reply keeps the seed.
         if self._model_capabilities.supports_air_records:
             self._capabilities.update(dict.fromkeys(_AIR_CAPABILITY_FLAGS, True))
         # user-provided capability overrides from customize. Merged over the
@@ -567,13 +550,10 @@ class MideaACDevice(MideaDevice):
 
     @property
     def auxiliary_fan_modes(self) -> list[str]:
-        """Shared fresh-air/purify/humidify blower speeds.
+        """Shared blower speeds, offered when any air capability is truthy.
 
-        The purify (0x0232), fresh_air (0x0233) and humidify (0x0235) air
-        records share one blower-speed byte. The options are offered whenever
-        any of those capabilities is truthy, whether the device advertised it
-        in B5 or a supports_air_records model seeded it (see __init__);
-        otherwise the control stays hidden (empty list).
+        purify/fresh_air/humidify share one blower; the control stays hidden
+        (empty list) until one of those capabilities is set.
         """
         if any(
             self.capabilities.get(tag.name)
@@ -655,13 +635,9 @@ class MideaACDevice(MideaDevice):
     def _should_query_air_records(self) -> bool:
         """Whether to append the isolated purify/humidify air-record query.
 
-        Verified models set supports_air_records and seed the capability flags;
-        any other model keeps the default "advertise in B5 (or customize) then
-        enable" path, so the query is also armed once either capability is
-        reported. This keeps the query in agreement with auxiliary_fan_modes,
-        which exposes the shared speed control on the same capabilities, so a
-        shown control always has a record to act on.
-        https://github.com/wuwentao/midea_ac_lan/issues/987
+        Armed for supports_air_records models (seeded flags) and for any model
+        that reports purify/humidify, so a shown control always has a record to
+        act on (matching auxiliary_fan_modes).
         """
         if self._model_capabilities.supports_air_records:
             return True
@@ -746,13 +722,10 @@ class MideaACDevice(MideaDevice):
                 self._device_id,
             )
 
-        # COLMO-class models answer an isolated B1 query for the purify/humidify
-        # air records but never advertise them in B5, so the dynamic batches
-        # above cannot pick them up. Append a dedicated query, kept apart from
-        # those batches so one empty-list air reply cannot poison the shared
-        # default properties. fresh_air_1 (0x0233) is already covered by the
-        # default query.
-        # https://github.com/wuwentao/midea_ac_lan/issues/987
+        # Append the isolated purify/humidify air query for models that need
+        # it, kept apart from the dynamic batches so an empty air reply cannot
+        # poison the shared default properties (see PropertiesAirQuery and
+        # https://github.com/wuwentao/midea_ac_lan/issues/987).
         if self._should_query_air_records():
             air_query = PropertiesAirQuery(self._message_protocol_version)
             queries.append(air_query)
@@ -1104,11 +1077,8 @@ class MideaACDevice(MideaDevice):
     def _process_air_records(self, message: MessageACResponse) -> dict[str, Any]:
         """Cache raw air records and derive the shared auxiliary fan mode.
 
-        The purify/fresh_air/humidify records share one blower-speed byte. A
-        set echoes the cached raw record (preserving model sub-fields such as
-        CO2/PM thresholds) and only rewrites power/speed, so the full records
-        are stored here. ``auxiliary_fan_mode`` is the shared speed translated
-        to a name; it reads "off" only when no air function is active.
+        ``auxiliary_fan_mode`` is the shared speed translated to a name; it
+        reads "off" when no air function is active.
         """
         new_status: dict[str, Any] = {}
         records = getattr(message, "air_records", None)
@@ -1900,10 +1870,7 @@ class MideaACDevice(MideaDevice):
     def _effective_air_speed(self, fallback: int) -> int:
         """Return the shared blower speed of whichever air record is on.
 
-        The purify/fresh_air/humidify records share one physical blower, so the
-        live speed is taken from any currently-on record. The fallback (the
-        record's own last-reported speed) is used only when every air function
-        is off.
+        Falls back to the given speed only when every air function is off.
         """
         for record in self._air_records.values():
             if record[0] == AIR_RECORD_POWER_ON:
@@ -1915,14 +1882,11 @@ class MideaACDevice(MideaDevice):
         attr: str,
         value: bool | float | str,
     ) -> PropertiesSet | None:
-        """Build a shared-blower air set that echoes the reported records.
+        """Build an air set that echoes the reported records.
 
         purify/humidify toggle one record's power byte; auxiliary_fan_mode
-        rewrites the shared speed byte of every active record. Each outgoing
-        record is a copy of the last device-reported raw record, so model
-        sub-fields (CO2/PM thresholds, modes) are preserved rather than
-        cleared. Returns None when the device has not reported the record the
-        command needs, so no blind frame is sent.
+        rewrites the shared speed byte of every active record. Returns None
+        when the needed record was never reported, so no blind frame is sent.
         """
         tag_by_attr = {
             DeviceAttributes.purify: CapabilityTag.purify,
@@ -1948,11 +1912,9 @@ class MideaACDevice(MideaDevice):
             echo = bytearray(reported)
             echo[0] = AIR_RECORD_POWER_ON if value else AIR_RECORD_POWER_OFF
             if value:
-                # All air records share one physical blower. When another
-                # function is already running, adopt its live speed so enabling
-                # this one does not shove the shared blower back to this
+                # Adopt the live shared speed if another function is running,
+                # so enabling this one does not reset the blower to this
                 # record's stale cached speed.
-                # https://github.com/wuwentao/midea_ac_lan/issues/987
                 echo[AIR_RECORD_SPEED_INDEX] = self._effective_air_speed(
                     reported[AIR_RECORD_SPEED_INDEX],
                 )
@@ -1967,22 +1929,18 @@ class MideaACDevice(MideaDevice):
     def _mirror_sent_air_records(self, message: MessageRequest) -> None:
         """Mirror a just-sent air frame into the record cache.
 
-        Called only after build_send returns, so a failed send (which raises)
-        leaves the cache untouched. Lets a rapid follow-up air set build on the
-        state just commanded instead of the stale last-reported record; the
-        device response later overwrites these optimistic values.
-        https://github.com/wuwentao/midea_ac_lan/issues/987
+        Called only after build_send returns (a failed send raises, leaving the
+        cache untouched). Lets a rapid follow-up set build on the commanded
+        state; the next device report overwrites these optimistic values.
         """
         if not isinstance(message, PropertiesSet):
             return
         # purify/humidify/auxiliary_fan_mode write whole records.
         if message.air_records:
             self._air_records.update(message.air_records)
-        # fresh_air_power/fresh_air_mode/fresh_air_fan_speed instead write the
-        # fresh_air_1 field [power, speed], but 0x0233 shares the one blower, so
-        # fold its sent power/speed into the cached record as well; otherwise
-        # _effective_air_speed and the "all air off" check keep seeing the stale
-        # fresh-air state after a fresh-air command.
+        # Fresh-air writes the fresh_air_1 [power, speed] field rather than
+        # air_records, so fold it into the cached 0x0233 record too; otherwise
+        # the shared-blower checks keep seeing stale fresh-air state.
         sent_fresh_air = message.fresh_air_1
         cached_fresh_air = self._air_records.get(CapabilityTag.fresh_air_1)
         if sent_fresh_air and cached_fresh_air is not None:

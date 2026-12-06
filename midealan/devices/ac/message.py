@@ -94,7 +94,7 @@ INDIRECT_WIND_VALUE = 0x02
 # sub-fields (mode/auto timers/CO2/PM). Power byte: 1 = off, 2 = on. Speed
 # byte: 40/60/80/100 maps to low/medium/high/full and is shared across all
 # three functions (one physical blower). The remaining bytes are echoed back
-# unchanged on a set so sensor thresholds (CO2/PM) are never cleared.
+# unchanged on a set so they are never cleared.
 AIR_RECORD_POWER_OFF = 1
 AIR_RECORD_POWER_ON = 2
 AIR_RECORD_MIN_LENGTH = 2
@@ -872,13 +872,11 @@ PROPERTIES_TAGS: frozenset[int] = COMMON_TAGS | frozenset(
     },
 )
 # purify (0x0232) and humidify (0x0235) are deliberately NOT in PROPERTIES_TAGS.
-# The verified COLMO-class hardware answers isolated B1 queries for these two air
-# records but never advertises them in its B5 capabilities, so the shared
-# capability-driven B1 query (collect_capability_properties) cannot and must not
-# carry them: a model that answers one air tag with an empty list would suppress
-# the shared default properties in the same frame. They are queried only through
-# the model-gated isolated PropertiesAirQuery below. fresh_air_1 (0x0233) stays
-# here because it is already a plain B1 default property.
+# The COLMO-class hardware answers isolated B1 queries for them but never
+# advertises them in B5, and an air tag answered with an empty list would
+# suppress the shared default properties in the same frame. They are queried
+# only through the model-gated PropertiesAirQuery below; fresh_air_1 (0x0233)
+# stays here as a plain B1 default property.
 # https://github.com/wuwentao/midea_ac_lan/issues/987
 
 # CAPABILITY_ONLY_TAGS: tags that only ever appear in B5 capability
@@ -923,11 +921,9 @@ _B1_DEFAULT_PROPERTIES: tuple[int, ...] = (
     int(CapabilityTag.wind_ud_angle),
 )
 
-# Micro-climate air records queried by the isolated PropertiesAirQuery. purify
-# (0x0232) and humidify (0x0235) only; fresh_air_1 (0x0233) is omitted because it
-# is already a default B1 property (see _B1_DEFAULT_PROPERTIES). Sent only for
-# models whose ACModelCapabilities.supports_air_records is set, kept out of the
-# shared dynamic batches so one empty-list air reply cannot poison them.
+# Tags for the isolated PropertiesAirQuery: purify (0x0232) and humidify
+# (0x0235). fresh_air_1 (0x0233) is omitted as it is already a default B1
+# property. See the PROPERTIES_TAGS exclusion note above for why it is isolated.
 _AIR_RECORD_QUERY_TAGS: tuple[int, ...] = (
     int(CapabilityTag.purify),
     int(CapabilityTag.humidify),
@@ -1074,16 +1070,9 @@ class PropertiesCapsQuery1(_PropertiesCapsQueryBase):
 class PropertiesAirQuery(_PropertiesCapsQueryBase):
     """Isolated B1 query for micro-climate air records (purify, humidify).
 
-    The verified COLMO-class hardware (model 22019023 / subtype 44204) answers
-    B1 queries for purify (0x0232) and humidify (0x0235) but never advertises
-    them in its B5 capabilities, so collect_capability_properties never picks
-    them up. The device layer appends this fixed query only for models whose
-    ACModelCapabilities.supports_air_records is set. It stays separate from the
-    shared dynamic batches so a model that answers one air tag with an empty
-    list cannot suppress the shared default properties in the same frame; see
-    https://github.com/wuwentao/midea_ac_lan/issues/987. fresh_air_1 (0x0233)
-    is omitted because it is already a default B1 property queried by
-    PropertiesDefaultQuery.
+    Appended by the device layer only for supports_air_records models, kept
+    separate from the dynamic batches. See the PROPERTIES_TAGS exclusion note
+    and _AIR_RECORD_QUERY_TAGS for why these tags are queried on their own.
     """
 
     def __init__(self, protocol_version: int) -> None:
@@ -1476,10 +1465,9 @@ class PropertiesSet(MessageACBase):
         # Countdown timers in minutes (0 = disarm).
         self.power_on_timer: int | None = None
         self.power_off_timer: int | None = None
-        # Raw micro-climate air records (purify / fresh_air / humidify) to echo
-        # back, keyed by tag. The caller edits only the power/speed bytes of the
-        # device-reported record and leaves every model sub-field (CO2/PM
-        # thresholds, modes) untouched, so a set never clears them.
+        # Raw air records to echo back, keyed by tag. The caller edits only the
+        # power/speed bytes and leaves every model sub-field (CO2/PM thresholds,
+        # modes) untouched, so a set never clears them.
         self.air_records: dict[int, bytearray] | None = None
 
     @property
@@ -1671,9 +1659,7 @@ class PropertiesSet(MessageACBase):
                 ),
             )
         if self.air_records:
-            # Each record is a device-reported raw record the caller already
-            # validated (power + shared-speed byte + model sub-fields), echoed
-            # verbatim except for the one byte being changed.
+            # Echo each validated record verbatim except the one changed byte.
             for tag, record in self.air_records.items():
                 pack_count += 1
                 payload.extend(
@@ -1862,20 +1848,13 @@ class PropertiesBody(NewProtocolMessageBody):
     def _parse_air_records(self, params: dict[int, bytearray]) -> None:
         """Decode the shared-blower air records (purify/fresh_air/humidify).
 
-        The three functions (purify 0x0232, fresh_air 0x0233, humidify 0x0235)
-        each report a power byte plus one blower speed byte shared across all
-        of them, followed by model-specific sensor/mode bytes. Only live
-        B0/B1/B5-notify bodies carry real state; a B5 *capability-query*
-        response (body_type B5 with message_type query, routed to
-        CapabilityBody) never reaches here, so no body-type filter is needed.
-
-        Each valid record (power in {1, 2}, speed a known gear) is kept raw in
-        ``air_records`` so a later set can echo every byte it did not change.
-        The shared speed is published once as ``auxiliary_fan_speed``.
+        Only live B0/B1/B5-notify bodies reach here; a B5 capability-query
+        response is routed to CapabilityBody, so no body-type filter is needed.
+        Each valid record is kept raw in ``air_records`` for echo-on-set, and
+        the shared speed is published once as ``auxiliary_fan_speed``.
         """
-        # fresh_air (0x0233) keeps flowing through the existing fresh_air_1
-        # block above (fresh_air_power / fresh_air_fan_speed); here it only
-        # contributes its raw record (for echo) and the shared speed. purify
+        # fresh_air (0x0233) also flows through the fresh_air_1 block above;
+        # here it only contributes its raw record and the shared speed. purify
         # and humidify have no legacy path, so their booleans are set here.
         air_tags = (
             (CapabilityTag.purify, "purify"),

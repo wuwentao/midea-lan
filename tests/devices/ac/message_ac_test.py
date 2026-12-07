@@ -3443,10 +3443,11 @@ class TestMessageACResponse:
 
     def test_short_subprotocol_body_skips_follow_me_field(self) -> None:
         """Keep parsing basic BB fields when byte 8 is absent."""
-        body = bytearray(14)
+        body = bytearray(15)
         body[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x20])
         body[6] = 0x01
         body[13] = 102
+        body[14] = 0x80  # Retained BB trailer, not a Follow Me payload byte.
 
         parsed = SubProtocolBody(body)
 

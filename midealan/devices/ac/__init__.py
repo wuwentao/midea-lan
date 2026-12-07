@@ -1900,6 +1900,9 @@ class MideaACDevice(MideaDevice):
                     self._attributes[DeviceAttributes.mode] = value
         if message is not None:
             self.build_send(message)
+            if attr == DeviceAttributes.follow_me:
+                self._attributes[DeviceAttributes.follow_me] = bool(value)
+                self.update_all({DeviceAttributes.follow_me.value: bool(value)})
             if aux_heat_cache_sync and isinstance(
                 message,
                 MessageSubProtocolSet | StateSet,

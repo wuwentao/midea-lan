@@ -2616,7 +2616,8 @@ class SubProtocolBody(MessageBody):
                 self.mode = 0
             self.target_temperature = (subprotocol_body[6] - 30) / 2
             self.fan_speed = subprotocol_body[7]
-            self.follow_me = (subprotocol_body[8] & FOLLOW_ME_C0_MASK) > 0
+            if subprotocol_body_len > BB_BASIC_FAN_SPEED_INDEX + 1:
+                self.follow_me = (subprotocol_body[8] & FOLLOW_ME_C0_MASK) > 0
             # Verified on model 22396945 (subtype 1): the X11 status frame
             # carries the humidify switch at byte 4 and the target humidity
             # percentage at byte 13. X20 shares the basic fields above but

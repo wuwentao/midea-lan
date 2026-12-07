@@ -2076,6 +2076,14 @@ class TestMideaACDevice:
         assert message.follow_me is True
         assert message.body[8] & 0x80
 
+    def test_explicit_follow_me_write_updates_full_state_cache(self) -> None:
+        """A successful explicit Follow Me write survives the next full set."""
+        with patch.object(self.device, "build_send"):
+            self.device.set_attribute(DeviceAttributes.follow_me, True)
+
+        assert self.device.attributes[DeviceAttributes.follow_me] is True
+        assert self.device.make_message_set().follow_me is True
+
     def test_power_set_clears_timers(self) -> None:
         """Test a power command clears armed timers, like the vendor app."""
         self.device.process_message(

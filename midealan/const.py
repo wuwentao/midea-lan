@@ -25,6 +25,7 @@ class DeviceType(IntEnum):
     C1 = 0xC1
     C2 = 0xC2
     C3 = 0xC3
+    C8 = 0xC8
     CA = 0xCA
     CC = 0xCC
     CD = 0xCD

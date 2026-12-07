@@ -58,6 +58,10 @@ class MideaCLI:
     # provisioning so discover() can build a cloud transparent-control fallback
     # sender without a second login. None until a user login succeeds.
     _cloud: MideaCloud | None = None
+    # One certificate serves every TLS device in a scan; discover() provisions
+    # it at most once and caches the result (including a failed None) here.
+    _shared_cert_bundle: CertBundle | None = None
+    _cert_bundle_loaded: bool = False
 
     def _has_user_credentials(self) -> bool:
         """Return whether the user supplied their own cloud account.
@@ -135,6 +139,68 @@ class MideaCLI:
         self._cloud = cloud
         return await cloud.apply_cert()
 
+    async def _ensure_cloud_for_control(self) -> bool:
+        """Authenticate the cloud once for --cloud-control, else report + abort.
+
+        Cloud-only control drives the device entirely over the cloud with no
+        LAN socket, so it needs an authenticated cloud session for the
+        transparent-control factory. Returns True when discovery may proceed
+        (not cloud-control, or the cloud is newly logged in) and False when a
+        required cloud login failed -- the caller must then stop rather than
+        silently fall back to a LAN socket a cloud-only device never answers.
+        Logging in here also gives a V2/non-V3 device -- whose per-device branch
+        never logs in -- a cloud sender under --cloud-control. It runs once per
+        discover(), before the per-device loop populates self._cloud, so there
+        is no already-authenticated session to reuse here.
+        """
+        if not getattr(self.namespace, "cloud_control", False):
+            return True
+        cloud = await self._get_cloud()
+        if not await cloud.login():
+            _LOGGER.error(
+                "Cloud control requires a cloud login, but authentication "
+                "failed. Re-run with valid --cloud, --username and --password; "
+                "not falling back to LAN control.",
+            )
+            return False
+        self._cloud = cloud
+        return True
+
+    async def _resolve_device_keys(
+        self,
+        device: dict[str, Any],
+        *,
+        cloud_control: bool,
+    ) -> tuple[CertBundle | None, dict[int, dict[str, Any]]] | None:
+        """Resolve the cert bundle and candidate LAN keys for one device.
+
+        Returns ``(cert_bundle, keys)`` to probe with, or ``None`` to skip the
+        device (a TLS device whose certificate could not be provisioned).
+        """
+        if cloud_control:
+            # Cloud-only control opens no LAN socket and drives the device
+            # entirely over the cloud, so it reuses neither the LAN token/key
+            # nor the TLS certificate. Probe exactly once with a single
+            # empty-credential entry (cloud transport ignores token/key), so one
+            # appliance yields one device.
+            return None, {0: {"token": "", "key": ""}}
+        if device.get("sn_encrypted"):
+            # TLS (udp_version>=4): provision one certificate for the whole scan
+            # (cached, including a failed None) and drive control through it with
+            # an empty token/key.
+            if not self._cert_bundle_loaded:
+                self._shared_cert_bundle = await self._get_cert_bundle()
+                self._cert_bundle_loaded = True
+            if self._shared_cert_bundle is None:
+                return None  # no certificate -> cannot drive this TLS device
+            return self._shared_cert_bundle, {0: {"token": "", "key": ""}}
+        keys = (
+            {0: {"token": "", "key": ""}}
+            if device["protocol"] != ProtocolVersion.V3
+            else await self._get_keys(device["device_id"])
+        )
+        return None, keys
+
     async def discover(self) -> list[MideaDevice]:
         """Discover device information."""
         device_list: list[MideaDevice] = []
@@ -160,12 +226,20 @@ class MideaCLI:
                         device["ip_address"],
                     )
             return device_list
-        # A single certificate serves every TLS device in the scan, so provision
-        # it at most once: more than one encrypted-serial device must not trigger
-        # repeated cloud logins / cert issuances (which can hit rate limits). The
-        # None result is cached too, so a failed provision is not retried.
-        shared_bundle: CertBundle | None = None
-        bundle_loaded = False
+        # A single certificate serves every TLS device in the scan, so
+        # _resolve_device_keys provisions it at most once and caches the result
+        # (including a failed None) on these instance attributes; reset them here
+        # so a repeat discover() on the same CLI re-provisions rather than
+        # reusing a stale bundle.
+        self._shared_cert_bundle = None
+        self._cert_bundle_loaded = False
+        # --cloud-control needs an authenticated cloud session before the
+        # per-device loop (see _ensure_cloud_for_control); a required login that
+        # fails aborts instead of silently opening a LAN socket a cloud-only
+        # device never answers.
+        cloud_control = getattr(self.namespace, "cloud_control", False)
+        if not await self._ensure_cloud_for_control():
+            return device_list
         for device in devices.values():
             # Surface the identity fields discover() already parsed (type,
             # subtype, model, manufacturer code, protocol) so they are in the
@@ -194,24 +268,16 @@ class MideaCLI:
                     device.get("support_reason") or "no device package",
                 )
                 continue
-            # TLS (udp_version>=4) devices run the cert/ECDH handshake instead
-            # of the token/key 8370 handshake: provision a certificate once and
-            # drive control through it with empty token/key.
-            if device.get("sn_encrypted"):
-                if not bundle_loaded:
-                    shared_bundle = await self._get_cert_bundle()
-                    bundle_loaded = True
-                cert_bundle = shared_bundle
-                if cert_bundle is None:
-                    continue
-                keys: dict[int, dict[str, Any]] = {0: {"token": "", "key": ""}}
-            else:
-                cert_bundle = None
-                keys = (
-                    {0: {"token": "", "key": ""}}
-                    if device["protocol"] != ProtocolVersion.V3
-                    else await self._get_keys(device["device_id"])
-                )
+            # Resolve the cert bundle and candidate LAN keys for this device
+            # (cloud-only, TLS-cert, or plain token/key). None means skip it --
+            # e.g. a TLS device whose certificate could not be provisioned.
+            resolved = await self._resolve_device_keys(
+                device,
+                cloud_control=cloud_control,
+            )
+            if resolved is None:
+                continue
+            cert_bundle, keys = resolved
 
             # When the user is logged in, install a cloud transparent-control
             # coroutine factory bound to this appliance. build_send only uses it
@@ -230,6 +296,10 @@ class MideaCLI:
                 if _cloud is not None
                 else None
             )
+            # Cloud-only run mode (setattr --cloud-control): drive the device
+            # over the cloud factory with no LAN socket. Only meaningful when a
+            # cloud factory is installed (user logged in).
+            cloud_only = cloud_control and cloud_send_factory is not None
             for key in keys.values():
                 dev = device_selector(
                     name=device["device_id"],
@@ -249,11 +319,21 @@ class MideaCLI:
                     mac=device["mac"],
                     serial_number=device["sn"],
                     cloud_name=getattr(self.namespace, "cloud_name", None),
+                    protocol_code=device.get("protocol_code"),
                     cert_bundle=cert_bundle,
                     cloud_send_factory=cloud_send_factory,
+                    cloud_only=cloud_only,
                 )
-                _LOGGER.debug("Opening socket for device.")
-                if await dev.connect():
+                if cloud_only:
+                    # No LAN socket: refresh_status(True) below probes the
+                    # protocol over the cloud (build_send routes there because
+                    # _reader is None and we are on the event loop).
+                    _LOGGER.debug("Probing device over cloud (no socket).")
+                    connected = True
+                else:
+                    _LOGGER.debug("Opening socket for device.")
+                    connected = await dev.connect()
+                if connected:
                     success = False
                     try:
                         # connect() already authenticates V3 devices, so there
@@ -715,26 +795,34 @@ class MideaCLI:
             if len(device_list) != 1:
                 return
 
+            device = device_list[0]
+            # Derive the run mode from the discovered device, not the raw
+            # --cloud-control flag: discover() yields a cloud-only device only
+            # when a cloud login succeeded, so this never opens a cloud path for
+            # a device that fell back to the LAN (or vice versa).
+            if device.cloud_only:
+                # Start the service task so cloud sends use this event loop.
+                await device.open()
             _LOGGER.info(
                 "Setting attribute %s for %s [%s]",
                 self.namespace.attribute,
-                device_list[0].device_id,
-                device_list[0].device_type,
+                device.device_id,
+                device.device_type,
             )
-            # set_attribute is synchronous; run it off the event loop so the
-            # cloud coro factory can bridge back via run_coroutine_threadsafe
-            # without occupying the loop thread (which would deadlock).
-            await asyncio.to_thread(
-                device_list[0].set_attribute,
+            await device.async_set_attribute(
                 self.namespace.attribute,
                 self._cast_attr_value(),
             )
-            await asyncio.sleep(2)
             await device_list[0].refresh_status(True)
             _LOGGER.info("New device status:\n%s", device_list[0].attributes)
         finally:
             for dev in device_list:
-                dev.close_socket()
+                if dev.cloud_only:
+                    # close() cancels the cloud supervisor started by open();
+                    # it also closes the (absent) socket.
+                    await dev.close()
+                else:
+                    dev.close_socket()
 
     def _cast_attr_value(self) -> int | bool | str:
         if self.namespace.attr_type == "bool":
@@ -974,6 +1062,15 @@ def main() -> NoReturn:
         type=str,
         default="int",
         choices=["bool", "int", "str"],
+    )
+    attribute_parser.add_argument(
+        "--cloud-control",
+        help=(
+            "Drive the device entirely over the Midea cloud (no LAN socket). "
+            "Requires a logged-in account; use for udp_version>=4 'TLS' "
+            "devices whose LAN data channel never answers."
+        ),
+        action="store_true",
     )
     attribute_parser.set_defaults(func=cli.set_attribute)
 

@@ -30,6 +30,8 @@ def device_selector(
     cloud_send_factory: (
         Callable[[bytes], Coroutine[Any, Any, bytes | None]] | None
     ) = None,
+    cloud_only: bool = False,
+    protocol_code: int | None = None,
 ) -> MideaDevice:
     """Select and load device."""
     try:
@@ -54,6 +56,7 @@ def device_selector(
             sn8=sn8,
             manufacturer_code=manufacturer_code,
             cloud_name=cloud_name,
+            protocol_code=protocol_code,
         )
         # Provision the udp_version>=4 TLS certificate bundle after
         # construction; device subclasses forward MideaDeviceInitKwargs and do
@@ -63,6 +66,10 @@ def device_selector(
         # same way (also kept off the constructor so subclasses need not forward
         # it).
         device.set_cloud_send_factory(cloud_send_factory)
+        # Opt the device into cloud-only run mode (no LAN socket, cloud-driven
+        # refresh). Only meaningful together with cloud_send_factory; defaults
+        # off so LAN devices are unaffected.
+        device.set_cloud_only(cloud_only)
     except ModuleNotFoundError:
         device = None
     return cast("MideaDevice", device)

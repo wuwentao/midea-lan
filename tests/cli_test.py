@@ -444,6 +444,92 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             await self.cli.discover()
         assert device_selector_mock.call_args.kwargs["cloud_send_factory"] is None
 
+    async def test_discover_cloud_only_probes_over_cloud(self) -> None:
+        """Setattr --cloud-control discovers over the cloud with no LAN socket.
+
+        A cloud-only discover authenticates the cloud once up front, never
+        calls connect(), and probes the protocol via refresh_status(True) over
+        the installed cloud factory with device_selector told cloud_only=True.
+        Cloud transport ignores the LAN token/key, so even a V3 appliance (which
+        would otherwise yield several candidate keys) is probed exactly once ->
+        one appliance yields one device.
+        """
+        self.namespace.cloud_control = True
+        mock_device = {
+            "device_id": 1,
+            "protocol": ProtocolVersion.V3,
+            "type": 0xAC,
+            "ip_address": "192.168.0.2",
+            "port": 6444,
+            "model": "AC123000",
+            "device_subtype": 44204,
+            "manufacturer_code": 0,
+            "sn": "0000AC12300000001234567890ABCDEF",
+            "mac": "1234567890AB",
+        }
+        mock_cloud_instance = AsyncMock()
+        mock_cloud_instance.login.return_value = True
+        mock_device_instance = MagicMock()
+        mock_device_instance.connect = AsyncMock(return_value=True)
+        mock_device_instance.refresh_status = AsyncMock()
+        with (
+            patch("midealan.cli.discover", return_value={1: mock_device}),
+            patch.object(self.cli, "_get_cloud", return_value=mock_cloud_instance),
+            patch(
+                "midealan.cli.device_selector",
+                return_value=mock_device_instance,
+            ) as device_selector_mock,
+        ):
+            result = await self.cli.discover()
+        # Authenticated once before the per-device loop; no per-key cloud calls.
+        mock_cloud_instance.login.assert_awaited_once()
+        mock_cloud_instance.get_cloud_keys.assert_not_called()
+        # Probed exactly once (single empty-credential entry), told cloud_only.
+        device_selector_mock.assert_called_once()
+        assert device_selector_mock.call_args.kwargs["cloud_only"] is True
+        # No LAN socket is opened; the cloud probe stands in for connect().
+        mock_device_instance.connect.assert_not_called()
+        mock_device_instance.refresh_status.assert_awaited_once_with(True)
+        assert result == [mock_device_instance]
+
+    async def test_discover_cloud_control_without_login_aborts(self) -> None:
+        """--cloud-control aborts (no LAN fallback) when the cloud login fails.
+
+        Cloud-only control has no LAN transport, so a failed cloud login must
+        stop discovery with an error rather than silently open a LAN socket a
+        cloud-only device would never answer. device_selector is never reached
+        and no device is returned.
+        """
+        self.namespace.cloud_control = True
+        mock_device = {
+            "device_id": 2,
+            "protocol": ProtocolVersion.V2,
+            "type": 0xAC,
+            "ip_address": "192.168.0.4",
+            "port": 6444,
+            "model": "AC123000",
+            "sn": "0000AC12300000001234567890ABCDEF",
+            "mac": "1234567890AB",
+        }
+        mock_cloud_instance = AsyncMock()
+        mock_cloud_instance.login.return_value = False
+        mock_device_instance = MagicMock()
+        mock_device_instance.connect = AsyncMock(return_value=True)
+        with (
+            patch("midealan.cli.discover", return_value={2: mock_device}),
+            patch.object(self.cli, "_get_cloud", return_value=mock_cloud_instance),
+            patch(
+                "midealan.cli.device_selector",
+                return_value=mock_device_instance,
+            ) as device_selector_mock,
+        ):
+            result = await self.cli.discover()
+        # Login attempted once, then aborted: no device built, no LAN connect.
+        mock_cloud_instance.login.assert_awaited_once()
+        assert result == []
+        device_selector_mock.assert_not_called()
+        mock_device_instance.connect.assert_not_called()
+
     def test_message(self) -> None:
         """Test message."""
         mock_device_instance = MagicMock()
@@ -1041,7 +1127,12 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         """Test set attribute."""
         mock_device_instance = MagicMock()
         mock_device_instance.connect = AsyncMock(return_value=True)
+        mock_device_instance.async_set_attribute = AsyncMock()
         mock_device_instance.refresh_status = AsyncMock()
+        # A LAN device: set_attribute derives the run mode from device.cloud_only
+        # (not the raw flag), so it must be a real bool here, else the truthy
+        # MagicMock default would wrongly take the cloud open()/close() path.
+        mock_device_instance.cloud_only = False
         with (
             patch.object(
                 self.cli,
@@ -1056,10 +1147,13 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             patch("midealan.cli.asyncio.sleep", new_callable=AsyncMock),
         ):
             await self.cli.set_attribute()
-            mock_device_instance.set_attribute.assert_not_called()
+            mock_device_instance.async_set_attribute.assert_not_awaited()
 
             await self.cli.set_attribute()
-            mock_device_instance.set_attribute.assert_called_once_with("power", False)
+            mock_device_instance.async_set_attribute.assert_awaited_once_with(
+                "power",
+                False,
+            )
             mock_device_instance.reset_mock()
 
             self.namespace.attribute = "mode"
@@ -1067,7 +1161,10 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             self.namespace.attr_type = "int"
 
             await self.cli.set_attribute()
-            mock_device_instance.set_attribute.assert_called_once_with("mode", 2)
+            mock_device_instance.async_set_attribute.assert_awaited_once_with(
+                "mode",
+                2,
+            )
             mock_device_instance.reset_mock()
 
             self.namespace.attribute = "attr"
@@ -1075,7 +1172,40 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             self.namespace.attr_type = "str"
 
             await self.cli.set_attribute()
-            mock_device_instance.set_attribute.assert_called_once_with("attr", "string")
+            mock_device_instance.async_set_attribute.assert_awaited_once_with(
+                "attr",
+                "string",
+            )
+
+    async def test_set_attribute_cloud_only_opens_and_closes(self) -> None:
+        """Cloud-only set_attribute brackets the set with open()/close()."""
+        self.namespace.cloud_control = True
+        mock_device_instance = MagicMock()
+        mock_device_instance.open = AsyncMock()
+        mock_device_instance.close = AsyncMock()
+        mock_device_instance.async_set_attribute = AsyncMock()
+        mock_device_instance.refresh_status = AsyncMock()
+        # set_attribute derives the run mode from the discovered device.
+        mock_device_instance.cloud_only = True
+        with (
+            patch.object(
+                self.cli,
+                "discover",
+                return_value=[mock_device_instance],
+            ),
+            patch("midealan.cli.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            await self.cli.set_attribute()
+        # open() captures the device loop before the off-loop set bridge runs;
+        # close() cancels the cloud supervisor. The LAN close_socket() path is
+        # not taken for a cloud-only device.
+        mock_device_instance.open.assert_awaited_once()
+        mock_device_instance.async_set_attribute.assert_awaited_once_with(
+            "power",
+            False,
+        )
+        mock_device_instance.close.assert_awaited_once()
+        mock_device_instance.close_socket.assert_not_called()
 
     def test_run(self) -> None:
         """Test run."""

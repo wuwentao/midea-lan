@@ -12,6 +12,7 @@ from midealan.devices.ac.message import (
     _B1_MAX_CAPABILITY_BATCHES,
     _B1_MAX_PROPERTIES_PER_BATCH,
     A0_A1_C0_MIN_BODY_LENGTH,
+    A5_MIN_BODY_LENGTH,
     CAPABILITY_ONLY_TAGS,
     COMMON_TAGS,
     CONFORT_MODE_MIN_LENGTH2,
@@ -19,6 +20,7 @@ from midealan.devices.ac.message import (
     NEW_PROTOCOL_WIND_ANGLE_BYTE,
     PROPERTIES_TAGS,
     SMART_DRY_MIN_LENGTH,
+    A5Body,
     CapabilitiesQuery,
     CapabilityBody,
     CapabilityTag,
@@ -2484,6 +2486,96 @@ class TestMessageACResponse:
         assert hasattr(response, "defrosting")
         assert response.defrosting is defrosting
 
+    @pytest.mark.parametrize(
+        ("phase", "hours_word", "expected_phase", "expected_hours"),
+        [
+            (0, 0x0000, 0, None),
+            (1, 0x0001, 1, 1),
+            (2, 0x00FF, 2, 255),
+            (3, 0x0100, 3, 256),
+            (4, 0xFFFE, None, 65534),
+            (0xFF, 0xFFFF, None, None),
+        ],
+    )
+    def test_message_query_c1_0x45_diagnostic_boundaries(
+        self,
+        phase: int,
+        hours_word: int,
+        expected_phase: int | None,
+        expected_hours: int | None,
+    ) -> None:
+        """Keep unsupported field values separate from the legacy boolean."""
+        self.header[9] = 0x03
+        body = bytearray.fromhex("c1210145004aae356400000000501a1200cc9c000182")
+        body[10] = phase
+        body[14:16] = hours_word.to_bytes(2, "little")
+        body[-1] = calculate(body[:-1])
+
+        response = MessageACResponse(self.header + body + bytes(1))
+
+        assert response.defrosting is bool(phase)
+        assert response.defrost_phase == expected_phase
+        assert response.compressor_cumulative_hours == expected_hours
+
+    @pytest.mark.parametrize(
+        ("header", "body_length", "message_type"),
+        [
+            ("c1210145", 11, 0x03),  # Defrost byte is present, hours are not.
+            ("c1210145", 15, 0x03),  # Only the low hours byte is present.
+            ("c1210145", 16, 0x03),  # Both hours bytes, but a truncated body.
+            ("c1210145", 23, 0x03),  # Unverified longer layout.
+            ("c1020145", 22, 0x03),  # C1-02 service protocol, not group data.
+            ("c1020145", 80, 0x03),  # Long service response layout.
+            ("c1010145", 22, 0x03),  # Different C1 selector.
+            ("c1210245", 22, 0x03),  # Different C1 format byte.
+            ("c1210144", 22, 0x03),  # Different C1 group.
+            ("c1210145", 22, 0x04),  # Not a query response.
+        ],
+    )
+    def test_message_query_c1_0x45_diagnostics_require_verified_layout(
+        self,
+        header: str,
+        body_length: int,
+        message_type: int,
+    ) -> None:
+        """Do not publish extended fields from short or unrelated responses."""
+        self.header[9] = message_type
+        body = bytearray(max(23, body_length))
+        body[:4] = bytes.fromhex(header)
+        body[4] = 55
+        body[10] = 2
+        body[14] = 0x1A
+
+        body = body[:body_length]
+        if body_length >= 22:
+            # Keep CRC valid so these cases exercise the layout guard itself.
+            body[-1] = calculate(body[:-1])
+        response = MessageACResponse(self.header + body + bytes(1))
+
+        assert not hasattr(response, "defrost_phase")
+        assert not hasattr(response, "compressor_cumulative_hours")
+        assert not hasattr(response, "outdoor_fan_target_speed")
+        assert not hasattr(response, "compressor_current_runtime")
+        if header.endswith("45") and message_type == 0x03:
+            assert response.defrosting is True
+            assert response.indoor_humidity == 55
+
+    def test_message_query_c1_0x45_diagnostics_require_valid_crc(self) -> None:
+        """Ignore corrupt compact diagnostic bodies with a matching header."""
+        self.header[9] = 0x03
+        body = bytearray.fromhex("c1210145004aae356400000000501a1200cc9c000182")
+        body[-1] ^= 0x01
+
+        response = MessageACResponse(self.header + body + bytes(1))
+
+        for attr in (
+            "defrost_phase",
+            "compressor_cumulative_hours",
+            "outdoor_fan_target_speed",
+            "compressor_current_runtime",
+        ):
+            assert not hasattr(response, attr)
+
     def test_message_query_c1_0x45_short_body_no_defrost(self) -> None:
         """Test Message parse query C1 0x45 without the defrost byte."""
         self.header[9] = 0x03
@@ -3871,3 +3963,103 @@ class TestMessageSetAnion:
         msg = StateSet(protocol_version=ProtocolVersion.V1)
         msg.anion = value
         assert msg._body[8] & 0x20 == expected_bit
+
+
+class TestMessageACResponseA5:
+    """Test the AC A5 outdoor-unit telemetry decoder."""
+
+    a5_header = bytearray([0xAA, 0, 0xAC, 0, 0, 0, 0, 0, 0x02, 0x04])
+    query_header = bytearray([0xAA, 0, 0xAC, 0, 0, 0, 0, 0, 0x02, 0x03])
+    a5_heat = bytearray.fromhex(
+        "a539003900000000da07000000000000030050004b000075231900000000006692",
+    )
+    a5_off = bytearray.fromhex(
+        "a500000000000000da01000000000000030000004b0000824029000000000052bc",
+    )
+    c1_group44 = bytearray.fromhex(
+        "c1210144005eb8004b6200000000000000000000017a",
+    )
+    c1_group41_off = bytearray.fromhex(
+        "c121014100000001da055250424109000000000001a6",
+    )
+    c0_off = bytearray.fromhex(
+        "c00085147f7f003f00000066410900730000000000000030fa",
+    )
+
+    def test_a5_power_parsed(self) -> None:
+        """Test A5 power/temperature decoding on a live heating frame."""
+        response = MessageACResponse(self.a5_header + self.a5_heat)
+        assert response.compressor_frequency == 57
+        assert response.realtime_power == 2010
+        assert response.indoor_coil_temperature == 33.5
+        assert response.outdoor_coil_temperature == -7.5
+        assert response.discharge_pipe_temperature == 25
+
+    def test_a5_power_off_is_zero(self) -> None:
+        """Test A5 reports 0 W while the compressor is off."""
+        response = MessageACResponse(self.a5_header + self.a5_off)
+        assert response.compressor_frequency == 0
+        assert response.realtime_power == 0
+
+    def test_a5_is_only_parsed_from_notify1(self) -> None:
+        """Test A5 payloads on other message types are not interpreted."""
+        response = MessageACResponse(self.query_header + self.a5_heat)
+        assert not hasattr(response, "realtime_power")
+
+    def test_c1_group41_running_does_not_set_power(self) -> None:
+        """Test C1 0x41 running status does not fabricate realtime power."""
+        body = bytearray(self.c1_group41_off)
+        body[4] = 57
+        response = MessageACResponse(self.query_header + body)
+        assert response.compressor_frequency == 57
+        assert not hasattr(response, "realtime_power")
+
+    def test_c1_group44_power_is_parsed_normally(self) -> None:
+        """Test C1 group 0x44 remains available to ordinary AC models."""
+        response = MessageACResponse(self.query_header + self.c1_group44)
+        assert response.realtime_power == 0
+
+    def test_c1_group41_zero_has_no_message_power(self) -> None:
+        """Test C1 0x41 exposes compressor stop without synthesized power."""
+        response = MessageACResponse(self.query_header + self.c1_group41_off)
+        assert response.compressor_frequency == 0
+        assert not hasattr(response, "realtime_power")
+
+    def test_c0_power_off_does_not_reset_a5_power(self) -> None:
+        """Test C0 indoor-unit power-off leaves the shared A5 power alone."""
+        response = MessageACResponse(self.query_header + self.c0_off)
+        assert not hasattr(response, "realtime_power")
+
+    def test_a5_dispatcher_short_body_skipped(self) -> None:
+        """Test the notify1 A5 dispatcher skips a body below the minimum."""
+        body = bytearray(A5_MIN_BODY_LENGTH - 1)
+        body[0] = ListTypes.A5
+        response = MessageACResponse(self.a5_header + body)
+        assert not hasattr(response, "realtime_power")
+        assert not hasattr(response, "compressor_frequency")
+        assert not hasattr(response, "indoor_coil_temperature")
+        assert not hasattr(response, "outdoor_coil_temperature")
+        assert not hasattr(response, "discharge_pipe_temperature")
+
+    def test_a5_body_short_body_guard(self) -> None:
+        """Test A5Body rejects a body below the minimum directly."""
+        body = bytearray(A5_MIN_BODY_LENGTH - 1)
+        body[0] = ListTypes.A5
+        a5 = A5Body(body)
+        assert not hasattr(a5, "realtime_power")
+        assert not hasattr(a5, "compressor_frequency")
+        assert not hasattr(a5, "indoor_coil_temperature")
+        assert not hasattr(a5, "outdoor_coil_temperature")
+        assert not hasattr(a5, "discharge_pipe_temperature")
+
+    def test_a5_frequency_echo_mismatch_rejected(self) -> None:
+        """Test A5Body rejects a frame whose frequency echo differs."""
+        body = bytearray(self.a5_heat)
+        body[1] = 57
+        body[3] = 58
+        response = MessageACResponse(self.a5_header + body)
+        assert not hasattr(response, "realtime_power")
+        assert not hasattr(response, "compressor_frequency")
+        assert not hasattr(response, "indoor_coil_temperature")
+        assert not hasattr(response, "outdoor_coil_temperature")
+        assert not hasattr(response, "discharge_pipe_temperature")

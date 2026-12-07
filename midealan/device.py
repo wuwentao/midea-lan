@@ -551,6 +551,9 @@ class MideaDevice:
             # back here even when connect() runs without open() / a supervisor.
             stream_loop = asyncio.get_running_loop()
             with self._stream_state_lock:
+                # A new stream must not inherit a partial frame parsed while
+                # teardown of the previous stream was in progress.
+                self._buffer = b""
                 self._reader = reader
                 self._writer = writer
                 self._stream_loop = stream_loop
@@ -1071,6 +1074,15 @@ class MideaDevice:
                 self._run_cloud_send_and_dispatch(coro, reply_future, generation),
             )
             return
+        self._send_lan(data, query=query, on_sent=on_sent)
+
+    def _send_lan(
+        self,
+        data: bytearray,
+        query: bool = False,
+        on_sent: Callable[[], None] | None = None,
+    ) -> None:
+        """Send a serialized appliance frame using only the LAN transport."""
         if self._tls_enabled:
             # The TLS transport CCM-wraps the bare appliance frame directly; it
             # does not use the ``5a5a0111`` V1 transport envelope (that wrapper
@@ -1650,7 +1662,20 @@ class MideaDevice:
             return False
         return True
 
-    def _dispatch_decoded_message(self, decrypted: bytes) -> None:
+    def _process_lan_message(
+        self,
+        decrypted: bytes,
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        """Process a frame read from a specific LAN session."""
+        return self.process_message(decrypted)
+
+    def _dispatch_decoded_message(
+        self,
+        decrypted: bytes,
+        *,
+        lan_writer: asyncio.StreamWriter | None = None,
+    ) -> None:
         """Pre-process and dispatch one decrypted appliance frame."""
         cont = True
         if self._appliance_query:
@@ -1669,13 +1694,21 @@ class MideaDevice:
             self._device_protocol_version,
             self._message_protocol_version,
         )
-        status = self.process_message(decrypted)
+        status = (
+            self.process_message(decrypted)
+            if lan_writer is None
+            else self._process_lan_message(decrypted, lan_writer)
+        )
         if len(status) > 0:
             self.update_all(status)
         else:
             _LOGGER.debug("[%s] Unidentified protocol", self._device_id)
 
-    def _parse_tls_message(self, msg: bytes) -> MessageResult:
+    def _parse_tls_message(
+        self,
+        msg: bytes,
+        lan_writer: asyncio.StreamWriter | None = None,
+    ) -> MessageResult:
         """Decode buffered AES-128-CCM MSWifiDatagrams and dispatch each one.
 
         The decrypted body (after the 2-byte session counter is stripped by the
@@ -1726,7 +1759,7 @@ class MideaDevice:
                 # Handshake replies carry no appliance payload.
                 continue
             try:
-                self._dispatch_decoded_message(parsed.body)
+                self._dispatch_decoded_message(parsed.body, lan_writer=lan_writer)
                 dispatched = True
             except Exception:
                 _LOGGER.exception(
@@ -1736,10 +1769,15 @@ class MideaDevice:
                 )
         return MessageResult.SUCCESS if dispatched else MessageResult.PADDING
 
-    def parse_message(self, msg: bytes) -> MessageResult:
-        """Parse message."""
+    def parse_message(
+        self,
+        msg: bytes,
+        *,
+        lan_writer: asyncio.StreamWriter | None = None,
+    ) -> MessageResult:
+        """Parse message, with its originating writer for steady LAN reads."""
         if self._tls_enabled:
-            return self._parse_tls_message(msg)
+            return self._parse_tls_message(msg, lan_writer)
         if self._device_protocol_version == ProtocolVersion.V3:
             messages, self._buffer = self._security.decode_8370(self._buffer + msg)
         else:
@@ -1774,7 +1812,14 @@ class MideaDevice:
                                 self._device_protocol_version,
                                 self._message_protocol_version,
                             )
-                            status = self.process_message(bytes(decrypted))
+                            status = (
+                                self.process_message(bytes(decrypted))
+                                if lan_writer is None
+                                else self._process_lan_message(
+                                    bytes(decrypted),
+                                    lan_writer,
+                                )
+                            )
                             if len(status) > 0:
                                 self.update_all(status)
                             else:
@@ -2254,16 +2299,24 @@ class MideaDevice:
                     # refresh_status only send supported query msg
                     await self._check_refresh(now)
                     self._check_heartbeat(now)
-                    # each read is bounded by SOCKET_TIMEOUT
+                    # Capture the originating session before the read can yield
+                    # to a concurrent disconnect.
+                    with self._stream_state_lock:
+                        reader, writer = self._reader, self._writer
+                    if reader is None:
+                        raise SocketException  # noqa: TRY301
                     msg = await asyncio.wait_for(
-                        self._reader.read(STREAM_READ_LIMIT),
+                        reader.read(STREAM_READ_LIMIT),
                         timeout=SOCKET_TIMEOUT,
                     )
+                    with self._stream_state_lock:
+                        if reader is not self._reader or writer is not self._writer:
+                            # Never append an obsolete read to the new stream's buffer.
+                            continue
                     if len(msg) == 0:
                         raise ConnectionResetError("Connection closed by peer")  # noqa: TRY301
                     self._message_received()
-                    # parse msg and update latest status
-                    result = self.parse_message(msg)
+                    result = self.parse_message(msg, lan_writer=writer)
                     if result == MessageResult.SUCCESS:
                         timeout_counter = 0
                     if result == MessageResult.ERROR:

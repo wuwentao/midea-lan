@@ -390,6 +390,32 @@ class TestMideaE2Device:
         assert isinstance(message, NewProtocolSet)
         assert message.sterilization is True
 
+    def test_set_eplus_uses_mode_command(self) -> None:
+        """Test eplus is sent with the Lua mode command."""
+        device = self._device('{"old_protocol": "false"}')
+        with patch.object(device, "build_send") as mock_build_send:
+            device.set_attribute(DeviceAttributes.eplus.value, True)
+            mock_build_send.assert_called_once()
+            message = mock_build_send.call_args[0][0]
+        assert isinstance(message, NewProtocolSet)
+        assert message.eplus is True
+        assert message._body == bytearray(
+            [0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        )
+
+    def test_set_efficient_uses_mode_command(self) -> None:
+        """Test efficient is sent with the Lua mode command."""
+        device = self._device('{"old_protocol": "false"}')
+        with patch.object(device, "build_send") as mock_build_send:
+            device.set_attribute(DeviceAttributes.efficient.value, True)
+            mock_build_send.assert_called_once()
+            message = mock_build_send.call_args[0][0]
+        assert isinstance(message, NewProtocolSet)
+        assert message.efficient is True
+        assert message._body == bytearray(
+            [0x03, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        )
+
     @pytest.mark.parametrize("customize", ["", '{"old_protocol": "true"}'])
     def test_set_whole_tank_uses_double_tank_command_for_51032dv5(
         self,

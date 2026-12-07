@@ -104,6 +104,7 @@ class DeviceAttributes(StrEnum):
 
     prompt_tone = "prompt_tone"
     power = "power"
+    follow_me = "follow_me"
     mode = "mode"
     target_temperature = "target_temperature"
     min_temperature = "min_temperature"
@@ -359,6 +360,7 @@ class MideaACDevice(MideaDevice):
             attributes={
                 DeviceAttributes.prompt_tone: True,
                 DeviceAttributes.power: False,
+                DeviceAttributes.follow_me: False,
                 DeviceAttributes.mode: 0,
                 DeviceAttributes.target_temperature: 24.0,
                 DeviceAttributes.min_temperature: None,
@@ -1336,6 +1338,7 @@ class MideaACDevice(MideaDevice):
         """Midea AC device make message set."""
         message = StateSet(self._message_protocol_version)
         message.power = self._attributes[DeviceAttributes.power]
+        message.follow_me = self._attributes[DeviceAttributes.follow_me]
         message.prompt_tone = self._attributes[DeviceAttributes.prompt_tone]
         message.mode = self._attributes[DeviceAttributes.mode]
         message.target_temperature = self._attributes[
@@ -1466,6 +1469,7 @@ class MideaACDevice(MideaDevice):
         """Midea AC device make subprotocol message set."""
         message = MessageSubProtocolSet(self._message_protocol_version)
         message.power = self._attributes[DeviceAttributes.power]
+        message.follow_me = self._attributes[DeviceAttributes.follow_me]
         message.prompt_tone = self._attributes[DeviceAttributes.prompt_tone]
         message.aux_heating = self._attributes[DeviceAttributes.aux_heating]
         message.mode = self._attributes[DeviceAttributes.mode]

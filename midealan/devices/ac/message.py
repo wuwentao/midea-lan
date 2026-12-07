@@ -141,6 +141,7 @@ AUX_HEATING_PTC_MASK = 0x08
 INDEPENDENT_PTC_SET_MASK = 0x08
 INDEPENDENT_PTC_C0_MASK = 0x40
 INDEPENDENT_PTC_A0_MASK = 0x08
+FOLLOW_ME_C0_MASK = 0x80
 SMART_EYE_A0_MASK = 0x01
 SUB_PROTOCOL_BODY_TEMP_CHECK = 0x80
 TEMP_DECIMAL_MIN_BODY_LENGTH = 20
@@ -1161,6 +1162,7 @@ class MessageSubProtocolSet(MessageSubProtocol):
         self.sn8_flag = False
         self.timer = False
         self.prompt_tone = False
+        self.follow_me = False
 
     @property
     def _subprotocol_body(self) -> bytearray:
@@ -1177,6 +1179,7 @@ class MessageSubProtocolSet(MessageSubProtocol):
         water_model_temperature_set = int((self.target_temperature - 1) * 2 + 50)
         fan_speed = int(self.fan_speed)
         eco = 0x40 if self.eco_mode else 0
+        follow_me = FOLLOW_ME_C0_MASK if self.follow_me else 0
 
         prompt_tone = 0x01 if self.prompt_tone else 0
         timer = 0x04 if (self.sn8_flag and self.timer) else 0
@@ -1190,7 +1193,7 @@ class MessageSubProtocolSet(MessageSubProtocol):
                 mode,
                 target_temperature,
                 fan_speed,
-                0x32,
+                0x32 | follow_me,
                 0x00,
                 0x00,
                 0x00,
@@ -1299,6 +1302,7 @@ class StateSet(MessageACBase):
         # Single electric aux-heat (electric heat only). Vendor lua
         # keyP["independent_ptc"], distinct from aux_heating/PTCValue above.
         self.independent_ptc = False
+        self.follow_me = False
         self.eco_mode = False
         self.temp_fahrenheit = False
         self.sleep_mode = False
@@ -1373,6 +1377,7 @@ class StateSet(MessageACBase):
         # Vendor lua: bodyBytes[22] = bit.bor(keyP["independent_ptc"], ...).
         comfort_mode = 0x01 if self.comfort_mode else 0
         independent_ptc = INDEPENDENT_PTC_SET_MASK if self.independent_ptc else 0
+        follow_me = FOLLOW_ME_C0_MASK if self.follow_me else 0
         # Byte 3 timer flag, bytes 4-6 countdown timers
         timer_flag, power_on_timer, power_off_timer, timer_minutes = self._timer_bytes()
 
@@ -1385,7 +1390,7 @@ class StateSet(MessageACBase):
                 power_off_timer,
                 timer_minutes,
                 swing_mode,
-                boost_mode | power_saving,
+                boost_mode | power_saving | follow_me,
                 smart_eye | dry | aux_heating | eco_mode | anion,
                 temp_fahrenheit | sleep_mode | boost_mode_1,
                 0x00,
@@ -2348,6 +2353,8 @@ class StateBody(XMessageBody):
         # midea_ac_lan #1127. If a device is ever confirmed to use this C0 bit
         # for smart_eye, gate per model/subtype instead of reverting globally.
         self.independent_ptc = (body[8] & INDEPENDENT_PTC_C0_MASK) > 0
+        # The IR remote sets this flag when Follow Me supplies room temperature.
+        self.follow_me = (body[8] & FOLLOW_ME_C0_MASK) > 0
         self.natural_wind = (body[9] & 0x2) > 0  # naturalWind
         self.dry = (body[9] & 0x4) > 0  # dryValue
         self.eco_mode = (body[9] & 0x10) > 0  # ecoValue
@@ -2609,6 +2616,7 @@ class SubProtocolBody(MessageBody):
                 self.mode = 0
             self.target_temperature = (subprotocol_body[6] - 30) / 2
             self.fan_speed = subprotocol_body[7]
+            self.follow_me = (subprotocol_body[8] & FOLLOW_ME_C0_MASK) > 0
             # Verified on model 22396945 (subtype 1): the X11 status frame
             # carries the humidify switch at byte 4 and the target humidity
             # percentage at byte 13. X20 shares the basic fields above but

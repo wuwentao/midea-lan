@@ -102,6 +102,7 @@ class TestMideaACDevice:
         assert self.device.attributes[DeviceAttributes.fan_speed] == 102
         assert not self.device.attributes[DeviceAttributes.swing_vertical]
         assert not self.device.attributes[DeviceAttributes.swing_horizontal]
+        assert not self.device.attributes[DeviceAttributes.follow_me]
         assert not self.device.attributes[DeviceAttributes.power_saving]
         assert not self.device.attributes[DeviceAttributes.out_silent]
         assert self.device.temperature_step == 1
@@ -2059,6 +2060,21 @@ class TestMideaACDevice:
         message = self.device.make_message_set()
         assert message.power_off_timer == 120
         assert message.power_on_timer == 0
+
+    def test_target_temperature_set_preserves_follow_me(self) -> None:
+        """A full-state target write must echo the remote's active Follow Me bit."""
+        c0_body = bytearray.fromhex(
+            "c00185507f7f00308000005e3000000000000000000000c3",
+        )
+        self.device.process_message(self._response(c0_body))
+
+        with patch.object(self.device, "build_send") as send:
+            self.device.set_target_temperature(20, mode=None)
+
+        message = send.call_args.args[0]
+        assert isinstance(message, StateSet)
+        assert message.follow_me is True
+        assert message.body[8] & 0x80
 
     def test_power_set_clears_timers(self) -> None:
         """Test a power command clears armed timers, like the vendor app."""

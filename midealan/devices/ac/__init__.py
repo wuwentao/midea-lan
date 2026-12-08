@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
@@ -519,6 +520,7 @@ class MideaACDevice(MideaDevice):
         self._prefer_new_protocol_temperature: bool = False
         self._group_three = _GroupThreeSession()
         self._group_three_loop: asyncio.AbstractEventLoop | None = None
+        self._group_three_write_session: _GroupThreeSession | None = None
         self.set_customize(customize)
 
     @property
@@ -723,6 +725,12 @@ class MideaACDevice(MideaDevice):
         if self._group_three is session and self._group_three_lan_writer() is writer:
             self._send_group_three(session)
 
+    def _on_stream_connected(self, writer: asyncio.StreamWriter) -> None:
+        """Clear diagnostic state before a replacement stream is exposed."""
+        if self._group_three.writer is not writer:
+            self._group_three_loop = self._stream_loop
+            self._reset_group_three(writer)
+
     def _reset_group_three(
         self,
         writer: asyncio.StreamWriter | None = None,
@@ -754,16 +762,16 @@ class MideaACDevice(MideaDevice):
         value: int | None,
     ) -> None:
         """Drop stale readings and invoke callbacks outside the stream lock."""
-        if value is not None:
-            with self._stream_state_lock:
-                if (
-                    session is not self._group_three
-                    or session.writer is not self._writer
+        with self._stream_state_lock:
+            if session is not self._group_three or (
+                value is not None
+                and (
+                    session.writer is not self._writer
                     or session.misses >= GROUP_THREE_MISS_LIMIT
-                ):
-                    return
-        # Invalidations share the same queue. Even if one is enqueued just
-        # after the check above, it cannot publish ahead of this callback.
+                )
+            ):
+                return
+        # Invalidations are ordered only when queued on the same event loop.
         self.update_all({DeviceAttributes.outdoor_fan_actual_speed: value})
 
     def _send_group_three(self, session: _GroupThreeSession) -> None:
@@ -780,12 +788,14 @@ class MideaACDevice(MideaDevice):
         query = GroupThreeQuery(self._message_protocol_version)
         completed = False
         try:
+            self._group_three_write_session = session
             self._send_lan(query.serialize(), query=True, on_sent=on_sent)
             completed = True
         except (SocketException, OSError):
             # A transport error is not evidence that the appliance is silent.
             pass
         finally:
+            self._group_three_write_session = None
             with self._stream_state_lock:
                 session.write = None
                 if (
@@ -919,10 +929,41 @@ class MideaACDevice(MideaDevice):
                 self._capability_addition_query_retry_at = (
                     now + CAPABILITY_QUERY_RETRY_INTERVAL
                 )
+
             queries.append(
                 CapabilitiesAdditionalQuery(self._message_protocol_version),
             )
         return queries
+
+    def _group_three_write_is_current(self, session: _GroupThreeSession) -> bool:
+        """Check eligibility atomically at the stream's write boundary."""
+        return (
+            session is self._group_three
+            and session.writer is self._writer
+            and DeviceAttributes.outdoor_fan_actual_speed in self._attributes
+        )
+
+    def _send_lan(
+        self,
+        data: bytearray,
+        query: bool = False,
+        on_sent: Callable[[], None] | None = None,
+        write_guard: Callable[[], bool] | None = None,
+    ) -> None:
+        """Send LAN data, guarding the optional Group 3 write boundary."""
+        with self._stream_state_lock:
+            session = self._group_three_write_session
+        group_three_guard = (
+            (lambda: self._group_three_write_is_current(session))
+            if session is not None
+            else write_guard
+        )
+        super()._send_lan(
+            data,
+            query=query,
+            on_sent=on_sent,
+            write_guard=group_three_guard,
+        )
 
     def reset_init_query(self) -> None:
         """Re-arm the B5 capability probes after a socket close.
@@ -986,6 +1027,15 @@ class MideaACDevice(MideaDevice):
             return status
         return self._process_midea_message(decrypted, lan_writer=writer)
 
+    def _is_query_reply_message(self, decrypted: bytes) -> bool:
+        """Do not let an optional Group 3 frame satisfy an ordinary probe."""
+        message = MessageACResponse(
+            bytearray(decrypted),
+            power_analysis_method=self._power_analysis_method,
+            new_protocol_temperature=self._uses_new_protocol_temperature,
+        )
+        return "outdoor_fan_actual_speed" not in vars(message)
+
     def process_toshiba_frame(self, frame: ToshibaFrame) -> dict[str, Any] | None:
         """Decode Toshiba-specific status bodies verified against Lua."""
         status = decode_toshiba_ac_status(frame)
@@ -1022,6 +1072,14 @@ class MideaACDevice(MideaDevice):
         new_status = {}
         has_fresh_air = False
         body_type = getattr(message, "body_type", None)
+        if hasattr(message, "used_subprotocol") and not self._used_subprotocol:
+            with self._stream_state_lock:
+                self._used_subprotocol = True
+                if hasattr(message, "sn8_flag"):
+                    self._bb_sn8_flag = message.sn8_flag
+                if hasattr(message, "timer"):
+                    self._bb_timer = message.timer
+                self._reset_group_three()
 
         if body_type == ListTypes.A5 and hasattr(message, "realtime_power"):
             # Reuse validated notify1/A5 telemetry for every AC identity.
@@ -1056,12 +1114,6 @@ class MideaACDevice(MideaDevice):
             self._timers_in_new_protocol = True
         is_stale_c0_timer = self._timers_in_new_protocol and body_type == ListTypes.C0
 
-        if hasattr(message, "used_subprotocol"):
-            self._used_subprotocol = True
-            if hasattr(message, "sn8_flag"):
-                self._bb_sn8_flag = message.sn8_flag
-            if hasattr(message, "timer"):
-                self._bb_timer = message.timer
         if self._model_capabilities.has_bb_fresh_air and hasattr(
             message,
             "bb_fresh_air_power",
@@ -1100,35 +1152,41 @@ class MideaACDevice(MideaDevice):
             new_status.update(
                 {str(key): value for key, value in fresh_air_status.items()},
             )
-        for attr in self._attributes:
-            if hasattr(message, str(attr)):
-                if is_stale_c0_temperature and attr in STALE_C0_TEMPERATURE_ATTRIBUTES:
-                    continue
-                if (
-                    is_stale_a0_screen_display
-                    and attr == DeviceAttributes.screen_display
-                ):
-                    continue
-                if is_stale_c0_timer and attr in TIMER_ATTRIBUTES:
-                    continue
-                value = getattr(message, str(attr))
-                if attr == DeviceAttributes.fresh_air_power:
-                    has_fresh_air = True
-                # wind_lr_angle
-                if attr == DeviceAttributes.wind_lr_angle:
-                    self._attributes[attr] = MideaACDevice._wind_lr_angles.get(value)
-                # wind_ud_angle
-                elif attr == DeviceAttributes.wind_ud_angle:
-                    self._attributes[attr] = MideaACDevice._wind_ud_angles.get(value)
-                # rate_select
-                elif attr == DeviceAttributes.rate_select:
-                    self._attributes[attr] = self._rate_select_map().get(value)
-                # Expose the Lua defrostingStep values as stable semantic states.
-                elif attr == DeviceAttributes.defrost_phase:
-                    self._attributes[attr] = MideaACDevice._defrost_phases.get(value)
-                else:
-                    self._attributes[attr] = value
-                new_status[str(attr)] = self._attributes[attr]
+        with self._stream_state_lock:
+            for attr in self._attributes:
+                if hasattr(message, str(attr)):
+                    if (
+                        is_stale_c0_temperature
+                        and attr in STALE_C0_TEMPERATURE_ATTRIBUTES
+                    ):
+                        continue
+                    if (
+                        is_stale_a0_screen_display
+                        and attr == DeviceAttributes.screen_display
+                    ):
+                        continue
+                    if is_stale_c0_timer and attr in TIMER_ATTRIBUTES:
+                        continue
+                    value = getattr(message, str(attr))
+                    if attr == DeviceAttributes.fresh_air_power:
+                        has_fresh_air = True
+                    if attr == DeviceAttributes.wind_lr_angle:
+                        self._attributes[attr] = MideaACDevice._wind_lr_angles.get(
+                            value,
+                        )
+                    elif attr == DeviceAttributes.wind_ud_angle:
+                        self._attributes[attr] = MideaACDevice._wind_ud_angles.get(
+                            value,
+                        )
+                    elif attr == DeviceAttributes.rate_select:
+                        self._attributes[attr] = self._rate_select_map().get(value)
+                    elif attr == DeviceAttributes.defrost_phase:
+                        self._attributes[attr] = MideaACDevice._defrost_phases.get(
+                            value,
+                        )
+                    else:
+                        self._attributes[attr] = value
+                    new_status[str(attr)] = self._attributes[attr]
         if has_fresh_air:
             if self._attributes[DeviceAttributes.fresh_air_power]:
                 for k, v in MideaACDevice._fresh_air_fan_speeds.items():

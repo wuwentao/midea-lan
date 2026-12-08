@@ -152,6 +152,9 @@ XC1_SUBBODY_TYPE_42 = 0x42
 XC1_GROUP_THREE_HEADER = b"\xc1\x21\x01\x03"
 XC1_GROUP_THREE_BODY_LENGTH = 22
 XC1_GROUP_THREE_FAN_INDEX = 10
+AA_FRAME_MARKER_OFFSET = 0
+AA_FRAME_HEADER_OFFSET = 1
+AA_DECLARED_LENGTH_OFFSET = 1
 XC1_SUBBODY_TYPE_44 = 0x44
 XC1_SUBBODY_TYPE_45 = 0x45
 XC1_SUBBODY_TYPE_47 = 0x47
@@ -2807,10 +2810,10 @@ class MessageACResponse(MessageResponse):
                 self.outdoor_fan_actual_speed = None
                 if (
                     len(body) == XC1_GROUP_THREE_BODY_LENGTH
-                    and message[0] == ListTypes.AA
-                    and message[1] == len(message) - 1
+                    and message[AA_FRAME_MARKER_OFFSET] == ListTypes.AA
+                    and message[AA_DECLARED_LENGTH_OFFSET] == len(message) - 1
                     and self.device_type == DeviceType.AC
-                    and self.checksum(message[1:-1]) == message[-1]
+                    and self.checksum(message[AA_FRAME_HEADER_OFFSET:-1]) == message[-1]
                     and calculate(body[:-1]) == body[-1]
                 ):
                     # Q11 plugin 3.7.261105, outDoorIFanSpeed. Both Q11

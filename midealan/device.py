@@ -912,8 +912,8 @@ class MideaDevice:
             if writer is not self._writer or (write_guard and not write_guard()):
                 return
             writer.write(codec.encode(data, MSG_TYPE_DATA_TRANSMIT))
-        if on_sent is not None:
-            on_sent()
+            if on_sent is not None:
+                on_sent()
 
     def send_message_v2(
         self,
@@ -955,8 +955,8 @@ class MideaDevice:
             if writer is not self._writer or (write_guard and not write_guard()):
                 return
             writer.write(data)
-        if on_sent is not None:
-            on_sent()
+            if on_sent is not None:
+                on_sent()
 
     def send_message_v3(
         self,
@@ -984,8 +984,8 @@ class MideaDevice:
             if writer is not self._writer or (write_guard and not write_guard()):
                 return
             writer.write(self._security.encode_8370(data, msg_type))
-        if on_sent is not None:
-            on_sent()
+            if on_sent is not None:
+                on_sent()
 
     def _require_stream_connection(
         self,
@@ -1045,8 +1045,8 @@ class MideaDevice:
                     )
                     return
                 expected_writer.write(build_frame())
-            if on_sent is not None:
-                on_sent()
+                if on_sent is not None:
+                    on_sent()
         except (MideaLanError, OSError, RuntimeError, ValueError):
             # A fire-and-forget executor send cannot return an exception to its
             # caller. The callback is synchronous on the stream loop, so the

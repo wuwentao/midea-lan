@@ -957,24 +957,6 @@ class TestMideaDevice:
         writer.write.assert_called_once_with(payload)
         on_sent.assert_called_once_with()
 
-    @pytest.mark.asyncio
-    async def test_send_message_v2_calls_on_sent_outside_stream_lock(self) -> None:
-        """The acknowledgement callback may safely inspect device state."""
-        _, writer = self._stream_mocks()
-        self.device._writer = writer
-        self.device._stream_loop = asyncio.get_running_loop()
-        lock_available: list[bool] = []
-
-        def on_sent() -> None:
-            acquired = self.device._stream_state_lock.acquire(blocking=False)
-            lock_available.append(acquired)
-            if acquired:
-                self.device._stream_state_lock.release()
-
-        self.device.send_message_v2(b"frame", on_sent=on_sent)
-
-        assert lock_available == [True]
-
     def test_send_message_v2_marshals_off_loop_write(self) -> None:
         """A write from off the device loop is handed to the owning loop.
 
@@ -996,26 +978,6 @@ class TestMideaDevice:
         callback, *args = loop.call_soon_threadsafe.call_args.args
         callback(*args)
         writer.write.assert_called_once_with(payload)
-
-    def test_scheduled_send_calls_on_sent_outside_stream_lock(self) -> None:
-        """Executor acknowledgements run after the guarded stream write."""
-        _, writer = self._stream_mocks()
-        self.device._writer = writer
-        loop = MagicMock()
-        self.device._stream_loop = loop
-        lock_available: list[bool] = []
-
-        def on_sent() -> None:
-            acquired = self.device._stream_state_lock.acquire(blocking=False)
-            lock_available.append(acquired)
-            if acquired:
-                self.device._stream_state_lock.release()
-
-        self.device.send_message_v2(b"frame", on_sent=on_sent)
-        callback, *args = loop.call_soon_threadsafe.call_args.args
-        callback(*args)
-
-        assert lock_available == [True]
 
     def test_send_message_v3_encodes_and_writes_on_device_loop(self) -> None:
         """An off-loop V3 send assigns its counter in wire-write order."""

@@ -21,6 +21,7 @@ from midealan.devices.ac.message import (
     CapabilityValue,
     GroupOneQuery,
     GroupSevenQuery,
+    GroupThreeQuery,
     GroupTwoQuery,
     GroupZeroQuery,
     HumidityQuery,
@@ -675,7 +676,7 @@ class TestMideaACDevice:
         # optional PropertiesCapsQuery/PropertiesCapsQuery1 batches. Capability
         # queries are no longer part of the recurring status cycle; they are
         # returned by build_init_query().
-        assert len(queries) >= 8  # At least 8, more if capability queries added
+        assert len(queries) >= 9  # At least 9, more if capability queries added
         assert isinstance(queries[0], StateQuery)
         assert isinstance(queries[1], PropertiesDefaultQuery)
         # queries[2..N] may be PropertiesCapsQuery/...1 if capabilities exist
@@ -686,7 +687,8 @@ class TestMideaACDevice:
         assert isinstance(queries[power_idx + 2], GroupZeroQuery)
         assert isinstance(queries[power_idx + 3], GroupOneQuery)
         assert isinstance(queries[power_idx + 4], GroupTwoQuery)
-        assert isinstance(queries[power_idx + 5], GroupSevenQuery)
+        assert isinstance(queries[power_idx + 5], GroupThreeQuery)
+        assert isinstance(queries[power_idx + 6], GroupSevenQuery)
         assert not any(
             isinstance(q, CapabilitiesQuery | CapabilitiesAdditionalQuery)
             for q in queries
@@ -1891,6 +1893,7 @@ class TestMideaACDevice:
             mock_message.indoor_fan_speed = 424
             mock_message.target_indoor_fan_speed = 416
             mock_message.water_pump_running = False
+            mock_message.outdoor_fan_actual_speed = 792
             # group 5
             mock_message.defrosting = True
             # group 7
@@ -1910,6 +1913,7 @@ class TestMideaACDevice:
             assert result[DeviceAttributes.indoor_fan_speed.value] == 424
             assert result[DeviceAttributes.target_indoor_fan_speed.value] == 416
             assert result[DeviceAttributes.water_pump_running.value] is False
+            assert result[DeviceAttributes.outdoor_fan_actual_speed.value] == 792
             assert result[DeviceAttributes.defrosting.value] is True
             assert result[DeviceAttributes.compressor_power.value] == 269
 
@@ -1934,6 +1938,7 @@ class TestMideaACDevice:
                 DeviceAttributes.compressor_cumulative_hours,
                 DeviceAttributes.outdoor_fan_target_speed,
                 DeviceAttributes.compressor_current_runtime,
+                DeviceAttributes.outdoor_fan_actual_speed,
                 DeviceAttributes.compressor_power,
             ]:
                 assert attr in self.device.attributes

@@ -25,6 +25,7 @@ from .message import (
     CapabilityValue,
     GroupOneQuery,
     GroupSevenQuery,
+    GroupThreeQuery,
     GroupTwoQuery,
     GroupZeroQuery,
     HumidityQuery,
@@ -63,6 +64,7 @@ ACQuery = (
     | GroupZeroQuery
     | GroupOneQuery
     | GroupTwoQuery
+    | GroupThreeQuery
     | GroupSevenQuery
     | CapabilitiesQuery
     | CapabilitiesAdditionalQuery
@@ -184,6 +186,7 @@ class DeviceAttributes(StrEnum):
     compressor_cumulative_hours = "compressor_cumulative_hours"
     outdoor_fan_target_speed = "outdoor_fan_target_speed"
     compressor_current_runtime = "compressor_current_runtime"
+    outdoor_fan_actual_speed = "outdoor_fan_actual_speed"
     # group 7: real time compressor power
     compressor_power = "compressor_power"
 
@@ -435,6 +438,7 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.compressor_cumulative_hours: None,
                 DeviceAttributes.outdoor_fan_target_speed: None,
                 DeviceAttributes.compressor_current_runtime: None,
+                DeviceAttributes.outdoor_fan_actual_speed: None,
                 DeviceAttributes.compressor_power: None,
             },
         )
@@ -657,6 +661,7 @@ class MideaACDevice(MideaDevice):
                 # initial protocol check and the query is skipped from then on.
                 GroupOneQuery(self._message_protocol_version),
                 GroupTwoQuery(self._message_protocol_version),
+                GroupThreeQuery(self._message_protocol_version),
                 GroupSevenQuery(self._message_protocol_version),
                 # Capability queries are not part of the recurring status cycle. They
                 # run once at connect time via build_init_query() while the
@@ -1812,6 +1817,7 @@ class MideaACDevice(MideaDevice):
             DeviceAttributes.compressor_cumulative_hours,
             DeviceAttributes.outdoor_fan_target_speed,
             DeviceAttributes.compressor_current_runtime,
+            DeviceAttributes.outdoor_fan_actual_speed,
             DeviceAttributes.compressor_power,
         ]:
             if attr == DeviceAttributes.prompt_tone:

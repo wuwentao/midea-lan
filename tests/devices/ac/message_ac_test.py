@@ -28,6 +28,7 @@ from midealan.devices.ac.message import (
     GroupDataQuery,
     GroupOneQuery,
     GroupSevenQuery,
+    GroupThreeQuery,
     GroupTwoQuery,
     GroupZeroQuery,
     HumidityQuery,
@@ -185,6 +186,7 @@ class TestGroupDataQuery:
             (GroupZeroQuery, 0),
             (GroupOneQuery, 1),
             (GroupTwoQuery, 2),
+            (GroupThreeQuery, 3),
             (PowerQuery, 4),
             (HumidityQuery, 5),
             (GroupSevenQuery, 7),
@@ -3093,6 +3095,38 @@ class TestMessageACResponse:
         response = MessageACResponse(self.header + body)
         assert not hasattr(response, "indoor_fan_speed")
         assert not hasattr(response, "water_pump_running")
+
+    @pytest.mark.parametrize("group_discriminator", [0x03, 0x43])
+    def test_message_query_c1_group_three(self, group_discriminator: int) -> None:
+        """Decode the outdoor fan speed in either Group 3 response form."""
+        self.header[9] = 0x03
+        body = bytearray(20)
+        body[0] = 0xC1
+        body[3] = group_discriminator
+        body[10] = 99
+
+        response = MessageACResponse(self.header + body)
+        assert response.outdoor_fan_actual_speed == 792
+
+    def test_message_query_c1_group_three_zero(self) -> None:
+        """Zero is a valid reported outdoor fan speed."""
+        self.header[9] = 0x03
+        body = bytearray(20)
+        body[0] = 0xC1
+        body[3] = 0x43
+
+        response = MessageACResponse(self.header + body)
+        assert response.outdoor_fan_actual_speed == 0
+
+    def test_message_query_c1_group_three_short_body(self) -> None:
+        """Treat a truncated Group 3 body as a zero reading."""
+        self.header[9] = 0x03
+        body = bytearray(10)
+        body[0] = 0xC1
+        body[3] = 0x43
+
+        response = MessageACResponse(self.header + body)
+        assert response.outdoor_fan_actual_speed == 0
 
     def test_message_query_c1_0x47(self) -> None:
         """Test Message parse query C1 0x47, compressor power group data."""

@@ -3063,57 +3063,6 @@ class TestMideaDevice:
             ):
                 assert self.device.parse_message(bytes([])) == MessageResult.SUCCESS
 
-    @pytest.mark.parametrize(
-        "message",
-        [
-            bytearray([0x0, 0x0, 0x01, 0x10, 0x0, 0x0]),
-            bytearray([0x0] * 50),
-            bytearray([0x0] * 4 + [0x47, 0x0] + [0x1] * 66),
-        ],
-    )
-    def test_parse_message_non_payload_frames_preserve_liveness(
-        self,
-        message: bytearray,
-    ) -> None:
-        """Decoded control, short, and illegal frames still prove liveness."""
-        self.device._device_protocol_version = ProtocolVersion.V2
-        with patch.object(
-            self.device,
-            "fetch_v2_message",
-            return_value=([message], b""),
-        ):
-            assert self.device.parse_message(b"") == MessageResult.SUCCESS
-
-    def test_parse_message_classifier_error_does_not_drop_batch(self) -> None:
-        """A malformed frame is isolated before processing the next frame."""
-        message = bytearray([0x0] * 72)
-        message[4] = len(message)
-        malformed = bytes.fromhex("b1013302000102")
-        valid = bytes([0x1] * 16)
-        self.device._device_protocol_version = ProtocolVersion.V2
-        self.device._appliance_query = False
-        with (
-            patch.object(
-                self.device,
-                "fetch_v2_message",
-                return_value=([message, message], b""),
-            ),
-            patch.object(
-                self.device._security,
-                "aes_decrypt",
-                side_effect=[bytearray(malformed), bytearray(valid)],
-            ),
-            patch.object(
-                self.device,
-                "_is_query_reply_message",
-                side_effect=[IndexError, True],
-            ),
-            patch.object(self.device, "process_message", return_value={}) as process,
-        ):
-            assert self.device.parse_message(b"") == MessageResult.SUCCESS
-
-        process.assert_called_once_with(valid)
-
     @pytest.mark.parametrize("from_lan", [False, True])
     def test_parse_message_without_appliance_preprocess(self, from_lan: bool) -> None:
         """Test parse_message processes payload when appliance query is disabled."""

@@ -1878,6 +1878,11 @@ class MideaDevice:
         for message in messages:
             if message == b"ERROR":
                 return MessageResult.ERROR
+            # Preserve the historical liveness result for any decoded frame.
+            # A successfully classified device reply may narrow this to False
+            # for frames, such as AC Group 3 diagnostics, that must not satisfy
+            # an ordinary checked query.
+            frame_query_reply = True
             payload_len = message[4] + (message[5] << 8) - 56
             payload_type = message[2] + (message[3] << 8)
             if payload_type in [0x1001, 0x0001]:
@@ -1886,10 +1891,10 @@ class MideaDevice:
                 cryptographic = bytes(message[40:-16])
                 if payload_len % 16 == 0:
                     decrypted: bytearray = self._security.aes_decrypt(cryptographic)
-                    query_reply = query_reply or self._is_query_reply_message(
-                        bytes(decrypted),
-                    )
                     try:
+                        frame_query_reply = self._is_query_reply_message(
+                            bytes(decrypted),
+                        )
                         cont = True
                         if self._appliance_query:
                             cont = self.pre_process_message(decrypted)
@@ -1961,6 +1966,7 @@ class MideaDevice:
                     payload_len,
                     len(message),
                 )
+            query_reply = query_reply or frame_query_reply
         return MessageResult.SUCCESS if query_reply else MessageResult.PADDING
 
     def build_query(self) -> list:

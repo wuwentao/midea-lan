@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Callable
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -89,8 +89,10 @@ def _acknowledge_group_three(
     *,
     query: bool,
     on_sent: Callable[[], None],
+    write_guard: Callable[[], bool],
 ) -> None:
     assert query
+    assert write_guard()
     on_sent()
 
 
@@ -360,6 +362,52 @@ class TestMideaACDevice:
 
         assert device.attributes[fan] == 792
 
+    @pytest.mark.parametrize("toggle", [False, True])
+    @pytest.mark.asyncio
+    async def test_group3_repeated_reset_preserves_pending_clear(
+        self,
+        toggle: bool,
+    ) -> None:
+        """A replacement session carries a clear that has not published yet."""
+        device = self._make_device("other_model", 0)
+        fan = DeviceAttributes.outdoor_fan_actual_speed
+        device.set_customize(GROUP_THREE_OPT_IN)
+        writer = self._attach_group_three_lan(device)
+        device._group_three_loop = asyncio.get_running_loop()
+        device._reset_group_three(writer)
+        device._attributes[fan] = 792
+        updates: list[dict[str, object]] = []
+        device.register_update(updates.append)
+
+        device._reset_group_three()
+        if toggle:
+            device.set_customize("{}")
+            device.set_customize(GROUP_THREE_OPT_IN)
+        else:
+            device._reset_group_three()
+        updates.clear()
+        await asyncio.sleep(0)
+
+        assert updates == [{fan: None}]
+
+    @pytest.mark.asyncio
+    async def test_group3_guard_is_scoped_to_diagnostic_send(self) -> None:
+        """An ordinary LAN send retains its own guard during a diagnostic send."""
+        device = self._make_device("other_model", 0)
+        device.set_customize(GROUP_THREE_OPT_IN)
+        writer = self._attach_group_three_lan(device)
+        session = device._reset_group_three(writer)
+        ordinary_guard = Mock(return_value=True)
+
+        with patch.object(MideaDevice, "_send_lan") as send:
+            device._send_group_three(session)
+            device._send_lan(bytearray(b"control"), write_guard=ordinary_guard)
+
+        diagnostic_guard = send.call_args_list[0].kwargs["write_guard"]
+        assert diagnostic_guard is not ordinary_guard
+        assert diagnostic_guard()
+        assert send.call_args_list[1].kwargs["write_guard"] is ordinary_guard
+
     @pytest.mark.asyncio
     async def test_group3_opt_out_at_write_boundary_drops_query(self) -> None:
         """Disabling the option while framing prevents the stream write."""
@@ -406,8 +454,16 @@ class TestMideaACDevice:
         device.process_message(bytes.fromhex(_BB_QUERY_11_REPLY))
 
         assert device._used_subprotocol is True
-        assert device._bb_sn8_flag is not None
-        assert device._bb_timer is not None
+        assert device._bb_timer is True
+
+        sn8_frame = bytearray.fromhex(_BB_QUERY_10_REPLY)
+        # Subprotocol body byte 80 is the SN8 marker in an X10 response.
+        sn8_frame[96] = 0x31
+        sn8_frame[-2] = calculate(sn8_frame[10:-2])
+        sn8_frame[-1] = MessageBase.checksum(sn8_frame[1:-1])
+        sn8_device = self._make_device("other_model", 0)
+        sn8_device.process_message(bytes(sn8_frame))
+        assert sn8_device._bb_sn8_flag is True
 
     @pytest.mark.asyncio
     async def test_group3_response_without_acknowledged_send(self) -> None:
@@ -630,8 +686,10 @@ class TestMideaACDevice:
             *,
             query: bool,
             on_sent: Callable[[], None],
+            write_guard: Callable[[], bool],
         ) -> None:
             assert query
+            assert write_guard()
             if phase == "after-ack":
                 on_sent()
             device._process_lan_message(GROUP_THREE_FRAME, writer)
@@ -737,8 +795,10 @@ class TestMideaACDevice:
             *,
             query: bool,
             on_sent: Callable[[], None],
+            write_guard: Callable[[], bool],
         ) -> None:
             assert query
+            assert write_guard()
             on_sent()
             if during_send:
                 device._process_lan_message(GROUP_THREE_FRAME, writer)
@@ -798,6 +858,56 @@ class TestMideaACDevice:
             await asyncio.sleep(0)
             await asyncio.sleep(0)
         assert updates == [792, None]
+
+    def test_group3_cross_loop_publications_are_serialized(self) -> None:
+        """A slow old-loop clear is published before a new session reading."""
+        device = self._make_device("other_model", 0)
+        fan = DeviceAttributes.outdoor_fan_actual_speed
+        device.set_customize(GROUP_THREE_OPT_IN)
+        old_writer = Mock()
+        device._writer = old_writer
+        old_session = device._reset_group_three(old_writer)
+        device._attributes[fan] = 792
+        old_entered = Event()
+        release_old = Event()
+        new_finished = Event()
+        updates: list[object] = []
+
+        def record(status: dict[str, object]) -> None:
+            if fan not in status:
+                return
+            updates.append(status[fan])
+            if status[fan] is None:
+                old_entered.set()
+                assert release_old.wait(timeout=2)
+
+        device.register_update(record)
+        old_thread = Thread(
+            target=device._publish_group_three,
+            args=(old_session, None),
+        )
+        old_thread.start()
+        assert old_entered.wait(timeout=2)
+
+        new_writer = Mock()
+        device._writer = new_writer
+        new_session = device._reset_group_three(new_writer)
+        device._attributes[fan] = 792
+
+        def publish_new() -> None:
+            device._publish_group_three(new_session, 792)
+            new_finished.set()
+
+        new_thread = Thread(target=publish_new)
+        new_thread.start()
+        assert not new_finished.wait(timeout=0.05)
+        release_old.set()
+        old_thread.join(timeout=2)
+        new_thread.join(timeout=2)
+
+        assert not old_thread.is_alive()
+        assert not new_thread.is_alive()
+        assert updates == [None, 792]
 
     @pytest.mark.parametrize("late_size", [8, 72])
     @pytest.mark.asyncio

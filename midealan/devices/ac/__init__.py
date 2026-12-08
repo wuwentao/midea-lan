@@ -4,10 +4,10 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
+from threading import Lock
 from typing import Any, ClassVar, Unpack, cast
 
 from midealan.const import MAX_BYTE_VALUE, DeviceType
@@ -292,6 +292,7 @@ class _GroupThreeSession:
     deadline: float | None = None
     sent: bool = False
     write: _GroupThreeWrite | None = None
+    clear_pending: bool = False
 
 
 class MideaACDevice(MideaDevice):
@@ -520,7 +521,7 @@ class MideaACDevice(MideaDevice):
         self._prefer_new_protocol_temperature: bool = False
         self._group_three = _GroupThreeSession()
         self._group_three_loop: asyncio.AbstractEventLoop | None = None
-        self._group_three_write_session: _GroupThreeSession | None = None
+        self._group_three_publish_lock = Lock()
         self.set_customize(customize)
 
     @property
@@ -735,12 +736,19 @@ class MideaACDevice(MideaDevice):
         writer: asyncio.StreamWriter | None = None,
     ) -> _GroupThreeSession:
         """Replace the session and clear its value under the stream state lock."""
-        self._group_three = _GroupThreeSession(writer)
+        previous = self._group_three
         fan = DeviceAttributes.outdoor_fan_actual_speed
+        clear_pending = previous.clear_pending or (
+            fan in self._attributes and self._attributes[fan] is not None
+        )
+        self._group_three = _GroupThreeSession(
+            writer,
+            clear_pending=clear_pending,
+        )
         if fan in self._attributes:
-            if self._attributes[fan] is not None:
-                self._queue_group_three_update(self._group_three, None)
             self._attributes[fan] = None
+        if clear_pending:
+            self._queue_group_three_update(self._group_three, None)
         return self._group_three
 
     def _queue_group_three_update(
@@ -751,6 +759,8 @@ class MideaACDevice(MideaDevice):
         """Enqueue updates under the state lock, dispatch them on one loop."""
         loop = self._group_three_loop
         if loop is not None:
+            if value is None:
+                session.clear_pending = True
             # A device may close while an executor thread changes Customize.
             with suppress(RuntimeError):
                 loop.call_soon_threadsafe(self._publish_group_three, session, value)
@@ -761,17 +771,22 @@ class MideaACDevice(MideaDevice):
         value: int | None,
     ) -> None:
         """Drop stale readings and invoke callbacks outside the stream lock."""
-        with self._stream_state_lock:
-            if session is not self._group_three or (
-                value is not None
-                and (
-                    session.writer is not self._writer
-                    or session.misses >= GROUP_THREE_MISS_LIMIT
-                )
-            ):
-                return
-        # Invalidations are ordered only when queued on the same event loop.
-        self.update_all({DeviceAttributes.outdoor_fan_actual_speed: value})
+        # Serialize callbacks across event loops. Session resets use only the
+        # stream-state lock, so observers may synchronously trigger one without
+        # deadlocking this publication path.
+        with self._group_three_publish_lock:
+            with self._stream_state_lock:
+                if session is not self._group_three or (
+                    value is not None
+                    and (
+                        session.writer is not self._writer
+                        or session.misses >= GROUP_THREE_MISS_LIMIT
+                    )
+                ):
+                    return
+                if value is None:
+                    session.clear_pending = False
+            self.update_all({DeviceAttributes.outdoor_fan_actual_speed: value})
 
     def _send_group_three(self, session: _GroupThreeSession) -> None:
         """Arm a deadline only for an acknowledged write on the same stream."""
@@ -787,14 +802,17 @@ class MideaACDevice(MideaDevice):
         query = GroupThreeQuery(self._message_protocol_version)
         completed = False
         try:
-            self._group_three_write_session = session
-            self._send_lan(query.serialize(), query=True, on_sent=on_sent)
+            self._send_lan(
+                query.serialize(),
+                query=True,
+                on_sent=on_sent,
+                write_guard=lambda: self._group_three_write_is_current(session),
+            )
             completed = True
         except (SocketException, OSError):
             # A transport error is not evidence that the appliance is silent.
             pass
         finally:
-            self._group_three_write_session = None
             with self._stream_state_lock:
                 session.write = None
                 if (
@@ -936,32 +954,11 @@ class MideaACDevice(MideaDevice):
 
     def _group_three_write_is_current(self, session: _GroupThreeSession) -> bool:
         """Check eligibility atomically at the stream's write boundary."""
+        # The transport invokes this guard while holding _stream_state_lock.
         return (
             session is self._group_three
             and session.writer is self._writer
             and DeviceAttributes.outdoor_fan_actual_speed in self._attributes
-        )
-
-    def _send_lan(
-        self,
-        data: bytearray,
-        query: bool = False,
-        on_sent: Callable[[], None] | None = None,
-        write_guard: Callable[[], bool] | None = None,
-    ) -> None:
-        """Send LAN data, guarding the optional Group 3 write boundary."""
-        with self._stream_state_lock:
-            session = self._group_three_write_session
-        group_three_guard = (
-            (lambda: self._group_three_write_is_current(session))
-            if session is not None
-            else write_guard
-        )
-        super()._send_lan(
-            data,
-            query=query,
-            on_sent=on_sent,
-            write_guard=group_three_guard,
         )
 
     def reset_init_query(self) -> None:

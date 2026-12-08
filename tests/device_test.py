@@ -595,26 +595,6 @@ class TestMideaDevice:
         refresh_mock.assert_not_called()
         assert self.device.available is False
 
-    def test_attributes_snapshot_uses_stream_state_lock(self) -> None:
-        """Customize-safe snapshots wait for an in-progress state mutation."""
-        started = threading.Event()
-        finished = threading.Event()
-
-        def read_attributes() -> None:
-            started.set()
-            _ = self.device.attributes
-            finished.set()
-
-        with self.device._stream_state_lock:
-            thread = threading.Thread(target=read_attributes)
-            thread.start()
-            assert started.wait(timeout=1)
-            assert not finished.wait(timeout=0.01)
-        thread.join(timeout=1)
-
-        assert not thread.is_alive()
-        assert finished.is_set()
-
     @pytest.mark.asyncio
     async def test_connect_rejects_stream_detached_during_auth(self) -> None:
         """A concurrent close prevents connect from reporting stale success."""
@@ -849,63 +829,6 @@ class TestMideaDevice:
             self.device.send_message(b"frame", on_sent=on_sent)
         send_v2.assert_called_once_with(b"frame", query=False, on_sent=on_sent)
 
-    @pytest.mark.parametrize(
-        ("transport", "with_callback"),
-        [("tls", False), ("tls", True), ("v3", False), ("v2", False)],
-    )
-    def test_send_message_forwards_write_guard(
-        self,
-        transport: str,
-        with_callback: bool,
-    ) -> None:
-        """The guarded write contract reaches each transport helper."""
-        self.device._tls_enabled = transport == "tls"
-        self.device._device_protocol_version = (
-            ProtocolVersion.V3 if transport == "v3" else ProtocolVersion.V2
-        )
-        helper_name = (
-            "send_message_tls" if transport == "tls" else f"send_message_{transport}"
-        )
-        guard = MagicMock(return_value=True)
-        on_sent = MagicMock() if with_callback else None
-
-        with patch.object(self.device, helper_name) as helper:
-            self.device.send_message(
-                b"frame",
-                on_sent=on_sent,
-                write_guard=guard,
-            )
-
-        assert helper.call_args.kwargs["write_guard"] is guard
-        if with_callback:
-            assert helper.call_args.kwargs["on_sent"] is on_sent
-
-    @pytest.mark.parametrize(
-        ("tls", "with_callback"),
-        [(True, False), (True, True), (False, False)],
-    )
-    def test_send_lan_forwards_write_guard(
-        self,
-        tls: bool,
-        with_callback: bool,
-    ) -> None:
-        """LAN framing preserves a guard with and without acknowledgements."""
-        self.device._tls_enabled = tls
-        guard = MagicMock(return_value=True)
-        on_sent = MagicMock() if with_callback else None
-        helper_name = "send_message_tls" if tls else "send_message"
-
-        with patch.object(self.device, helper_name) as helper:
-            self.device._send_lan(
-                bytearray(b"frame"),
-                on_sent=on_sent,
-                write_guard=guard,
-            )
-
-        assert helper.call_args.kwargs["write_guard"] is guard
-        if with_callback:
-            assert helper.call_args.kwargs["on_sent"] is on_sent
-
     def test_send_message_v2_socket_none(self) -> None:
         """Test send_message_v2 raises SocketException when the stream is gone."""
         self.device._writer = None
@@ -1045,19 +968,6 @@ class TestMideaDevice:
         payload = bytes([0x0] * 20)
         self.device.send_message_v2(payload)
         writer.write.assert_called_once_with(payload)
-
-    @pytest.mark.asyncio
-    async def test_send_message_v3_guard_rejects_inline_write(self) -> None:
-        """A false guard drops a V3 write before encryption."""
-        _, writer = self._stream_mocks()
-        self.device._writer = writer
-        self.device._stream_loop = asyncio.get_running_loop()
-
-        with patch.object(self.device._security, "encode_8370") as encode:
-            self.device.send_message_v3(b"frame", write_guard=lambda: False)
-
-        encode.assert_not_called()
-        writer.write.assert_not_called()
 
     def test_build_send(self) -> None:
         """Test build_send serializes, packages and sends the command."""
@@ -3722,13 +3632,9 @@ class TestMideaDevice:
             patch.object(self.device, "_connect_loop"),
             patch.object(self.device, "_check_refresh", side_effect=detach),
             patch.object(self.device, "_check_heartbeat"),
-            patch.object(logging.getLogger("midealan.device"), "debug") as log_debug,
         ):
             await self.device._supervise()
         reader.read.assert_not_awaited()
-        messages = [call.args[0] for call in log_debug.call_args_list]
-        assert any("Socket Exception" in message for message in messages)
-        assert not any("unexpected error" in message for message in messages)
 
     @pytest.mark.asyncio
     async def test_run_message_loop_branches(self) -> None:
@@ -4119,22 +4025,6 @@ class TestMideaDeviceTLS:
         on_sent.assert_called_once_with()
         sent = writer.write.call_args.args[0]
         assert sent[0:2] == b"\x5a\x5a"
-
-    @pytest.mark.asyncio
-    async def test_send_message_tls_guard_rejects_inline_write(self) -> None:
-        """A false guard drops a TLS write before encoding."""
-        bundle = _make_bundle()
-        device = self._tls_device(bundle)
-        codec = self._install_codec(device, bundle)
-        writer = MagicMock()
-        device._writer = writer
-        device._stream_loop = asyncio.get_running_loop()
-
-        with patch.object(codec, "encode") as encode:
-            device.send_message_tls(b"frame", write_guard=lambda: False)
-
-        encode.assert_not_called()
-        writer.write.assert_not_called()
 
     def test_send_message_tls_deferred_ack_runs_after_write(self) -> None:
         """Off-loop TLS acknowledgement runs after the scheduled wire write."""

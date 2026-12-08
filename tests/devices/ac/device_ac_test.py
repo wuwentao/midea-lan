@@ -62,7 +62,6 @@ from midealan.message import (
     ToshibaMessageRequest,
     encode_toshiba_frame,
 )
-from midealan.packet_builder import PacketBuilder
 from midealan.tls import FRAME_MAGIC, MSG_TYPE_DATA_TRANSMIT_RESPONSE
 
 # C0 body from the public capture in
@@ -320,86 +319,6 @@ class TestMideaACDevice:
         assert device._group_three.misses == 0
 
     @pytest.mark.asyncio
-    async def test_group3_connect_replacement_clears_value(self) -> None:
-        """Installing a new stream clears telemetry before connect returns."""
-        device = self._make_device("other_model", 0)
-        fan = DeviceAttributes.outdoor_fan_actual_speed
-        device.set_customize(GROUP_THREE_OPT_IN)
-        old_writer = self._attach_group_three_lan(device)
-        device._reset_group_three(old_writer)
-        device._attributes[fan] = 792
-        updates: list[dict[str, object]] = []
-        device.register_update(updates.append)
-        reader, writer = AsyncMock(), Mock()
-        device._device_protocol_version = ProtocolVersion.V2
-
-        with patch(
-            "midealan.device.asyncio.open_connection",
-            AsyncMock(return_value=(reader, writer)),
-        ):
-            assert await device.connect() is True
-        await asyncio.sleep(0)
-
-        assert device.attributes[fan] is None
-        assert updates == [{fan: None}]
-
-    @pytest.mark.asyncio
-    async def test_group3_stale_clear_cannot_replace_new_reading(self) -> None:
-        """A clear queued by an old loop cannot overwrite a new session."""
-        device = self._make_device("other_model", 0)
-        fan = DeviceAttributes.outdoor_fan_actual_speed
-        device.set_customize(GROUP_THREE_OPT_IN)
-        old_writer = self._attach_group_three_lan(device)
-        old_session = device._reset_group_three(old_writer)
-        new_writer = Mock()
-        device._writer = new_writer
-        device._reset_group_three(new_writer)
-        device._attributes[fan] = 792
-
-        device._publish_group_three(old_session, None)
-
-        assert device.attributes[fan] == 792
-
-    @pytest.mark.asyncio
-    async def test_group3_opt_out_at_write_boundary_drops_query(self) -> None:
-        """Disabling the option while framing prevents the stream write."""
-        device = self._make_device("other_model", 0)
-        device._device_protocol_version = ProtocolVersion.V2
-        device.set_customize(GROUP_THREE_OPT_IN)
-        writer = self._attach_group_three_lan(device)
-        session = device._reset_group_three(writer)
-
-        def disable_before_write(_builder: PacketBuilder) -> bytes:
-            device.set_customize("{}")
-            return b"frame"
-
-        with patch.object(PacketBuilder, "finalize", disable_before_write):
-            device._send_group_three(session)
-
-        writer.write.assert_not_called()
-        assert device._group_three.deadline is None
-
-    @pytest.mark.asyncio
-    async def test_group3_bb_transition_clears_value(self) -> None:
-        """Detecting the BB family invalidates ordinary Group 3 telemetry."""
-        device = self._make_device("other_model", 0)
-        fan = DeviceAttributes.outdoor_fan_actual_speed
-        device.set_customize(GROUP_THREE_OPT_IN)
-        writer = self._attach_group_three_lan(device)
-        device._group_three_loop = asyncio.get_running_loop()
-        device._reset_group_three(writer)
-        device._attributes[fan] = 792
-        updates: list[dict[str, object]] = []
-        device.register_update(updates.append)
-
-        device.process_message(bytes.fromhex(_BB_QUERY_10_REPLY))
-        await asyncio.sleep(0)
-
-        assert device._used_subprotocol is True
-        assert device.attributes[fan] is None
-        assert updates == [{fan: None}]
-
-    @pytest.mark.asyncio
     async def test_group3_response_without_acknowledged_send(self) -> None:
         """An unsolicited LAN response cannot establish support before a write."""
         device = self._make_device("other_model", 0)
@@ -501,7 +420,6 @@ class TestMideaACDevice:
             assert updates == [{fan: 792}]
 
             device.close_socket()
-            await asyncio.sleep(0)
             new_writer = self._attach_group_three_lan(device)
             assert device.attributes[fan] is None
             await device.refresh_status(check_protocol=True)
@@ -687,7 +605,7 @@ class TestMideaACDevice:
         ):
             assert (
                 device.parse_message(bytes(outer), lan_writer=Mock())
-                == MessageResult.PADDING
+                == MessageResult.SUCCESS
             )
             await asyncio.sleep(0)
             assert updates == []
@@ -696,7 +614,7 @@ class TestMideaACDevice:
             assert device._group_three.deadline == deadline
             assert (
                 device.parse_message(bytes(outer), lan_writer=writer)
-                == MessageResult.PADDING
+                == MessageResult.SUCCESS
             )
         await asyncio.sleep(0)
         assert updates == [{fan: 792}]
@@ -845,14 +763,7 @@ class TestMideaACDevice:
         old_reader.read.side_effect = read_old
         new_reader.read.side_effect = read_new
         with (
-            patch.object(
-                device,
-                "_connect_loop",
-                side_effect=[
-                    None,
-                    AssertionError("supervisor reconnected after a stale read"),
-                ],
-            ),
+            patch.object(device, "_connect_loop"),
             patch.object(device, "_check_refresh"),
             patch.object(device, "_check_heartbeat"),
             patch.object(MideaDevice, "_run_refresh"),

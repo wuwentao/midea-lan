@@ -554,12 +554,9 @@ class MideaDevice:
                 # A new stream must not inherit a partial frame parsed while
                 # teardown of the previous stream was in progress.
                 self._buffer = b""
-                previous_writer = self._writer
                 self._reader = reader
                 self._writer = writer
                 self._stream_loop = stream_loop
-                if previous_writer is not writer:
-                    self._on_stream_connected(writer)
             _LOGGER.debug("[%s] Connected", self._device_id)
             if self._tls_enabled:
                 await self.authenticate_tls()
@@ -802,45 +799,19 @@ class MideaDevice:
         data: bytes,
         query: bool = False,
         on_sent: Callable[[], None] | None = None,
-        write_guard: Callable[[], bool] | None = None,
     ) -> None:
         """Send message."""
         if self._tls_enabled:
             if on_sent is None:
-                if write_guard is None:
-                    self.send_message_tls(data, query=query)
-                else:
-                    self.send_message_tls(data, query=query, write_guard=write_guard)
-            elif write_guard is None:
-                self.send_message_tls(data, query=query, on_sent=on_sent)
+                self.send_message_tls(data, query=query)
             else:
-                self.send_message_tls(
-                    data,
-                    query=query,
-                    on_sent=on_sent,
-                    write_guard=write_guard,
-                )
+                self.send_message_tls(data, query=query, on_sent=on_sent)
         elif self._device_protocol_version == ProtocolVersion.V3:
             if on_sent is None:
-                if write_guard is None:
-                    self.send_message_v3(
-                        data,
-                        msg_type=MSGTYPE_ENCRYPTED_REQUEST,
-                        query=query,
-                    )
-                else:
-                    self.send_message_v3(
-                        data,
-                        msg_type=MSGTYPE_ENCRYPTED_REQUEST,
-                        query=query,
-                        write_guard=write_guard,
-                    )
-            elif write_guard is None:
                 self.send_message_v3(
                     data,
                     msg_type=MSGTYPE_ENCRYPTED_REQUEST,
                     query=query,
-                    on_sent=on_sent,
                 )
             else:
                 self.send_message_v3(
@@ -848,29 +819,17 @@ class MideaDevice:
                     msg_type=MSGTYPE_ENCRYPTED_REQUEST,
                     query=query,
                     on_sent=on_sent,
-                    write_guard=write_guard,
                 )
         elif on_sent is None:
-            if write_guard is None:
-                self.send_message_v2(data, query=query)
-            else:
-                self.send_message_v2(data, query=query, write_guard=write_guard)
-        elif write_guard is None:
-            self.send_message_v2(data, query=query, on_sent=on_sent)
+            self.send_message_v2(data, query=query)
         else:
-            self.send_message_v2(
-                data,
-                query=query,
-                on_sent=on_sent,
-                write_guard=write_guard,
-            )
+            self.send_message_v2(data, query=query, on_sent=on_sent)
 
     def send_message_tls(
         self,
         data: bytes,
         query: bool = False,
         on_sent: Callable[[], None] | None = None,
-        write_guard: Callable[[], bool] | None = None,
     ) -> None:
         """Wrap a plaintext appliance frame as an AES-128-CCM MSWifiDatagram."""
         _ = query
@@ -905,22 +864,18 @@ class MideaDevice:
                 codec,
                 data,
                 on_sent,
-                write_guard,
             )
             return
-        with self._stream_state_lock:
-            if writer is not self._writer or (write_guard and not write_guard()):
-                return
-            writer.write(codec.encode(data, MSG_TYPE_DATA_TRANSMIT))
-            if on_sent is not None:
-                on_sent()
+        frame = codec.encode(data, MSG_TYPE_DATA_TRANSMIT)
+        writer.write(frame)
+        if on_sent is not None:
+            on_sent()
 
     def send_message_v2(
         self,
         data: bytes,
         query: bool = False,
         on_sent: Callable[[], None] | None = None,
-        write_guard: Callable[[], bool] | None = None,
     ) -> None:
         """Send message V2.
 
@@ -948,15 +903,11 @@ class MideaDevice:
                 writer,
                 lambda: data,
                 on_sent,
-                write_guard,
             )
             return
-        with self._stream_state_lock:
-            if writer is not self._writer or (write_guard and not write_guard()):
-                return
-            writer.write(data)
-            if on_sent is not None:
-                on_sent()
+        writer.write(data)
+        if on_sent is not None:
+            on_sent()
 
     def send_message_v3(
         self,
@@ -964,7 +915,6 @@ class MideaDevice:
         msg_type: int = MSGTYPE_ENCRYPTED_REQUEST,
         query: bool = False,
         on_sent: Callable[[], None] | None = None,
-        write_guard: Callable[[], bool] | None = None,
     ) -> None:
         """Send message V3."""
         _ = query
@@ -977,15 +927,11 @@ class MideaDevice:
                 writer,
                 lambda: self._security.encode_8370(data, msg_type),
                 on_sent,
-                write_guard,
             )
             return
-        with self._stream_state_lock:
-            if writer is not self._writer or (write_guard and not write_guard()):
-                return
-            writer.write(self._security.encode_8370(data, msg_type))
-            if on_sent is not None:
-                on_sent()
+        writer.write(self._security.encode_8370(data, msg_type))
+        if on_sent is not None:
+            on_sent()
 
     def _require_stream_connection(
         self,
@@ -1010,7 +956,6 @@ class MideaDevice:
         expected_codec: MSDatagram,
         data: bytes,
         on_sent: Callable[[], None] | None,
-        write_guard: Callable[[], bool] | None = None,
     ) -> None:
         """Encode and write one TLS frame if its connection is still active."""
         if self._tls_codec is not expected_codec:
@@ -1023,7 +968,6 @@ class MideaDevice:
             expected_writer,
             lambda: expected_codec.encode(data, MSG_TYPE_DATA_TRANSMIT),
             on_sent,
-            write_guard,
         )
 
     def _run_scheduled_send(
@@ -1031,22 +975,18 @@ class MideaDevice:
         expected_writer: asyncio.StreamWriter,
         build_frame: Callable[[], bytes],
         on_sent: Callable[[], None] | None = None,
-        write_guard: Callable[[], bool] | None = None,
     ) -> None:
         """Build and write a frame on the stream loop for the active connection."""
+        if self._writer is not expected_writer:
+            _LOGGER.debug(
+                "[%s] Dropping send from a stale connection",
+                self._device_id,
+            )
+            return
         try:
-            with self._stream_state_lock:
-                if self._writer is not expected_writer or (
-                    write_guard is not None and not write_guard()
-                ):
-                    _LOGGER.debug(
-                        "[%s] Dropping send from a stale connection",
-                        self._device_id,
-                    )
-                    return
-                expected_writer.write(build_frame())
-                if on_sent is not None:
-                    on_sent()
+            expected_writer.write(build_frame())
+            if on_sent is not None:
+                on_sent()
         except (MideaLanError, OSError, RuntimeError, ValueError):
             # A fire-and-forget executor send cannot return an exception to its
             # caller. The callback is synchronous on the stream loop, so the
@@ -1141,7 +1081,6 @@ class MideaDevice:
         data: bytearray,
         query: bool = False,
         on_sent: Callable[[], None] | None = None,
-        write_guard: Callable[[], bool] | None = None,
     ) -> None:
         """Send a serialized appliance frame using only the LAN transport."""
         if self._tls_enabled:
@@ -1149,39 +1088,15 @@ class MideaDevice:
             # does not use the ``5a5a0111`` V1 transport envelope (that wrapper
             # would be an unrecognized inner payload the device drops silently).
             if on_sent is None:
-                if write_guard is None:
-                    self.send_message_tls(bytes(data), query=query)
-                else:
-                    self.send_message_tls(
-                        bytes(data),
-                        query=query,
-                        write_guard=write_guard,
-                    )
-            elif write_guard is None:
-                self.send_message_tls(bytes(data), query=query, on_sent=on_sent)
+                self.send_message_tls(bytes(data), query=query)
             else:
-                self.send_message_tls(
-                    bytes(data),
-                    query=query,
-                    on_sent=on_sent,
-                    write_guard=write_guard,
-                )
+                self.send_message_tls(bytes(data), query=query, on_sent=on_sent)
             return
         msg = PacketBuilder(self._device_id, data).finalize()
         if on_sent is None:
-            if write_guard is None:
-                self.send_message(msg, query=query)
-            else:
-                self.send_message(msg, query=query, write_guard=write_guard)
-        elif write_guard is None:
-            self.send_message(msg, query=query, on_sent=on_sent)
+            self.send_message(msg, query=query)
         else:
-            self.send_message(
-                msg,
-                query=query,
-                on_sent=on_sent,
-                write_guard=write_guard,
-            )
+            self.send_message(msg, query=query, on_sent=on_sent)
 
     async def _run_cloud_send_and_dispatch(
         self,
@@ -1803,7 +1718,7 @@ class MideaDevice:
         if self._tls_codec is None:
             raise SocketException
         self._buffer += msg
-        query_reply = False
+        dispatched = False
         while len(self._buffer) >= TLS_MIN_FRAME_LENGTH:
             if self._buffer[0:2] != FRAME_MAGIC:
                 _LOGGER.warning(
@@ -1838,26 +1753,21 @@ class MideaDevice:
                 # A heartbeat reply carries no appliance payload, but it proves
                 # the device is alive; count it so run() resets its timeout
                 # counter instead of eventually reconnecting an idle device.
-                query_reply = True
+                dispatched = True
                 continue
             if parsed.msg_type not in TLS_DATA_TRANSMIT_TYPES or not parsed.body:
                 # Handshake replies carry no appliance payload.
                 continue
             try:
                 self._dispatch_decoded_message(parsed.body, lan_writer=lan_writer)
-                query_reply = query_reply or self._is_query_reply_message(parsed.body)
+                dispatched = True
             except Exception:
                 _LOGGER.exception(
                     "[%s] Error in process TLS message %s",
                     self._device_id,
                     parsed.body.hex(),
                 )
-        return MessageResult.SUCCESS if query_reply else MessageResult.PADDING
-
-    def _is_query_reply_message(self, decrypted: bytes) -> bool:
-        """Return whether a decoded appliance frame answers an ordinary query."""
-        _ = decrypted
-        return True
+        return MessageResult.SUCCESS if dispatched else MessageResult.PADDING
 
     def parse_message(
         self,
@@ -1874,7 +1784,6 @@ class MideaDevice:
             messages, self._buffer = self.fetch_v2_message(self._buffer + msg)
         if len(messages) == 0:
             return MessageResult.PADDING
-        query_reply = False
         for message in messages:
             if message == b"ERROR":
                 return MessageResult.ERROR
@@ -1886,9 +1795,6 @@ class MideaDevice:
                 cryptographic = bytes(message[40:-16])
                 if payload_len % 16 == 0:
                     decrypted: bytearray = self._security.aes_decrypt(cryptographic)
-                    query_reply = query_reply or self._is_query_reply_message(
-                        bytes(decrypted),
-                    )
                     try:
                         cont = True
                         if self._appliance_query:
@@ -1961,7 +1867,7 @@ class MideaDevice:
                     payload_len,
                     len(message),
                 )
-        return MessageResult.SUCCESS if query_reply else MessageResult.PADDING
+        return MessageResult.SUCCESS
 
     def build_query(self) -> list:
         """Build query."""
@@ -2041,9 +1947,6 @@ class MideaDevice:
         results. Subclasses that override build_init_query() reset their arming
         flags here. The base class has no init queries, so this is a no-op.
         """
-
-    def _on_stream_connected(self, writer: asyncio.StreamWriter) -> None:
-        """Reset device-specific state when a different stream is installed."""
 
     def process_message(self, msg: bytes) -> dict[str, Any]:
         """Process message."""
@@ -2605,9 +2508,8 @@ class MideaDevice:
     def attributes(self) -> dict[str, Any]:
         """Attributes."""
         ret = {}
-        with self._stream_state_lock:
-            for status in self._attributes:
-                ret[str(status)] = self._attributes[status]
+        for status in self._attributes:
+            ret[str(status)] = self._attributes[status]
         return ret
 
     @property

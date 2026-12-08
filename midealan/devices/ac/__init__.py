@@ -1,17 +1,14 @@
 """Midea lan AC device."""
 
-import asyncio
 import json
 import logging
 import time
-from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, ClassVar, Unpack, cast
 
 from midealan.const import MAX_BYTE_VALUE, DeviceType
-from midealan.device import QUERY_TIMEOUT, MideaDevice, MideaDeviceInitKwargs
-from midealan.exceptions import SocketException
+from midealan.device import MideaDevice, MideaDeviceInitKwargs
 from midealan.message import (
     ListTypes,
     MessageRequest,
@@ -28,7 +25,6 @@ from .message import (
     CapabilityValue,
     GroupOneQuery,
     GroupSevenQuery,
-    GroupThreeQuery,
     GroupTwoQuery,
     GroupZeroQuery,
     HumidityQuery,
@@ -55,7 +51,6 @@ from .message import (
 
 _LOGGER = logging.getLogger(__name__)
 CAPABILITY_QUERY_RETRY_INTERVAL = 60.0
-GROUP_THREE_MISS_LIMIT = 3
 
 ACQuery = (
     SubProtocolQuery
@@ -189,7 +184,6 @@ class DeviceAttributes(StrEnum):
     compressor_cumulative_hours = "compressor_cumulative_hours"
     outdoor_fan_target_speed = "outdoor_fan_target_speed"
     compressor_current_runtime = "compressor_current_runtime"
-    outdoor_fan_actual_speed = "outdoor_fan_actual_speed"
     # group 7: real time compressor power
     compressor_power = "compressor_power"
 
@@ -272,25 +266,6 @@ TIMER_ATTRIBUTES = (
     DeviceAttributes.power_off_timer,
 )
 NEW_PROTOCOL_BODY_TYPES = (ListTypes.B0, ListTypes.B1, ListTypes.B5)
-
-
-@dataclass
-class _GroupThreeWrite:
-    """Hold an in-progress write and any response before it returns."""
-
-    deadline: float | None = None
-    reply: int | None = None
-
-
-@dataclass
-class _GroupThreeSession:
-    """Track only the optional diagnostic for one LAN session."""
-
-    writer: asyncio.StreamWriter | None = None
-    misses: int = 0
-    deadline: float | None = None
-    sent: bool = False
-    write: _GroupThreeWrite | None = None
 
 
 class MideaACDevice(MideaDevice):
@@ -517,8 +492,6 @@ class MideaACDevice(MideaDevice):
         # Once 0x7e-derived temperatures are seen, ignore stale C0 temperature
         # fields to avoid brief UI flicker caused by query ordering.
         self._prefer_new_protocol_temperature: bool = False
-        self._group_three = _GroupThreeSession()
-        self._group_three_loop: asyncio.AbstractEventLoop | None = None
         self.set_customize(customize)
 
     @property
@@ -693,165 +666,6 @@ class MideaACDevice(MideaDevice):
 
         return queries
 
-    async def _run_refresh(self, check_protocol: bool = False) -> None:
-        """Poll opted-in fan telemetry outside the checked protocol pass."""
-        await super()._run_refresh(check_protocol)
-        if check_protocol or (writer := self._group_three_lan_writer()) is None:
-            return
-
-        with self._stream_state_lock:
-            if writer is not self._writer:
-                return
-            session = self._group_three
-            if session.writer is not writer:
-                self._group_three_loop = self._stream_loop
-                session = self._reset_group_three(writer)
-            if session.misses >= GROUP_THREE_MISS_LIMIT:
-                return
-            if session.deadline is not None:
-                if time.monotonic() < session.deadline:
-                    return
-                session.deadline = None
-                session.misses += 1
-            paused = session.misses == GROUP_THREE_MISS_LIMIT
-            if paused:
-                self._attributes[DeviceAttributes.outdoor_fan_actual_speed] = None
-                self._queue_group_three_update(session, None)
-                return
-
-        await asyncio.sleep(self.periodic_query_delay())
-        if self._group_three is session and self._group_three_lan_writer() is writer:
-            self._send_group_three(session)
-
-    def _reset_group_three(
-        self,
-        writer: asyncio.StreamWriter | None = None,
-    ) -> _GroupThreeSession:
-        """Replace the session and clear its value under the stream state lock."""
-        self._group_three = _GroupThreeSession(writer)
-        fan = DeviceAttributes.outdoor_fan_actual_speed
-        if fan in self._attributes:
-            if self._attributes[fan] is not None:
-                self._queue_group_three_update(self._group_three, None)
-            self._attributes[fan] = None
-        return self._group_three
-
-    def _queue_group_three_update(
-        self,
-        session: _GroupThreeSession,
-        value: int | None,
-    ) -> None:
-        """Enqueue updates under the state lock, dispatch them on one loop."""
-        loop = self._group_three_loop
-        if loop is not None:
-            # A device may close while an executor thread changes Customize.
-            with suppress(RuntimeError):
-                loop.call_soon_threadsafe(self._publish_group_three, session, value)
-
-    def _publish_group_three(
-        self,
-        session: _GroupThreeSession,
-        value: int | None,
-    ) -> None:
-        """Drop stale readings and invoke callbacks outside the stream lock."""
-        if value is not None:
-            with self._stream_state_lock:
-                if (
-                    session is not self._group_three
-                    or session.writer is not self._writer
-                    or session.misses >= GROUP_THREE_MISS_LIMIT
-                ):
-                    return
-        # Invalidations share the same queue. Even if one is enqueued just
-        # after the check above, it cannot publish ahead of this callback.
-        self.update_all({DeviceAttributes.outdoor_fan_actual_speed: value})
-
-    def _send_group_three(self, session: _GroupThreeSession) -> None:
-        """Arm a deadline only for an acknowledged write on the same stream."""
-        attempt = _GroupThreeWrite()
-        with self._stream_state_lock:
-            if session is not self._group_three or session.writer is not self._writer:
-                return
-            session.write = attempt
-
-        def on_sent() -> None:
-            attempt.deadline = time.monotonic() + QUERY_TIMEOUT
-
-        query = GroupThreeQuery(self._message_protocol_version)
-        completed = False
-        try:
-            self._send_lan(query.serialize(), query=True, on_sent=on_sent)
-            completed = True
-        except (SocketException, OSError):
-            # A transport error is not evidence that the appliance is silent.
-            pass
-        finally:
-            with self._stream_state_lock:
-                session.write = None
-                if (
-                    completed
-                    and attempt.deadline is not None
-                    and session is self._group_three
-                    and session.writer is self._writer
-                ):
-                    session.sent = True
-                    session.deadline = attempt.deadline
-        if completed and attempt.deadline is not None and attempt.reply is not None:
-            self._record_group_three_response(
-                session.writer,
-                attempt.reply,
-                expected_session=session,
-            )
-
-    def _record_group_three_response(
-        self,
-        writer: asyncio.StreamWriter | None,
-        value: int,
-        *,
-        expected_session: _GroupThreeSession | None = None,
-    ) -> None:
-        """Accept only telemetry from the active, opted-in LAN session."""
-        fan = DeviceAttributes.outdoor_fan_actual_speed
-        with self._stream_state_lock:
-            session = self._group_three
-            if (
-                writer is None
-                or writer is not self._writer
-                or writer is not session.writer
-                or (expected_session is not None and session is not expected_session)
-                or fan not in self._attributes
-                or self.cloud_only
-                or self.toshiba_protocol
-                or self._used_subprotocol
-                or session.misses >= GROUP_THREE_MISS_LIMIT
-            ):
-                return
-            if session.write is not None:
-                session.write.reply = value
-                return
-            if not session.sent:
-                return
-            session.deadline = None
-            session.misses = 0
-            self._attributes[fan] = value
-            self._queue_group_three_update(session, value)
-
-    def _group_three_lan_writer(self) -> asyncio.StreamWriter | None:
-        """Return the active LAN writer when the diagnostic can be sent."""
-        writer = self._writer
-        if (
-            DeviceAttributes.outdoor_fan_actual_speed not in self._attributes
-            or self.cloud_only
-            or self.toshiba_protocol
-            or self._used_subprotocol
-            or self._reader is None
-            or writer is None
-            or self._stream_loop is not asyncio.get_running_loop()
-            or writer.is_closing()
-        ):
-            return None
-        return writer
-
     def _subprotocol_queries(self) -> list[MessageRequest]:
         """Build the independent BB subprotocol status queries."""
         return [
@@ -933,8 +747,6 @@ class MideaACDevice(MideaDevice):
         second frame again. Accumulated _capabilities are left in place so the
         HA integration keeps the last known set until the re-probe overwrites it.
         """
-        with self._stream_state_lock:
-            self._reset_group_three()
         self._capability_query = True
         self._capability_addition_query = False
         self._support_capability = False
@@ -972,19 +784,9 @@ class MideaACDevice(MideaDevice):
             setattr(message, DeviceAttributes.outdoor_temperature, None)
 
     def process_message(self, msg: bytes) -> dict[str, Any]:
-        """Process a frame without LAN session provenance."""
-        return self._process_lan_message(msg, None)
-
-    def _process_lan_message(
-        self,
-        decrypted: bytes,
-        writer: asyncio.StreamWriter | None,
-    ) -> dict[str, Any]:
         """Route validated Toshiba frames before the regular AC decoder."""
-        status = self.process_toshiba_message(decrypted)
-        if status is not None:
-            return status
-        return self._process_midea_message(decrypted, lan_writer=writer)
+        status = self.process_toshiba_message(msg)
+        return self._process_midea_message(msg) if status is None else status
 
     def process_toshiba_frame(self, frame: ToshibaFrame) -> dict[str, Any] | None:
         """Decode Toshiba-specific status bodies verified against Lua."""
@@ -1002,8 +804,6 @@ class MideaACDevice(MideaDevice):
     def _process_midea_message(  # noqa: C901, PLR0915
         self,
         msg: bytes,
-        *,
-        lan_writer: asyncio.StreamWriter | None = None,
     ) -> dict[str, Any]:
         """Midea AC device process message."""
         message = MessageACResponse(
@@ -1011,12 +811,6 @@ class MideaACDevice(MideaDevice):
             power_analysis_method=self._power_analysis_method,
             new_protocol_temperature=self._uses_new_protocol_temperature,
         )
-        # Only the Group-3 decoder explicitly sets this field, even on failure.
-        if "outdoor_fan_actual_speed" in vars(message):
-            value = message.outdoor_fan_actual_speed
-            if value is not None:
-                self._record_group_three_response(lan_writer, value)
-            return {}
         self._fix_c0_temperature(message)
         _LOGGER.debug("[%s] Received: %s", self.device_id, message)
         new_status = {}
@@ -2018,7 +1812,6 @@ class MideaACDevice(MideaDevice):
             DeviceAttributes.compressor_cumulative_hours,
             DeviceAttributes.outdoor_fan_target_speed,
             DeviceAttributes.compressor_current_runtime,
-            DeviceAttributes.outdoor_fan_actual_speed,
             DeviceAttributes.compressor_power,
         ]:
             if attr == DeviceAttributes.prompt_tone:
@@ -2140,8 +1933,7 @@ class MideaACDevice(MideaDevice):
         self.build_send(message)
 
     def set_customize(self, customize: str) -> None:
-        """Apply AC device customization."""
-        group_three_enabled = False
+        """Midea AC device set custommize."""
         self._temperature_step = self._default_temperature_step
         self._power_analysis_method = self._default_power_analysis_method
         self._customize_min_temperature = None
@@ -2150,10 +1942,6 @@ class MideaACDevice(MideaDevice):
         if customize and len(customize) > 0:
             try:
                 params = json.loads(customize)
-                group_three_enabled = (
-                    isinstance(params, dict)
-                    and params.get("outdoor_fan_actual_speed_diagnostics") is True
-                )
                 if params and "temperature_step" in params:
                     self._temperature_step = params.get("temperature_step")
                 if params and "power_analysis_method" in params:
@@ -2208,16 +1996,6 @@ class MideaACDevice(MideaDevice):
                 _LOGGER.exception("[%s] Set customize error", self.device_id)
             self.update_all({"temperature_step": self._temperature_step})
             self.update_all(self._refresh_temperature_limits())
-        fan = DeviceAttributes.outdoor_fan_actual_speed
-        with self._stream_state_lock:
-            removed = fan in self._attributes and not group_three_enabled
-            if group_three_enabled and fan not in self._attributes:
-                self._attributes[fan] = None
-                self._reset_group_three()
-            elif removed:
-                self._attributes.pop(fan)
-                session = self._reset_group_three()
-                self._queue_group_three_update(session, None)
         # Publish the merged capabilities map so downstream consumers (e.g., Home
         # Assistant) are notified whenever customize overrides change it.
         self.update_all({"capabilities": self.capabilities})

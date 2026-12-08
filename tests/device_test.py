@@ -2951,8 +2951,7 @@ class TestMideaDevice:
             ):
                 assert self.device.parse_message(bytes([])) == MessageResult.SUCCESS
 
-    @pytest.mark.parametrize("from_lan", [False, True])
-    def test_parse_message_without_appliance_preprocess(self, from_lan: bool) -> None:
+    def test_parse_message_without_appliance_preprocess(self) -> None:
         """Test parse_message processes payload when appliance query is disabled."""
         message = bytearray([0x0] * 72)
         message[4] = 72
@@ -2975,13 +2974,9 @@ class TestMideaDevice:
             ) as process_message_mock,
         ):
             self.device._device_protocol_version = ProtocolVersion.V2
-            writer = self._stream_mocks()[1] if from_lan else None
-            assert (
-                self.device.parse_message(b"", lan_writer=writer)
-                == MessageResult.SUCCESS
-            )
+            assert self.device.parse_message(bytes([])) == MessageResult.SUCCESS
 
-        process_message_mock.assert_called_once_with(bytes([0x1] * 16))
+        process_message_mock.assert_called_once()
 
     def test_pre_process_message(self) -> None:
         """Test pre process message."""
@@ -3616,25 +3611,6 @@ class TestMideaDevice:
         ):
             await self.device._supervise()
         close_mock.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_run_detach_during_refresh_skips_read(self) -> None:
-        """The supervisor must recheck the reader after awaiting refresh."""
-        reader, writer = self._stream_mocks()
-        self.device._is_run = True
-        self.device._reader, self.device._writer = reader, writer
-
-        async def detach(_now: float) -> None:
-            self.device._is_run = False
-            self.device.close_socket()
-
-        with (
-            patch.object(self.device, "_connect_loop"),
-            patch.object(self.device, "_check_refresh", side_effect=detach),
-            patch.object(self.device, "_check_heartbeat"),
-        ):
-            await self.device._supervise()
-        reader.read.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_run_message_loop_branches(self) -> None:

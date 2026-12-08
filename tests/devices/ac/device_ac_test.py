@@ -399,6 +399,16 @@ class TestMideaACDevice:
         assert device.attributes[fan] is None
         assert updates == [{fan: None}]
 
+    def test_group3_bb_transition_retains_metadata(self) -> None:
+        """The first BB frame retains its optional SN8 and timer metadata."""
+        device = self._make_device("other_model", 0)
+
+        device.process_message(bytes.fromhex(_BB_QUERY_11_REPLY))
+
+        assert device._used_subprotocol is True
+        assert device._bb_sn8_flag is not None
+        assert device._bb_timer is not None
+
     @pytest.mark.asyncio
     async def test_group3_response_without_acknowledged_send(self) -> None:
         """An unsolicited LAN response cannot establish support before a write."""

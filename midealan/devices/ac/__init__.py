@@ -727,9 +727,8 @@ class MideaACDevice(MideaDevice):
 
     def _on_stream_connected(self, writer: asyncio.StreamWriter) -> None:
         """Clear diagnostic state before a replacement stream is exposed."""
-        if self._group_three.writer is not writer:
-            self._group_three_loop = self._stream_loop
-            self._reset_group_three(writer)
+        self._group_three_loop = self._stream_loop
+        self._reset_group_three(writer)
 
     def _reset_group_three(
         self,

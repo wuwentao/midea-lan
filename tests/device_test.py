@@ -595,6 +595,22 @@ class TestMideaDevice:
         refresh_mock.assert_not_called()
         assert self.device.available is False
 
+    @pytest.mark.asyncio
+    async def test_connect_preserves_state_for_same_writer(self) -> None:
+        """Reinstalling the identical endpoint does not trigger stream reset."""
+        reader, writer = self._stream_mocks()
+        self.device._reader = reader
+        self.device._writer = writer
+        self.device._device_protocol_version = ProtocolVersion.V2
+
+        with (
+            patch("asyncio.open_connection", AsyncMock(return_value=(reader, writer))),
+            patch.object(self.device, "_on_stream_connected") as connected,
+        ):
+            assert await self.device.connect() is True
+
+        connected.assert_not_called()
+
     def test_attributes_snapshot_uses_stream_state_lock(self) -> None:
         """Customize-safe snapshots wait for an in-progress state mutation."""
         started = threading.Event()
@@ -851,7 +867,13 @@ class TestMideaDevice:
 
     @pytest.mark.parametrize(
         ("transport", "with_callback"),
-        [("tls", False), ("tls", True), ("v3", False), ("v2", False)],
+        [
+            ("tls", False),
+            ("tls", True),
+            ("v3", False),
+            ("v3", True),
+            ("v2", False),
+        ],
     )
     def test_send_message_forwards_write_guard(
         self,

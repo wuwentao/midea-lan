@@ -177,6 +177,7 @@ XC1_OPERATING_TIME_MIN_LENGTH = 19
 # Group data query: the third payload byte selects the group, 0x40 | group number.
 XC1_GROUP_QUERY_BASE = 0x40
 XC1_GROUP_THREE_FAN_SPEED_INDEX = 10
+XC1_GROUP_THREE_MIN_BODY_LENGTH = XC1_GROUP_THREE_FAN_SPEED_INDEX + 1
 # Minimum body length required to parse each group data response.
 XC1_GROUP_ONE_MIN_LENGTH = 15
 XC1_GROUP_TWO_MIN_LENGTH = 9
@@ -2439,10 +2440,11 @@ class GroupBody(MessageBody):
         elif group_type == XC1_SUBBODY_TYPE_42:
             self._parse_group_two(body)
         elif group_type in (XC1_SUBBODY_TYPE_03, XC1_SUBBODY_TYPE_43):
+            if len(body) < XC1_GROUP_THREE_MIN_BODY_LENGTH:
+                return
             # Q11 plugin outDoorIFanSpeed maps Group 3 response byte 10 in 8 RPM units.
             self.outdoor_fan_actual_speed = (
-                self.read_byte(body, XC1_GROUP_THREE_FAN_SPEED_INDEX)
-                * XC1_FAN_SPEED_FACTOR
+                body[XC1_GROUP_THREE_FAN_SPEED_INDEX] * XC1_FAN_SPEED_FACTOR
             )
         elif group_type == XC1_SUBBODY_TYPE_47:
             self._parse_group_seven(body)

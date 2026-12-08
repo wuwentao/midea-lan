@@ -3119,14 +3119,14 @@ class TestMessageACResponse:
         assert response.outdoor_fan_actual_speed == 0
 
     def test_message_query_c1_group_three_short_body(self) -> None:
-        """Treat a truncated Group 3 body as a zero reading."""
+        """Ignore a Group 3 body without the fan-speed byte."""
         self.header[9] = 0x03
         body = bytearray(10)
         body[0] = 0xC1
         body[3] = 0x43
 
         response = MessageACResponse(self.header + body)
-        assert response.outdoor_fan_actual_speed == 0
+        assert not hasattr(response, "outdoor_fan_actual_speed")
 
     def test_message_query_c1_0x47(self) -> None:
         """Test Message parse query C1 0x47, compressor power group data."""

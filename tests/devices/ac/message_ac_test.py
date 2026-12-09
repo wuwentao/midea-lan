@@ -785,6 +785,14 @@ class TestCountdownTimers:
         body = StateSet(protocol_version=ProtocolVersion.V1).body
         assert body[3:7] == bytearray([0x66, 0x00, 0x00, 0x00])
 
+    @pytest.mark.parametrize("follow_me", [False, True])
+    def test_state_set_preserves_follow_me_flag(self, follow_me: bool) -> None:
+        """Encode C0 byte 8 bit 0x80 only when Follow Me is active."""
+        msg = StateSet(protocol_version=ProtocolVersion.V1)
+        msg.follow_me = follow_me
+
+        assert bool(msg.body[8] & 0x80) is follow_me
+
     def test_state_set_power_off_timer(self) -> None:
         """Test a 2 h power-off timer, as verified on hardware (E6 7F 88 FF)."""
         msg = StateSet(protocol_version=ProtocolVersion.V1)
@@ -1096,6 +1104,13 @@ class TestMessageSubProtocolSet:
         expected_body[31] = 0x40 | 0x04
         assert msg.body[:-2] == expected_body
 
+    def test_sub_protocol_set_preserves_follow_me_flag(self) -> None:
+        """Carry Follow Me in the BB basic-state byte 8 flag."""
+        msg = MessageSubProtocolSet(protocol_version=ProtocolVersion.V1)
+        msg.follow_me = True
+
+        assert msg.body[14] & 0x80
+
 
 class TestMessageSet:
     """Test Message General Set."""
@@ -1230,6 +1245,7 @@ class TestMessageACResponse:
         assert response.mode == 7
         assert hasattr(response, "fan_speed")
         assert response.fan_speed == 127
+
         assert hasattr(response, "swing_vertical")
         assert hasattr(response, "swing_horizontal")
         assert hasattr(response, "boost_mode")
@@ -2289,6 +2305,7 @@ class TestMessageACResponse:
         # smart_eye; smart_eye is decoded from the A0 body instead. See #1127.
         assert hasattr(response, "independent_ptc")
         assert response.independent_ptc is True
+        assert vars(response)["follow_me"] is False
         assert hasattr(response, "natural_wind")
         assert hasattr(response, "dry")
         assert hasattr(response, "eco_mode")
@@ -2344,6 +2361,22 @@ class TestMessageACResponse:
         response = MessageACResponse(self.header + byte8_only)
         assert hasattr(response, "independent_ptc")
         assert response.independent_ptc is True
+
+    @pytest.mark.parametrize(("flag", "expected"), [(0x00, False), (0x80, True)])
+    def test_message_query_c0_follow_me_reads_status_bit(
+        self,
+        flag: int,
+        expected: bool,
+    ) -> None:
+        """Decode IR Follow Me from C0 status byte 8 bit 0x80."""
+        self.header[9] = 0x03
+        body = bytearray(24)
+        body[0] = 0xC0
+        body[8] = flag
+
+        response = MessageACResponse(self.header + body)
+
+        assert vars(response)["follow_me"] is expected
 
     def test_message_query_c0_short_body(self) -> None:
         """Skip Message parse query C0 when the body is too short."""
@@ -3218,6 +3251,7 @@ class TestMessageACResponse:
         body[11] = 2  # Mode index for BB_AC_MODES
         body[12] = 0x3C  # Target temperature: ((60 - 30) / 2) = 15.0
         body[13] = 127  # Fan speed
+        body[14] = 0xB2  # Fixed BB byte 8 plus Follow Me flag 0x80.
         body[31] = 0b01000100  # Timer, eco_mode
 
         response = MessageACResponse(self.header + body)
@@ -3232,6 +3266,7 @@ class TestMessageACResponse:
         assert response.target_temperature == 15.0
         assert hasattr(response, "fan_speed")
         assert response.fan_speed == 127
+        assert vars(response)["follow_me"] is True
         assert hasattr(response, "timer")
         assert hasattr(response, "eco_mode")
 
@@ -3439,6 +3474,19 @@ class TestMessageACResponse:
         unknown[5] = ListTypes.X99
         unknown_body = SubProtocolBody(unknown)
         assert unknown_body.data == unknown
+
+    def test_short_subprotocol_body_skips_follow_me_field(self) -> None:
+        """Keep parsing basic BB fields when byte 8 is absent."""
+        body = bytearray(15)
+        body[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x20])
+        body[6] = 0x01
+        body[13] = 102
+        body[14] = 0x80  # Retained BB trailer, not a Follow Me payload byte.
+
+        parsed = SubProtocolBody(body)
+
+        assert parsed.power is True
+        assert not hasattr(parsed, "follow_me")
 
     def test_captured_bb_0x30_frequency_response(self) -> None:
         """Test a complete frequency response captured from model 23096633."""

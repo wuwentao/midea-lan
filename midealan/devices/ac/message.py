@@ -149,6 +149,8 @@ XBB_SN8_BYTE_FLAG = 0x31
 XC1_SUBBODY_TYPE_40 = 0x40
 XC1_SUBBODY_TYPE_41 = 0x41
 XC1_SUBBODY_TYPE_42 = 0x42
+XC1_SUBBODY_TYPE_03 = 0x03
+XC1_SUBBODY_TYPE_43 = 0x43
 XC1_SUBBODY_TYPE_44 = 0x44
 XC1_SUBBODY_TYPE_45 = 0x45
 XC1_SUBBODY_TYPE_47 = 0x47
@@ -174,6 +176,8 @@ XC1_OPERATING_TIME_MIN_LENGTH = 19
 
 # Group data query: the third payload byte selects the group, 0x40 | group number.
 XC1_GROUP_QUERY_BASE = 0x40
+XC1_GROUP_THREE_FAN_SPEED_INDEX = 10
+XC1_GROUP_THREE_MIN_BODY_LENGTH = XC1_GROUP_THREE_FAN_SPEED_INDEX + 1
 # Minimum body length required to parse each group data response.
 XC1_GROUP_ONE_MIN_LENGTH = 15
 XC1_GROUP_TWO_MIN_LENGTH = 9
@@ -767,6 +771,12 @@ class GroupTwoQuery(GroupDataQuery):
     """AC message indoor fan query(queryType == "group_data_two")."""
 
     _group = 2
+
+
+class GroupThreeQuery(GroupDataQuery):
+    """AC message outdoor fan query(queryType == "group_data_three")."""
+
+    _group = 3
 
 
 class PowerQuery(GroupDataQuery):
@@ -2429,6 +2439,13 @@ class GroupBody(MessageBody):
             self._parse_group_one(body)
         elif group_type == XC1_SUBBODY_TYPE_42:
             self._parse_group_two(body)
+        elif group_type in (XC1_SUBBODY_TYPE_03, XC1_SUBBODY_TYPE_43):
+            if len(body) < XC1_GROUP_THREE_MIN_BODY_LENGTH:
+                return
+            # Q11 plugin outDoorIFanSpeed maps Group 3 response byte 10 in 8 RPM units.
+            self.outdoor_fan_actual_speed = (
+                body[XC1_GROUP_THREE_FAN_SPEED_INDEX] * XC1_FAN_SPEED_FACTOR
+            )
         elif group_type == XC1_SUBBODY_TYPE_47:
             self._parse_group_seven(body)
         elif group_type == XC1_SUBBODY_TYPE_40:
@@ -2714,6 +2731,7 @@ class MessageACResponse(MessageResponse):
     compressor_cumulative_hours: int | None
     outdoor_fan_target_speed: int
     compressor_current_runtime: int
+    outdoor_fan_actual_speed: int
 
     def __init__(
         self,

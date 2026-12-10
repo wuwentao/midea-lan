@@ -52,6 +52,7 @@ from .message import (
 
 _LOGGER = logging.getLogger(__name__)
 CAPABILITY_QUERY_RETRY_INTERVAL = 60.0
+PENDING_MODE_STATE_TIMEOUT = 5.0
 
 ACQuery = (
     SubProtocolQuery
@@ -455,6 +456,7 @@ class MideaACDevice(MideaDevice):
         self._fresh_air_version: DeviceAttributes | None = None
         self._a5_power_seen = False
         self._pending_self_clean: tuple[bool, float] | None = None
+        self._pending_mode_state: dict[DeviceAttributes, tuple[bool | int, float]] = {}
         # Set once a B0/B1/B5 body reports the countdown timers.
         self._timers_in_new_protocol = False
         # Current iECO gear the device reports; echoed back when setting iECO.
@@ -913,6 +915,21 @@ class MideaACDevice(MideaDevice):
                 if is_stale_c0_timer and attr in TIMER_ATTRIBUTES:
                     continue
                 value = getattr(message, str(attr))
+                if attr in self._pending_mode_state:
+                    expected, set_at = self._pending_mode_state[attr]
+                    if value == expected:
+                        del self._pending_mode_state[attr]
+                    elif time.monotonic() - set_at < PENDING_MODE_STATE_TIMEOUT:
+                        _LOGGER.debug(
+                            "[%s] Ignoring stale %s status %s while awaiting %s",
+                            self.device_id,
+                            attr,
+                            value,
+                            expected,
+                        )
+                        continue
+                    else:
+                        del self._pending_mode_state[attr]
                 if attr == DeviceAttributes.fresh_air_power:
                     has_fresh_air = True
                 # wind_lr_angle
@@ -1824,6 +1841,8 @@ class MideaACDevice(MideaDevice):
             DeviceAttributes.outdoor_fan_actual_speed,
             DeviceAttributes.compressor_power,
         ]:
+            if attr == DeviceAttributes.power and not bool(value):
+                self._pending_mode_state.clear()
             if attr == DeviceAttributes.prompt_tone:
                 self._attributes[DeviceAttributes.prompt_tone] = value
                 self.update_all({DeviceAttributes.prompt_tone.value: value})
@@ -1904,6 +1923,11 @@ class MideaACDevice(MideaDevice):
                     # https://github.com/midea-lan/midea-local/issues/495
                     self._attributes[DeviceAttributes.power] = True
                     self._attributes[DeviceAttributes.mode] = value
+                    now = time.monotonic()
+                    self._pending_mode_state = {
+                        DeviceAttributes.power: (True, now),
+                        DeviceAttributes.mode: (int(value), now),
+                    }
         if message is not None:
             self.build_send(message)
             if attr == DeviceAttributes.follow_me:

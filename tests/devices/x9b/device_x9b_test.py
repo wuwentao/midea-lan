@@ -182,6 +182,35 @@ class TestMideaX9BDevice:
         assert message._status_v4 is True
         assert list(message.body)[3:5] == [0x02, 0x05]
 
+    def test_status_v4_time_write_preserves_other_components(self) -> None:
+        """A V4 single time-field write keeps the device's current h/m/s."""
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        device._attributes["hour_set"] = 1
+        device._attributes["second_set"] = 45
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute("minute_set", 30)
+        message = mock_send.call_args.args[0]
+        assert isinstance(message, MessageSetParam)
+        assert (message.hour_set, message.minute_set, message.second_set) == (
+            1,
+            30,
+            45,
+        )
+        assert list(message.body)[3:7] == [0x01, 1, 30, 45]  # full h/m/s preserved
+
+    def test_status_v4_time_write_without_known_siblings_fills_zero(self) -> None:
+        """Unknown sibling time components fall back to the encoder's 0x00."""
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute("minute_set", 30)
+        message = mock_send.call_args.args[0]
+        assert isinstance(message, MessageSetParam)
+        assert message.hour_set is None
+        assert message.second_set is None
+        assert list(message.body)[3:7] == [0x01, 0x00, 30, 0x00]
+
     def test_status_v4_set_commands_pass_through(self) -> None:
         """With the V4 gate removed, set and query frames reach the transport."""
         device = self._make_device(model="unlisted")

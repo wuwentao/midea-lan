@@ -17,6 +17,7 @@ from midealan.devices.x9b.message import (
     X9BProtocol,
     X9BStatusBody,
 )
+from midealan.exceptions import ValueOutOfRange
 from midealan.message import ListTypes, MessageType
 
 
@@ -461,6 +462,22 @@ class TestX9BSetCooking:
         assert body[12:14] == [0x00, 210]  # above override
         assert body[14:16] == [0x00, 160]  # underside override
         assert body[19] == 4  # people number
+
+    def test_v4_crisp_without_steam_quantity(self) -> None:
+        """Crisp mouthfeel still encodes (0x40) when no steam quantity is set."""
+        step = CookingStep()
+        step.mouthfeel = "crisp"
+        message = MessageSetCooking(ProtocolVersion.V3, status_v4=True)
+        message.steps = [step]
+        body = list(message.body)
+        assert body[18] == 0x40  # crisp bit 6 on a zero steam quantity
+
+    def test_v4_rejects_multi_step_recipe(self) -> None:
+        """A V4 multi-step recipe is rejected, not silently truncated to step one."""
+        message = MessageSetCooking(ProtocolVersion.V3, status_v4=True)
+        message.steps = [CookingStep(), CookingStep()]
+        with pytest.raises(ValueOutOfRange):
+            _ = message.body
 
 
 class TestX9BSetSystemTime:

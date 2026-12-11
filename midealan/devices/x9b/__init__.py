@@ -30,6 +30,7 @@ from .message import (
     BYTE_MIN,
     FIRE_POWER_MAP,
     PARAM_INT_ATTRIBUTES,
+    PARAM_TIME_ATTRIBUTES,
     PARAM_U16_ATTRIBUTES,
     SETTABLE_BYTE_MAX,
     STATE_INT_ATTRIBUTES,
@@ -338,8 +339,27 @@ class MideaX9BDevice(MideaDevice):
             # Byte parameters (steam_quantity, hour/minute/second_set) use
             # the 0xFF "leave unchanged" sentinel, so 0xFF is not settable.
             coerced = self._coerce_int(attr, value, BYTE_MIN, SETTABLE_BYTE_MAX)
+        if status_v4 and attr in PARAM_TIME_ATTRIBUTES:
+            self._seed_v4_sibling_time(message, attr)
         setattr(message, attr, coerced)
         return message
+
+    def _seed_v4_sibling_time(self, message: MessageSetParam, attr: str) -> None:
+        """Preserve the other time components on a V4 single-field time write.
+
+        The VALUE_VERSION=4 setControl time block is a full h/m/s set with no
+        leave-unchanged sentinel (absent fields encode 0x00), so writing one
+        time field alone would zero the others. Seed the sibling fields from the
+        device's current decoded time; the caller then overwrites ``attr``
+        itself. A sibling with no known value is left for the encoder's 0x00
+        fallback.
+        """
+        for sibling in PARAM_TIME_ATTRIBUTES:
+            if sibling == attr:
+                continue
+            current = self._attributes.get(DeviceAttributes(sibling))
+            if isinstance(current, int):
+                setattr(message, sibling, current)
 
     @staticmethod
     def _coerce_int(

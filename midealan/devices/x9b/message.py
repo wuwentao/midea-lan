@@ -32,6 +32,7 @@ from __future__ import annotations
 from enum import StrEnum
 
 from midealan.const import DeviceType
+from midealan.exceptions import ValueOutOfRange
 from midealan.message import (
     ListTypes,
     MessageRequest,
@@ -455,6 +456,10 @@ CAMERA_WORK_MODE_MAP: dict[int, str] = {
 CAMERA_WORK_MODE_REVERSE: dict[str, int] = {
     v: k for k, v in CAMERA_WORK_MODE_MAP.items()
 }
+# Sentinel emitted for an unrecognized VALUE_VERSION=4 work-mode name: a 16-bit
+# all-ones value the device rejects, rather than the Lua's raw-string
+# passthrough which would emit malformed bytes.
+WORK_MODE_UNKNOWN = 0xFFFF
 
 # Every attribute the status/system-time decoders can emit. The device class
 # builds its ``DeviceAttributes`` enum from this so the two never drift.
@@ -564,13 +569,15 @@ PARAM_U16_ATTRIBUTES = (
     "temperature_above",
     "temperature_underside",
 )
-# Numeric parameters encoded as a single byte (0..255).
-PARAM_BYTE_ATTRIBUTES = (
-    "steam_quantity",
+# Time components share one VALUE_VERSION=4 setControl block, so a single-field
+# write must preserve the others (see the device layer's V4 time seeding).
+PARAM_TIME_ATTRIBUTES = (
     "hour_set",
     "minute_set",
     "second_set",
 )
+# Numeric parameters encoded as a single byte (0..255).
+PARAM_BYTE_ATTRIBUTES = ("steam_quantity", *PARAM_TIME_ATTRIBUTES)
 PARAM_INT_ATTRIBUTES = PARAM_U16_ATTRIBUTES + PARAM_BYTE_ATTRIBUTES
 
 
@@ -789,8 +796,12 @@ class MessageSetParam(MessageX9BBase):
         ):
             # V1/V2 encode each omitted field with the 0xFF "leave unchanged"
             # sentinel so writing one field (e.g. minute_set) does not reset the
-            # others. VALUE_VERSION=4 setControl instead fills absent fields with
-            # 0x00 (700ZG249 Lua setControl time block), sending a full h/m/s set.
+            # others. VALUE_VERSION=4 setControl has no leave-unchanged sentinel:
+            # it sends a full h/m/s set (700ZG249 Lua setControl time block), so
+            # an absent field falls back to 0x00. The device layer seeds the
+            # sibling fields from current state on a single-field V4 write
+            # (_seed_v4_sibling_time), so this 0x00 fallback only applies when a
+            # component is genuinely unknown.
             time_fill = 0x00 if self._status_v4 else UNCHANGED
             params.append(
                 [
@@ -949,11 +960,11 @@ class CookingStep:
             flags |= COOK_FLAG_PREHEAT
         if self.probe_temperature is not None:
             flags |= COOK_FLAG_PROBE
-        # V4 uses the camera work-mode superset. An unknown name becomes 0xFFFF
-        # so the device rejects it, rather than the Lua's raw-string passthrough
-        # which would emit malformed bytes.
+        # V4 uses the camera work-mode superset. An unknown name becomes the
+        # WORK_MODE_UNKNOWN sentinel so the device rejects it, rather than the
+        # Lua's raw-string passthrough which would emit malformed bytes.
         mode_high, mode_low = _split_u16(
-            CAMERA_WORK_MODE_REVERSE.get(self.work_mode or "", 0xFFFF),
+            CAMERA_WORK_MODE_REVERSE.get(self.work_mode or "", WORK_MODE_UNKNOWN),
         )
         fire_power = (
             CAMERA_FIRE_POWER_REVERSE.get(self.fire_power, UNCHANGED)
@@ -969,12 +980,15 @@ class CookingStep:
             probe_high, probe_low = _split_u16(self.probe_temperature)
         else:
             probe_high, probe_low = 0x00, 0x00
-        if self.steam_quantity is None:
+        # The steam byte carries the steam quantity with the crisp mouthfeel in
+        # bit 6 (0x40), mirroring the decoder's _bit(steam, CAMERA_MOUTHFEEL_BIT)
+        # read. Emit the 0xFF leave-unchanged sentinel only when neither applies;
+        # crisp without a steam quantity still encodes (0x00 | 0x40 = 0x40), and
+        # a steam quantity without crisp keeps its plain value.
+        if self.steam_quantity is None and self.mouthfeel != VALUE_CRISP:
             steam = UNCHANGED
         else:
-            # The crisp mouthfeel sets bit 6 (0x40) on top of the steam quantity
-            # (mirrors the decoder's _bit(steam, CAMERA_MOUTHFEEL_BIT) read).
-            steam = self.steam_quantity
+            steam = self.steam_quantity if self.steam_quantity is not None else 0x00
             if self.mouthfeel == VALUE_CRISP:
                 steam |= 1 << CAMERA_MOUTHFEEL_BIT
         if self.weight is not None:
@@ -1036,8 +1050,8 @@ class MessageSetCooking(MessageX9BBase):
         """Initialize X9B cooking control.
 
         ``status_v4`` selects the VALUE_VERSION=4 single-step ``singleCooking``
-        body. Multi-step recipes are not yet encoded for V4; the first step is
-        sent as a single-step program.
+        body. Multi-step recipes are not yet supported on that layout and are
+        rejected (:class:`ValueOutOfRange`) rather than truncated to step one.
         """
         super().__init__(
             protocol_version=protocol_version,
@@ -1057,7 +1071,13 @@ class MessageSetCooking(MessageX9BBase):
         if self._status_v4:
             # VALUE_VERSION=4 singleCooking (700ZG249 Lua L514-623): a 27-byte
             # body of sub-command, 24-bit cloud-menu id, the single-step flag
-            # and the 22-byte step block. Only single-step starts are encoded.
+            # and the 22-byte step block. Only single-step starts are encoded;
+            # reject a multi-step recipe rather than silently sending step one.
+            if len(self.steps) > 1:
+                raise ValueOutOfRange(
+                    "[x9b] VALUE_VERSION=4 cooking supports a single step, "
+                    f"got {len(self.steps)}",
+                )
             step = self.steps[0] if self.steps else CookingStep()
             body = bytearray(
                 [SUBCMD_COOKING, menu_high, menu_mid, menu_low, SINGLE_STEP_FLAG],

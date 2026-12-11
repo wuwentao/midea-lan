@@ -21,7 +21,6 @@ from midealan.devices.x9b.message import (
     X9BProtocol,
 )
 from midealan.exceptions import SocketException, ValueOutOfRange, ValueWrongType
-from midealan.message import MessageType
 
 
 class TestMideaX9BDevice:
@@ -160,26 +159,109 @@ class TestMideaX9BDevice:
             status_v4_protocol=False,
         )
 
-    def test_status_v4_controls_are_read_only(self) -> None:
-        """Unverified VALUE_VERSION=4 controls are ignored until device testing."""
+    def test_status_v4_power_sends_short_state_frame(self) -> None:
+        """V4 power control now builds the 8-byte state frame (issue #307)."""
         device = self._make_device(model="unlisted")
         device._protocol_flags[X9BProtocol.STATUS_V4] = True
         with patch.object(device, "build_send") as mock_send:
             device.set_attribute("power", value=True)
-        mock_send.assert_not_called()
+        message = mock_send.call_args.args[0]
+        assert isinstance(message, MessageSetState)
+        assert message.power is True
+        assert message._status_v4 is True
+        assert list(message.body) == [0x02, 0x11, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
 
-    def test_status_v4_blocks_direct_set_commands(self) -> None:
-        """The outbound path also blocks V4 structured and custom set commands."""
+    def test_status_v4_param_uses_v4_encoding(self) -> None:
+        """A V4 numeric parameter threads the V4 flag into the param message."""
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute("fire_power", "fire_power_5")
+        message = mock_send.call_args.args[0]
+        assert isinstance(message, MessageSetParam)
+        assert message._status_v4 is True
+        assert list(message.body)[3:5] == [0x02, 0x05]
+
+    def test_status_v4_time_write_preserves_other_components(self) -> None:
+        """A V4 single time-field write keeps the device's current h/m/s."""
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        device._attributes["hour_set"] = 1
+        device._attributes["second_set"] = 45
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute("minute_set", 30)
+        message = mock_send.call_args.args[0]
+        assert isinstance(message, MessageSetParam)
+        assert (message.hour_set, message.minute_set, message.second_set) == (
+            1,
+            30,
+            45,
+        )
+        assert list(message.body)[3:7] == [0x01, 1, 30, 45]  # full h/m/s preserved
+
+    def test_status_v4_time_write_without_known_siblings_fills_zero(self) -> None:
+        """Unknown sibling time components fall back to the encoder's 0x00."""
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute("minute_set", 30)
+        message = mock_send.call_args.args[0]
+        assert isinstance(message, MessageSetParam)
+        assert message.hour_set is None
+        assert message.second_set is None
+        assert list(message.body)[3:7] == [0x01, 0x00, 30, 0x00]
+
+    def test_status_v4_set_commands_pass_through(self) -> None:
+        """With the V4 gate removed, set and query frames reach the transport."""
         device = self._make_device(model="unlisted")
         device._protocol_flags[X9BProtocol.STATUS_V4] = True
         with patch.object(device, "send_message") as mock_send:
-            device.build_send(MessageSetCooking(ProtocolVersion.V3))
-            mock_send.assert_not_called()
-            device.send_command(MessageType.set, bytearray([0x01]))
-            mock_send.assert_not_called()
-            device.build_send(MessageQuery(ProtocolVersion.V3), query=True)
+            device.build_send(MessageSetCooking(ProtocolVersion.V3, status_v4=True))
             mock_send.assert_called_once()
+            device.build_send(MessageQuery(ProtocolVersion.V3), query=True)
+            assert mock_send.call_count == 2
             assert mock_send.call_args.kwargs == {"query": True}
+
+    @pytest.mark.parametrize(
+        ("attr", "value"),
+        [
+            ("camera", True),
+            ("hot_wind", True),
+            ("screen_luminance", 5),
+            ("volume", 7),
+        ],
+    )
+    def test_status_v4_rejects_non_v4_state_attributes(
+        self,
+        attr: str,
+        value: bool | int,
+    ) -> None:
+        """Attributes absent from the V4 state frame are dropped, not mis-encoded."""
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute(attr, value)
+        mock_send.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("attr", "value"),
+        [
+            ("camera", True),
+            ("hot_wind", True),
+            ("screen_luminance", 5),
+            ("volume", 7),
+        ],
+    )
+    def test_non_v4_routes_those_state_attributes(
+        self,
+        attr: str,
+        value: bool | int,
+    ) -> None:
+        """Without the V4 layout the same attributes still build a state frame."""
+        with patch.object(self.device, "build_send") as mock_send:
+            self.device.set_attribute(attr, value)
+        message = mock_send.call_args.args[0]
+        assert isinstance(message, MessageSetState)
 
     def test_camera_ota_alone_does_not_block_standard_set(self) -> None:
         """An OTA extension response alone does not select the V4 write layout."""

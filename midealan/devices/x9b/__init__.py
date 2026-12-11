@@ -23,13 +23,14 @@ from midealan.device import (
     MideaDeviceInitKwargs,
 )
 from midealan.exceptions import ValueOutOfRange, ValueWrongType
-from midealan.message import MessageRequest, MessageType
+from midealan.message import MessageRequest
 
 from .message import (
     ALL_ATTRIBUTES,
     BYTE_MIN,
     FIRE_POWER_MAP,
     PARAM_INT_ATTRIBUTES,
+    PARAM_TIME_ATTRIBUTES,
     PARAM_U16_ATTRIBUTES,
     SETTABLE_BYTE_MAX,
     STATE_INT_ATTRIBUTES,
@@ -72,6 +73,18 @@ STATUS_V4_UNSUPPORTED_ATTRIBUTES = (
     DeviceAttributes("probe_mode"),
     DeviceAttributes("ramadan"),
     DeviceAttributes("hot_wind"),
+)
+
+# State attributes with no slot in the VALUE_VERSION=4 notWorkModeControl frame.
+# ``camera`` belongs to the excluded camera (aiControl) path; hot-wind, screen
+# brightness and volume simply do not exist in the shorter V4 state body, so a
+# write is rejected on that layout instead of being mis-encoded into an
+# unrelated byte.
+STATUS_V4_REJECTED_STATE_ATTRIBUTES = (
+    "camera",
+    "hot_wind",
+    "screen_luminance",
+    "volume",
 )
 
 
@@ -178,17 +191,7 @@ class MideaX9BDevice(MideaDevice):
         query: bool = False,
         on_sent: Callable[[], None] | None = None,
     ) -> None:
-        """Track probe replies and block unverified V4-layout controls."""
-        if (
-            self.supports_protocol(X9BProtocol.STATUS_V4)
-            and cmd.message_type == MessageType.set
-        ):
-            _LOGGER.warning(
-                "[%s] Ignoring unverified x9b VALUE_VERSION=4 command %s",
-                self.device_id,
-                cmd.__class__.__name__,
-            )
-            return
+        """Track probe replies before delegating to the base transport."""
         if query:
             self._last_response_protocol = None
             self._probe_response_protocols.clear()
@@ -253,13 +256,17 @@ class MideaX9BDevice(MideaDevice):
         parameter adjustments are exposed as plain ``set_attribute`` writes.
         Structured start-cooking recipes take multiple coordinated fields and
         are issued through :class:`~midealan.devices.x9b.message.MessageSetCooking`.
+
+        The VALUE_VERSION=4 layout is auto-detected from the status response
+        (:data:`X9BProtocol.STATUS_V4`) and threaded into the set encoders, so
+        the same calls build the shorter V4 frames. Attributes with no V4 slot
+        (``camera``, ``hot_wind``, ``screen_luminance``, ``volume``) are
+        rejected on that layout instead of being mis-encoded.
         """
-        if self.supports_protocol(X9BProtocol.STATUS_V4):
-            # The VALUE_VERSION=4 Lua defines controls, but issue #290 only
-            # contains query/heartbeat traffic. Keep this protocol read-only
-            # until hardware feedback verifies command offsets and semantics.
-            _LOGGER.warning(
-                "[%s] Ignoring unverified x9b VALUE_VERSION=4 control %s",
+        status_v4 = self.supports_protocol(X9BProtocol.STATUS_V4)
+        if status_v4 and attr in STATUS_V4_REJECTED_STATE_ATTRIBUTES:
+            _LOGGER.debug(
+                "[%s] x9b attribute %s has no VALUE_VERSION=4 control slot",
                 self.device_id,
                 attr,
             )
@@ -267,9 +274,10 @@ class MideaX9BDevice(MideaDevice):
         message: MessageSetState | MessageSetParam | None = self._build_state_message(
             attr,
             value,
+            status_v4=status_v4,
         )
         if message is None:
-            message = self._build_param_message(attr, value)
+            message = self._build_param_message(attr, value, status_v4=status_v4)
         if message is not None:
             self.build_send(message)
 
@@ -277,56 +285,81 @@ class MideaX9BDevice(MideaDevice):
         self,
         attr: str,
         value: bool | float | str,
+        *,
+        status_v4: bool = False,
     ) -> MessageSetState | None:
         """Build a state-control message for ``attr``, if it is one."""
+        if (
+            attr not in (ATTR_POWER, ATTR_WORK_STATUS, ATTR_DOOR)
+            and attr not in STATE_STR_ATTRIBUTES
+            and attr not in STATE_INT_ATTRIBUTES
+        ):
+            return None
+        message = MessageSetState(
+            self._message_protocol_version,
+            status_v4=status_v4,
+        )
         if attr == ATTR_POWER:
-            message = MessageSetState(self._message_protocol_version)
             message.power = bool(value)
-            return message
-        if attr == ATTR_WORK_STATUS:
-            message = MessageSetState(self._message_protocol_version)
+        elif attr == ATTR_WORK_STATUS:
             message.work_status = str(value)
-            return message
-        if attr == ATTR_DOOR:
-            message = MessageSetState(self._message_protocol_version)
+        elif attr == ATTR_DOOR:
             message.door = str(value)
-            return message
-        if attr in STATE_STR_ATTRIBUTES:
+        elif attr in STATE_STR_ATTRIBUTES:
             if not isinstance(value, bool):
                 raise ValueWrongType(f"[x9b] {attr} expects a bool")
-            message = MessageSetState(self._message_protocol_version)
             setattr(message, attr, value)
-            return message
-        if attr in STATE_INT_ATTRIBUTES:
+        else:
             # screen_luminance and volume are encoded as a single byte whose
             # 0xFF sentinel means "leave unchanged", so 0xFF is not settable.
             coerced = self._coerce_int(attr, value, BYTE_MIN, SETTABLE_BYTE_MAX)
-            message = MessageSetState(self._message_protocol_version)
             setattr(message, attr, coerced)
-            return message
-        return None
+        return message
 
     def _build_param_message(
         self,
         attr: str,
         value: bool | float | str,
+        *,
+        status_v4: bool = False,
     ) -> MessageSetParam | None:
         """Build a live-parameter message for ``attr``, if it is one."""
+        if attr != ATTR_FIRE_POWER and attr not in PARAM_INT_ATTRIBUTES:
+            return None
+        message = MessageSetParam(
+            self._message_protocol_version,
+            status_v4=status_v4,
+        )
         if attr == ATTR_FIRE_POWER:
-            message = MessageSetParam(self._message_protocol_version)
             message.fire_power = str(value)
             return message
-        if attr in PARAM_INT_ATTRIBUTES:
-            if attr in PARAM_U16_ATTRIBUTES:
-                coerced = self._coerce_int(attr, value, U16_MIN, U16_MAX)
-            else:
-                # Byte parameters (steam_quantity, hour/minute/second_set) use
-                # the 0xFF "leave unchanged" sentinel, so 0xFF is not settable.
-                coerced = self._coerce_int(attr, value, BYTE_MIN, SETTABLE_BYTE_MAX)
-            message = MessageSetParam(self._message_protocol_version)
-            setattr(message, attr, coerced)
-            return message
-        return None
+        if attr in PARAM_U16_ATTRIBUTES:
+            coerced = self._coerce_int(attr, value, U16_MIN, U16_MAX)
+        else:
+            # Byte parameters (steam_quantity, hour/minute/second_set) use
+            # the 0xFF "leave unchanged" sentinel, so 0xFF is not settable.
+            coerced = self._coerce_int(attr, value, BYTE_MIN, SETTABLE_BYTE_MAX)
+        if status_v4 and attr in PARAM_TIME_ATTRIBUTES:
+            self._seed_v4_sibling_time(message, attr)
+        setattr(message, attr, coerced)
+        return message
+
+    def _seed_v4_sibling_time(self, message: MessageSetParam, attr: str) -> None:
+        """Preserve the other time components on a V4 single-field time write.
+
+        The VALUE_VERSION=4 setControl time block is a full h/m/s set with no
+        leave-unchanged sentinel (absent fields encode 0x00), so writing one
+        time field alone would zero the others. Seed the sibling fields from the
+        device's current decoded time; the caller then overwrites ``attr``
+        itself. A sibling with no known value is left for the encoder's 0x00
+        fallback.
+        """
+        for sibling in PARAM_TIME_ATTRIBUTES:
+            if sibling == attr:
+                continue
+            current = self._attributes.get(DeviceAttributes(sibling))
+            if isinstance(current, int):
+                setattr(message, sibling, current)
 
     @staticmethod
     def _coerce_int(

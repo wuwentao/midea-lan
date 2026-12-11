@@ -17,6 +17,7 @@ from midealan.devices.x9b.message import (
     X9BProtocol,
     X9BStatusBody,
 )
+from midealan.exceptions import ValueOutOfRange
 from midealan.message import ListTypes, MessageType
 
 
@@ -193,6 +194,46 @@ class TestX9BSetState:
         unset = MessageSetState(ProtocolVersion.V3)
         assert list(unset.body)[5] == 0xFF
 
+    def test_v4_power_on_short_frame(self) -> None:
+        """VALUE_VERSION=4 power-on is an 8-byte notWorkModeControl frame."""
+        message = MessageSetState(ProtocolVersion.V3, status_v4=True)
+        message.power = True
+        assert list(message.body) == [0x02, 0x11, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+
+    def test_v4_power_off(self) -> None:
+        """VALUE_VERSION=4 power-off writes 0x01 in the status byte."""
+        message = MessageSetState(ProtocolVersion.V3, status_v4=True)
+        message.power = False
+        assert list(message.body)[:2] == [0x02, 0x01]
+
+    def test_v4_work_status_wins_over_power(self) -> None:
+        """A V4 work status takes priority over power in the status byte."""
+        message = MessageSetState(ProtocolVersion.V3, status_v4=True)
+        message.work_status = "work"
+        assert list(message.body)[:2] == [0x02, 0x03]
+
+    def test_v4_lock_light_and_door(self) -> None:
+        """V4 lock, oven light and door land at their 8-byte-frame offsets."""
+        message = MessageSetState(ProtocolVersion.V3, status_v4=True)
+        message.lock = True
+        message.furnace_light = False
+        message.door = "open"
+        body = list(message.body)
+        assert len(body) == 8
+        assert body[2] == 0x01  # lock on
+        assert body[3] == 0x00  # furnace light off
+        assert body[5] == 0x01  # door open
+
+    def test_v4_drops_non_v4_state_fields(self) -> None:
+        """Camera, screen, volume and hot-wind have no slot in the V4 frame."""
+        message = MessageSetState(ProtocolVersion.V3, status_v4=True)
+        message.camera = True
+        message.screen_luminance = 5
+        message.volume = 7
+        message.hot_wind = True
+        # Byte 4 (camera) and the trailing two bytes stay fixed 0xFF.
+        assert list(message.body) == [0x02, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+
 
 class TestX9BSetParam:
     """Test x9b live-parameter messages."""
@@ -247,6 +288,32 @@ class TestX9BSetParam:
         assert body[7:11] == [0x04, 0x00, 0x00, 80]  # probe
         assert body[11:17] == [0x05, 0x00, 0x00, 0x00, 0x00, 200]  # above
         assert body[17:23] == [0x05, 0x00, 0x00, 0x01, 0x00, 150]  # underside
+
+    def test_v4_time_fills_zero_for_absent_fields(self) -> None:
+        """V4 setControl fills absent clock fields with 0x00, not the sentinel."""
+        message = MessageSetParam(ProtocolVersion.V3, status_v4=True)
+        message.minute_set = 30
+        body = list(message.body)
+        assert body[:3] == [0x03, 0x01, 0x01]  # one param
+        assert body[3:7] == [0x01, 0x00, 30, 0x00]  # hour/second filled with 0x00
+
+    def test_v4_fire_power_level_name(self) -> None:
+        """V4 firePower16 resolves the camera fire_power_N level names."""
+        message = MessageSetParam(ProtocolVersion.V3, status_v4=True)
+        message.fire_power = "fire_power_5"
+        assert list(message.body)[3:5] == [0x02, 0x05]
+
+    def test_v4_fire_power_accepts_legacy_name(self) -> None:
+        """V4 firePower16 also accepts the legacy low/medium/high names."""
+        message = MessageSetParam(ProtocolVersion.V3, status_v4=True)
+        message.fire_power = "high_power"
+        assert list(message.body)[3:5] == [0x02, 0x0A]
+
+    def test_v4_temperature_matches_v2(self) -> None:
+        """V4 temperature params keep the big-endian two-byte encoding."""
+        message = MessageSetParam(ProtocolVersion.V3, status_v4=True)
+        message.temperature = 180
+        assert list(message.body)[3:7] == [0x03, 0x00, 0x00, 0xB4]
 
 
 class TestX9BSetCooking:
@@ -326,6 +393,91 @@ class TestX9BSetCooking:
         message.steps = [step]
         body = list(message.body)
         assert body[6:8] == [0xFF, 0xFF]
+
+    def test_v4_single_step_defaults(self) -> None:
+        """A V4 empty recipe produces a 27-byte single-step frame."""
+        message = MessageSetCooking(ProtocolVersion.V3, status_v4=True)
+        body = list(message.body)
+        assert len(body) == 27
+        assert body[0] == 0x01  # sub-command
+        assert body[4] == 0x11  # single-step flag
+        assert body[5] == 0x00  # no pre-heat / probe flags
+        assert body[6:8] == [0xFF, 0xFF]  # unset work mode
+        assert body[8:11] == [0xFF, 0xFF, 0xFF]  # unset work h/m/s
+        assert body[16:18] == [0x00, 0x00]  # probe pair defaults to zero
+        assert body[18] == 0xFF  # steam unset
+        assert body[25:27] == [0x00, 0x00]  # fixed tail
+
+    def test_v4_single_step_full(self) -> None:
+        """A fully described V4 step encodes each field at its offset."""
+        step = CookingStep()
+        step.pre_heat = True
+        step.work_mode = "hot_wind_tube_fan"
+        step.work_hour = 0
+        step.work_minute = 20
+        step.work_second = 0
+        step.fire_power = "fire_power_5"
+        step.temperature = 180
+        step.probe_temperature = 80
+        step.steam_quantity = 3
+        step.weight = 500
+        message = MessageSetCooking(ProtocolVersion.V3, status_v4=True)
+        message.cloudmenuid = 258
+        message.steps = [step]
+        body = list(message.body)
+        assert body[1:4] == [0x00, 0x01, 0x02]  # cloudmenuid 258
+        assert body[5] == 0x03  # pre_heat + probe present
+        assert body[6:8] == [0x54, 0x00]  # hot_wind_tube_fan
+        assert body[8:11] == [0x00, 20, 0x00]  # work h/m/s
+        assert body[11] == 0x05  # fire_power_5
+        assert body[12:14] == [0x00, 180]  # above / overall temperature
+        assert body[14:16] == [0xFF, 0xFF]  # underside unset
+        assert body[16:18] == [0x00, 80]  # probe temperature present
+        assert body[18] == 3  # steam quantity
+        assert body[19] == 50  # weight / 10
+
+    def test_v4_fixed_temperature_mode_and_crisp(self) -> None:
+        """A fixed-temperature mode overrides temperature; crisp sets steam bit 6."""
+        step = CookingStep()
+        step.work_mode = "pastry_steam"
+        step.steam_quantity = 4
+        step.mouthfeel = "crisp"
+        message = MessageSetCooking(ProtocolVersion.V3, status_v4=True)
+        message.steps = [step]
+        body = list(message.body)
+        assert body[6:8] == [0xA5, 0x01]  # pastry_steam work mode
+        assert body[12:14] == [0x00, 100]  # forced 100, caller temperature ignored
+        assert body[18] == 0x44  # steam 4 with the crisp bit 6 set
+
+    def test_v4_split_temperatures_and_people(self) -> None:
+        """V4 above/underside overrides and people_number encode correctly."""
+        step = CookingStep()
+        step.work_mode = "double_tube"
+        step.temperature_above = 210
+        step.temperature_underside = 160
+        step.people_number = 4
+        message = MessageSetCooking(ProtocolVersion.V3, status_v4=True)
+        message.steps = [step]
+        body = list(message.body)
+        assert body[12:14] == [0x00, 210]  # above override
+        assert body[14:16] == [0x00, 160]  # underside override
+        assert body[19] == 4  # people number
+
+    def test_v4_crisp_without_steam_quantity(self) -> None:
+        """Crisp mouthfeel still encodes (0x40) when no steam quantity is set."""
+        step = CookingStep()
+        step.mouthfeel = "crisp"
+        message = MessageSetCooking(ProtocolVersion.V3, status_v4=True)
+        message.steps = [step]
+        body = list(message.body)
+        assert body[18] == 0x40  # crisp bit 6 on a zero steam quantity
+
+    def test_v4_rejects_multi_step_recipe(self) -> None:
+        """A V4 multi-step recipe is rejected, not silently truncated to step one."""
+        message = MessageSetCooking(ProtocolVersion.V3, status_v4=True)
+        message.steps = [CookingStep(), CookingStep()]
+        with pytest.raises(ValueOutOfRange):
+            _ = message.body
 
 
 class TestX9BSetSystemTime:

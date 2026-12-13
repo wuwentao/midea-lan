@@ -198,7 +198,13 @@ XC1_FAN_SPEED_FACTOR = 8
 XC1_WATER_PUMP_MASK = 0x10
 
 BB_SINGLE_CONTROL_BODY_LENGTH = 96
-BB_SINGLE_CONTROL_CURSOR = 15
+# The vendor single_control checksum starts at C0, excluding the BB prefix.
+BB_SINGLE_CONTROL_PREFIX = bytes.fromhex("00 01 01 00 00 00 00 00 00 00 00 01")
+BB_SINGLE_CONTROL_HEADER_START = len(BB_SINGLE_CONTROL_PREFIX)
+BB_SINGLE_CONTROL_HEADER = bytes((ListTypes.C0, 0x02, 0x54))
+BB_SINGLE_CONTROL_CURSOR = BB_SINGLE_CONTROL_HEADER_START + len(
+    BB_SINGLE_CONTROL_HEADER,
+)
 BB_FRESH_AIR_INTAKE_SWITCH_MASK = 0x04
 BB_FRESH_AIR_EXHAUST_SWITCH_MASK = 0x08
 BB_FRESH_AIR_INTAKE_CONTROL_SPEED_INDEX = 55
@@ -1253,17 +1259,15 @@ class _SubProtocolSingleControlSet(MessageSubProtocol):
 
     def _control_body(self) -> bytearray:
         body = bytearray(BB_SINGLE_CONTROL_BODY_LENGTH)
-        body[1] = 0x01
-        body[2] = 0x01
-        body[11] = 0x01
-        body[12] = ListTypes.C0
-        body[13] = 0x02
-        body[14] = 0x54
+        body[:BB_SINGLE_CONTROL_HEADER_START] = BB_SINGLE_CONTROL_PREFIX
+        body[BB_SINGLE_CONTROL_HEADER_START:BB_SINGLE_CONTROL_CURSOR] = (
+            BB_SINGLE_CONTROL_HEADER
+        )
         return body
 
     @staticmethod
     def _with_checksum(body: bytearray) -> bytearray:
-        body[-1] = (-sum(body[12:-1])) & MAX_BYTE_VALUE
+        body[-1] = (-sum(body[BB_SINGLE_CONTROL_HEADER_START:-1])) & MAX_BYTE_VALUE
         return body
 
 

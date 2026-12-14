@@ -609,6 +609,158 @@ class TestMideaACDevice:
             assert temp_message.mode == 2
             assert temp_message.target_temperature == 21
 
+    def test_stale_mode_status_does_not_overwrite_pending_mode(self) -> None:
+        """Keep the requested mode when an older status arrives first."""
+        self.device._attributes[DeviceAttributes.power] = False
+        self.device._attributes[DeviceAttributes.mode] = 0
+        with (
+            patch.object(self.device, "build_send"),
+            patch(
+                "midealan.devices.ac.MessageACResponse",
+            ) as response,
+        ):
+            response.return_value.used_subprotocol = False
+            response.return_value.fresh_air_power = False
+            response.return_value.fresh_air_fan_speed = 0
+            response.return_value.power = False
+            response.return_value.mode = 0
+            self.device.set_attribute(DeviceAttributes.mode.value, 2)
+            self.device.process_message(b"")
+
+        assert self.device.attributes[DeviceAttributes.power] is True
+        assert self.device.attributes[DeviceAttributes.mode] == 2
+        with patch.object(self.device, "build_send") as build_send:
+            self.device.set_target_temperature(21, None)
+            message = build_send.call_args[0][0]
+        assert message.power is True
+        assert message.mode == 2
+        assert message.target_temperature == 21
+
+    @pytest.mark.parametrize(
+        (
+            "reported_power",
+            "reported_mode",
+            "elapsed",
+            "expected_power",
+            "expected_mode",
+        ),
+        [
+            (True, 2, 0.0, True, 2),
+            (False, 0, 6.0, False, 0),
+        ],
+    )
+    def test_pending_mode_status_confirmation_and_timeout(
+        self,
+        reported_power: bool,
+        reported_mode: int,
+        elapsed: float,
+        expected_power: bool,
+        expected_mode: int,
+    ) -> None:
+        """Confirm matching status or accept device state after timeout."""
+        self.device._attributes[DeviceAttributes.power] = False
+        self.device._attributes[DeviceAttributes.mode] = 0
+        with (
+            patch.object(self.device, "build_send"),
+            patch(
+                "midealan.devices.ac.MessageACResponse",
+            ) as response,
+        ):
+            response.return_value.used_subprotocol = False
+            response.return_value.fresh_air_power = False
+            response.return_value.fresh_air_fan_speed = 0
+            response.return_value.power = reported_power
+            response.return_value.mode = reported_mode
+            with patch(
+                "midealan.devices.ac.time.monotonic",
+                side_effect=[0.0, elapsed, elapsed],
+            ):
+                self.device.set_attribute(DeviceAttributes.mode.value, 2)
+                self.device.process_message(b"")
+
+        assert self.device.attributes[DeviceAttributes.power] is expected_power
+        assert self.device.attributes[DeviceAttributes.mode] == expected_mode
+
+    def test_explicit_power_off_cancels_pending_mode(self) -> None:
+        """A deliberate turn-off must override the pending mode intent."""
+        with patch.object(self.device, "build_send"):
+            self.device.set_attribute(DeviceAttributes.mode.value, 2)
+            assert self.device._pending_mode_state
+            self.device.set_attribute(DeviceAttributes.power.value, False)
+        assert not self.device._pending_mode_state
+
+    def test_explicit_temperature_mode_replaces_pending_mode(self) -> None:
+        """A temperature command with mode confirms its newer mode intent."""
+        with patch.object(self.device, "build_send"):
+            self.device.set_attribute(DeviceAttributes.mode.value, 2)
+            self.device.set_target_temperature(21, 4)
+
+        with (
+            patch.object(self.device, "build_send"),
+            patch(
+                "midealan.devices.ac.MessageACResponse",
+            ) as response,
+        ):
+            response.return_value.used_subprotocol = False
+            response.return_value.fresh_air_power = False
+            response.return_value.fresh_air_fan_speed = 0
+            response.return_value.power = True
+            response.return_value.mode = 4
+            self.device.process_message(b"")
+
+        assert self.device.attributes[DeviceAttributes.power] is True
+        assert self.device.attributes[DeviceAttributes.mode] == 4
+        assert not self.device._pending_mode_state
+
+    @pytest.mark.parametrize("setter", ["attribute", "temperature"])
+    def test_failed_mode_send_restores_pending_state(self, setter: str) -> None:
+        """A synchronous enqueue failure restores cache and older pending state."""
+        with patch.object(self.device, "build_send"):
+            self.device.set_attribute(DeviceAttributes.mode.value, 2)
+        previous_power = self.device.attributes[DeviceAttributes.power]
+        previous_mode = self.device.attributes[DeviceAttributes.mode]
+        previous_pending = self.device._pending_mode_state.copy()
+        with patch.object(self.device, "build_send", side_effect=RuntimeError):
+            if setter == "attribute":
+                with pytest.raises(RuntimeError):
+                    self.device.set_attribute(DeviceAttributes.mode.value, 4)
+            else:
+                with pytest.raises(RuntimeError):
+                    self.device.set_target_temperature(21, 4)
+
+        assert self.device.attributes[DeviceAttributes.power] is previous_power
+        assert self.device.attributes[DeviceAttributes.mode] == previous_mode
+        assert self.device._pending_mode_state == previous_pending
+
+    def test_failed_temperature_send_without_mode_reraises(self) -> None:
+        """A failed ordinary temperature write propagates without rollback."""
+        with (
+            patch.object(self.device, "build_send", side_effect=RuntimeError),
+            pytest.raises(RuntimeError),
+        ):
+            self.device.set_target_temperature(21, None)
+
+    def test_failed_older_mode_send_does_not_rollback_newer_mode(self) -> None:
+        """A late failure cannot restore an overlapping newer mode command."""
+        with patch.object(self.device, "build_send"):
+            self.device.set_attribute(DeviceAttributes.mode.value, 2)
+            previous = self.device._set_pending_mode_state(4)
+            self.device._set_pending_mode_state(6)
+            self.device._restore_pending_mode_state(previous)
+
+        assert self.device.attributes[DeviceAttributes.power] is True
+        assert self.device.attributes[DeviceAttributes.mode] == 6
+        assert self.device._pending_mode_state[DeviceAttributes.mode][0] == 6
+
+    def test_failed_power_off_restores_pending_mode_guard(self) -> None:
+        """A failed power-off does not discard a pending mode command."""
+        with patch.object(self.device, "build_send"):
+            self.device.set_attribute(DeviceAttributes.mode.value, 2)
+            previous = self.device._clear_pending_mode_state()
+            self.device._restore_pending_mode_state(previous)
+
+        assert self.device._pending_mode_state[DeviceAttributes.mode][0] == 2
+
     def test_customize_temperature_limits(self) -> None:
         """Test customize min/max temperature limits."""
         self.device.set_customize('{"min_temperature": 17, "max_temperature": 28}')

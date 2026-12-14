@@ -1238,11 +1238,11 @@ class MideaDevice:
     ) -> tuple[int, bool]:
         """Wait for a checked-pass probe reply, retrying once when it times out.
 
-        A single timeout is not proof that the protocol is unsupported before
-        the device has answered in this checked pass: a not-yet-ready device
-        can miss the first reply window (issue #658), so probe replies get one
-        more chance until the first successful reply proves the appliance is
-        ready. Only reply waits that time out count as proof. A retry *send*
+        A single timeout is not proof that the protocol is unsupported: a
+        device can miss one reply window while it is busy processing an earlier
+        query (issue #1312), even after another probe has succeeded. Give every
+        probe reply one more chance before recording the command as unsupported.
+        Only reply waits that time out count as proof. A retry *send*
         that times out is a transport failure and is deliberately left to
         propagate to connection recovery, exactly like the initial send, which
         sits outside the checked-pass try. The decoder buffer is dropped before
@@ -1255,7 +1255,7 @@ class MideaDevice:
         protocol family.
         """
         attempt = 1
-        max_attempts = 1 if self._probe_answered else QUERY_PROBE_RETRIES
+        max_attempts = QUERY_PROBE_RETRIES
         while True:
             try:
                 await self._await_query_reply()

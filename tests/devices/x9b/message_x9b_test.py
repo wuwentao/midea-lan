@@ -194,14 +194,22 @@ class TestX9BSetState:
         unset = MessageSetState(ProtocolVersion.V3)
         assert list(unset.body)[5] == 0xFF
 
-    def test_v4_power_on_short_frame(self) -> None:
-        """VALUE_VERSION=4 power-on is an 8-byte notWorkModeControl frame."""
+    def test_v4_power_on_raw_encoder_matches_lua(self) -> None:
+        """The raw encoder emits the Lua powerStatus16 byte in an 8-byte frame.
+
+        This is the faithful protocol contract; the device layer deliberately
+        does not use ``message.power`` on V4 (the firmware ignores 0x11/0x01) and
+        routes power through work_status instead -- see the device-level test.
+        """
         message = MessageSetState(ProtocolVersion.V3, status_v4=True)
         message.power = True
         assert list(message.body) == [0x02, 0x11, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
 
-    def test_v4_power_off(self) -> None:
-        """VALUE_VERSION=4 power-off writes 0x01 in the status byte."""
+    def test_v4_power_off_raw_encoder_matches_lua(self) -> None:
+        """The raw encoder writes 0x01 for power-off (Lua powerStatus16).
+
+        Not used by the device layer on V4 (see the on-case docstring).
+        """
         message = MessageSetState(ProtocolVersion.V3, status_v4=True)
         message.power = False
         assert list(message.body)[:2] == [0x02, 0x01]

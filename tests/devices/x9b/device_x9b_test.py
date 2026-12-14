@@ -159,17 +159,31 @@ class TestMideaX9BDevice:
             status_v4_protocol=False,
         )
 
-    def test_status_v4_power_sends_short_state_frame(self) -> None:
-        """V4 power control now builds the 8-byte state frame (issue #307)."""
+    def test_status_v4_power_maps_to_work_status(self) -> None:
+        """V4 power drives work_status (standby on / save_power off), issue #307.
+
+        The firmware ignores the dedicated power command (0x11/0x01 decode as
+        ota_updating/save_power in the V4 status map), so a V4 power write must
+        set the status byte through work_status instead of ``message.power``.
+        """
         device = self._make_device(model="unlisted")
         device._protocol_flags[X9BProtocol.STATUS_V4] = True
         with patch.object(device, "build_send") as mock_send:
             device.set_attribute("power", value=True)
         message = mock_send.call_args.args[0]
         assert isinstance(message, MessageSetState)
-        assert message.power is True
+        assert message.power is None  # not the ignored dedicated power command
+        assert message.work_status == "standby"
         assert message._status_v4 is True
-        assert list(message.body) == [0x02, 0x11, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+        # standby -> 0x02 in the status byte, not the ignored power 0x11
+        assert list(message.body) == [0x02, 0x02, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute("power", value=False)
+        message = mock_send.call_args.args[0]
+        assert isinstance(message, MessageSetState)
+        assert message.work_status == "save_power"
+        assert list(message.body)[:2] == [0x02, 0x01]  # save_power -> 0x01
 
     def test_status_v4_param_uses_v4_encoding(self) -> None:
         """A V4 numeric parameter threads the V4 flag into the param message."""

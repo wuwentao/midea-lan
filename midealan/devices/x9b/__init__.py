@@ -54,6 +54,16 @@ ATTR_WORK_STATUS = "work_status"
 ATTR_DOOR = "door"
 ATTR_FIRE_POWER = "fire_power"
 
+# VALUE_VERSION=4 has no working dedicated power command. The power sub-byte
+# values (0x11 "on" / 0x01 "off") are silently ignored by the firmware: in the
+# V4 work-status map they decode as ``ota_updating`` / ``save_power`` rather than
+# a power toggle, so the oven never answers a power frame (issue #307 capture).
+# The device's real on/off state is ``work_status``, so a V4 power write drives
+# that instead -- standby for on, save_power for off -- mirroring how the decoder
+# derives ``power`` from ``work_status``. Both values are WORK_STATUS_WRITE keys.
+V4_POWER_ON_WORK_STATUS = "standby"
+V4_POWER_OFF_WORK_STATUS = "save_power"
+
 # Build the StrEnum from the decoder's attribute list so the two stay in
 # lock-step, matching the pattern used by the 0x9C device.
 DeviceAttributes = StrEnum(  # type: ignore[misc]
@@ -261,7 +271,9 @@ class MideaX9BDevice(MideaDevice):
         (:data:`X9BProtocol.STATUS_V4`) and threaded into the set encoders, so
         the same calls build the shorter V4 frames. Attributes with no V4 slot
         (``camera``, ``hot_wind``, ``screen_luminance``, ``volume``) are
-        rejected on that layout instead of being mis-encoded.
+        rejected on that layout instead of being mis-encoded. On V4 a ``power``
+        write is routed through ``work_status`` (standby for on, save_power for
+        off) because the firmware ignores the dedicated power command (#307).
         """
         status_v4 = self.supports_protocol(X9BProtocol.STATUS_V4)
         if status_v4 and attr in STATUS_V4_REJECTED_STATE_ATTRIBUTES:
@@ -300,7 +312,14 @@ class MideaX9BDevice(MideaDevice):
             status_v4=status_v4,
         )
         if attr == ATTR_POWER:
-            message.power = bool(value)
+            if status_v4:
+                # V4 firmware ignores the dedicated power command, so drive the
+                # real on/off state machine (work_status) instead (issue #307).
+                message.work_status = (
+                    V4_POWER_ON_WORK_STATUS if bool(value) else V4_POWER_OFF_WORK_STATUS
+                )
+            else:
+                message.power = bool(value)
         elif attr == ATTR_WORK_STATUS:
             message.work_status = str(value)
         elif attr == ATTR_DOOR:

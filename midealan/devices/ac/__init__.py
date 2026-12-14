@@ -466,6 +466,7 @@ class MideaACDevice(MideaDevice):
         self._pending_self_clean: tuple[bool, float] | None = None
         self._pending_mode_state: dict[DeviceAttributes, tuple[bool | int, float]] = {}
         self._pending_mode_state_lock = RLock()
+        self._pending_mode_state_generation = 0
         # Set once a B0/B1/B5 body reports the countdown timers.
         self._timers_in_new_protocol = False
         # Current iECO gear the device reports; echoed back when setting iECO.
@@ -970,6 +971,8 @@ class MideaACDevice(MideaDevice):
                         )
                     else:
                         self._attributes[attr] = value
+                    if attr in {DeviceAttributes.power, DeviceAttributes.mode}:
+                        self._pending_mode_state_generation += 1
                     new_status[str(attr)] = self._attributes[attr]
         self._confirm_wired_follow_me(message)
         if has_fresh_air:
@@ -1794,13 +1797,14 @@ class MideaACDevice(MideaDevice):
     def _set_pending_mode_state(
         self,
         mode: int,
-    ) -> tuple[Any, Any, dict[DeviceAttributes, tuple[bool | int, float]]]:
+    ) -> tuple[Any, Any, dict[DeviceAttributes, tuple[bool | int, float]], int, int]:
         """Optimistically apply a mode and return state needed to roll it back."""
         with self._pending_mode_state_lock:
             previous = (
                 self._attributes[DeviceAttributes.power],
                 self._attributes[DeviceAttributes.mode],
                 self._pending_mode_state.copy(),
+                self._pending_mode_state_generation,
             )
             self._attributes[DeviceAttributes.power] = True
             self._attributes[DeviceAttributes.mode] = mode
@@ -1809,18 +1813,43 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.power: (True, now),
                 DeviceAttributes.mode: (mode, now),
             }
-            return previous
+            self._pending_mode_state_generation += 1
+            return (*previous, self._pending_mode_state_generation)
+
+    def _clear_pending_mode_state(
+        self,
+    ) -> tuple[Any, Any, dict[DeviceAttributes, tuple[bool | int, float]], int, int]:
+        """Clear pending mode state and return a guarded rollback snapshot."""
+        with self._pending_mode_state_lock:
+            previous = (
+                self._attributes[DeviceAttributes.power],
+                self._attributes[DeviceAttributes.mode],
+                self._pending_mode_state.copy(),
+                self._pending_mode_state_generation,
+            )
+            self._pending_mode_state.clear()
+            self._pending_mode_state_generation += 1
+            return (*previous, self._pending_mode_state_generation)
 
     def _restore_pending_mode_state(
         self,
-        previous: tuple[Any, Any, dict[DeviceAttributes, tuple[bool | int, float]]],
+        previous: tuple[
+            Any,
+            Any,
+            dict[DeviceAttributes, tuple[bool | int, float]],
+            int,
+            int,
+        ],
     ) -> None:
-        """Restore mode state when enqueueing the corresponding command fails."""
+        """Restore mode state after failure without clobbering a newer update."""
         with self._pending_mode_state_lock:
-            power, mode, pending = previous
+            power, mode, pending, previous_generation, transaction_generation = previous
+            if self._pending_mode_state_generation != transaction_generation:
+                return
             self._attributes[DeviceAttributes.power] = power
             self._attributes[DeviceAttributes.mode] = mode
             self._pending_mode_state = pending
+            self._pending_mode_state_generation = previous_generation + 1
 
     @staticmethod
     def _reset_exclusive_modes(
@@ -1902,6 +1931,8 @@ class MideaACDevice(MideaDevice):
                 Any,
                 Any,
                 dict[DeviceAttributes, tuple[bool | int, float]],
+                int,
+                int,
             ]
             | None
         ) = None
@@ -1941,8 +1972,7 @@ class MideaACDevice(MideaDevice):
             DeviceAttributes.compressor_power,
         ]:
             if attr == DeviceAttributes.power and not bool(value):
-                with self._pending_mode_state_lock:
-                    self._pending_mode_state.clear()
+                previous_mode_state = self._clear_pending_mode_state()
             if attr == DeviceAttributes.prompt_tone:
                 self._attributes[DeviceAttributes.prompt_tone] = value
                 self.update_all({DeviceAttributes.prompt_tone.value: value})
@@ -2059,6 +2089,8 @@ class MideaACDevice(MideaDevice):
                 Any,
                 Any,
                 dict[DeviceAttributes, tuple[bool | int, float]],
+                int,
+                int,
             ]
             | None
         ) = None

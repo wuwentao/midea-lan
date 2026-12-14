@@ -740,6 +740,27 @@ class TestMideaACDevice:
         ):
             self.device.set_target_temperature(21, None)
 
+    def test_failed_older_mode_send_does_not_rollback_newer_mode(self) -> None:
+        """A late failure cannot restore an overlapping newer mode command."""
+        with patch.object(self.device, "build_send"):
+            self.device.set_attribute(DeviceAttributes.mode.value, 2)
+            previous = self.device._set_pending_mode_state(4)
+            self.device._set_pending_mode_state(6)
+            self.device._restore_pending_mode_state(previous)
+
+        assert self.device.attributes[DeviceAttributes.power] is True
+        assert self.device.attributes[DeviceAttributes.mode] == 6
+        assert self.device._pending_mode_state[DeviceAttributes.mode][0] == 6
+
+    def test_failed_power_off_restores_pending_mode_guard(self) -> None:
+        """A failed power-off does not discard a pending mode command."""
+        with patch.object(self.device, "build_send"):
+            self.device.set_attribute(DeviceAttributes.mode.value, 2)
+            previous = self.device._clear_pending_mode_state()
+            self.device._restore_pending_mode_state(previous)
+
+        assert self.device._pending_mode_state[DeviceAttributes.mode][0] == 2
+
     def test_customize_temperature_limits(self) -> None:
         """Test customize min/max temperature limits."""
         self.device.set_customize('{"min_temperature": 17, "max_temperature": 28}')

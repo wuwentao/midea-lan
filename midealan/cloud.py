@@ -7,6 +7,7 @@ import re
 import time
 from asyncio import Lock
 from collections.abc import Mapping
+from contextlib import suppress
 from datetime import UTC, datetime
 from hashlib import sha256
 from http import HTTPStatus
@@ -449,7 +450,6 @@ class MideaCloud:
             header.update({"uid": self._uid})
         if self._access_token is not None:
             header.update({"accessToken": self._access_token})
-        response: dict = {"code": -1}
         for _ in range(3):
             try:
                 async with self._api_lock:
@@ -461,16 +461,6 @@ class MideaCloud:
                         timeout=ClientTimeout(10),
                     )
                     raw = await r.read()
-                    if endpoint in SENSITIVE_AUTH_ENDPOINTS:
-                        # Login replies contain identifiers and session credentials.
-                        _LOGGER.debug("Midea cloud authentication response received")
-                    else:
-                        _LOGGER.debug(
-                            "Midea cloud API url: %s, \n data: %s, \n response: %s",
-                            url,
-                            _redact_data(str(data)),
-                            _redact_data(str(raw)),
-                        )
                     response = json.loads(raw)
                     break
             except (TimeoutError, ClientConnectionError, json.JSONDecodeError) as e:
@@ -479,9 +469,46 @@ class MideaCloud:
                     url,
                     repr(e),
                 )
-        if int(response["code"]) == 0 and "data" in response:
-            return cast("dict", response["data"])
-        return None
+        else:
+            return None
+
+        if not isinstance(response, dict):
+            _LOGGER.warning(
+                "Invalid Midea cloud response for %s: expected a JSON object",
+                endpoint,
+            )
+            return None
+        raw_code = response.get("code")
+        code = None
+        if isinstance(raw_code, (int, str)) and not isinstance(raw_code, bool):
+            with suppress(ValueError):
+                code = int(raw_code)
+        if code is None:
+            _LOGGER.warning(
+                "Invalid Midea cloud response for %s: 'code' must be an integer",
+                endpoint,
+            )
+            return None
+
+        payload = response.get("data")
+        if code == 0 and not isinstance(payload, dict):
+            _LOGGER.warning(
+                "Invalid Midea cloud response for %s: 'data' must be an object",
+                endpoint,
+            )
+            return None
+
+        if endpoint in SENSITIVE_AUTH_ENDPOINTS:
+            # Login replies contain identifiers and session credentials.
+            _LOGGER.debug("Midea cloud authentication response received")
+        else:
+            _LOGGER.debug(
+                "Midea cloud API url: %s, \n data: %s, \n response: %s",
+                url,
+                _redact_data(str(data)),
+                _redact_data(str(raw)),
+            )
+        return payload if code == 0 else None
 
     async def _get_login_id(self) -> str | None:
         data = self._make_general_data()

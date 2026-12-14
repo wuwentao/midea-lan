@@ -294,6 +294,36 @@ class TestMideaA1Device:
             self.device.set_attribute(DeviceAttributes.pump, True)
             assert mock_build_send.call_args.args[0].pump is True
 
+    def test_reset_filter(self) -> None:
+        """Test filter reset is a one-shot set that keeps current settings."""
+        self.device._attributes[DeviceAttributes.power] = True
+        self.device._attributes[DeviceAttributes.target_humidity] = 55
+        self.device._attributes[DeviceAttributes.mode] = "continuous"
+        with patch.object(self.device, "build_send") as mock_build_send:
+            self.device.reset_filter()
+            message = mock_build_send.call_args.args[0]
+            assert message.filter_reset is True
+            assert message.power is True
+            assert message.target_humidity == 55
+            assert message.mode == 2
+
+            # A normal set afterwards must not repeat the reset bit.
+            self.device.set_attribute(DeviceAttributes.swing, True)
+            assert mock_build_send.call_args.args[0].filter_reset is False
+            assert mock_build_send.call_count == 2
+        assert DeviceAttributes.filter_reset not in self.device.attributes
+
+    def test_set_attribute_filter_reset(self) -> None:
+        """Test the write-only filter_reset attribute (button press)."""
+        with patch.object(self.device, "build_send") as mock_build_send:
+            self.device.set_attribute(DeviceAttributes.filter_reset, True)
+            assert mock_build_send.call_count == 1
+            assert mock_build_send.call_args.args[0].filter_reset is True
+
+            # A falsy value sends nothing.
+            self.device.set_attribute(DeviceAttributes.filter_reset, False)
+            assert mock_build_send.call_count == 1
+
     def test_set_attribute_ignores_invalid_values(self) -> None:
         """Test set attribute keeps defaults for invalid values."""
         with patch.object(self.device, "build_send") as mock_build_send:

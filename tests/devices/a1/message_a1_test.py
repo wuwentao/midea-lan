@@ -168,6 +168,19 @@ class TestMessageSet:
         )
         assert msg_set.body[:-2] == expected_body
 
+    def test_set_body_filter_reset(self) -> None:
+        """Test the filter reset flag sets only byte 9 bit 7."""
+        msg_set = MessageSet(protocol_version=ProtocolVersion.V1)
+        msg_set.anion = True
+        baseline = msg_set.body[:-2]
+        assert baseline[9] & 0x80 == 0
+
+        msg_set.filter_reset = True
+        reset_body = msg_set.body[:-2]
+        assert reset_body[9] == baseline[9] | 0x80
+        assert reset_body[:9] == baseline[:9]
+        assert reset_body[10:] == baseline[10:]
+
 
 class TestNewProtocolSet:
     """Test Message New Protocol Set."""

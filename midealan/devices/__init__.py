@@ -31,6 +31,7 @@ def device_selector(
         Callable[[bytes], Coroutine[Any, Any, bytes | None]] | None
     ) = None,
     cloud_only: bool = False,
+    protocol_code: int | None = None,
 ) -> MideaDevice:
     """Select and load device."""
     try:
@@ -55,6 +56,7 @@ def device_selector(
             sn8=sn8,
             manufacturer_code=manufacturer_code,
             cloud_name=cloud_name,
+            protocol_code=protocol_code,
         )
         # Provision the udp_version>=4 TLS certificate bundle after
         # construction; device subclasses forward MideaDeviceInitKwargs and do

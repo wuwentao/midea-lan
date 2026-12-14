@@ -12,6 +12,7 @@ what the protocol actually reports.
 """
 
 import logging
+from collections.abc import Callable
 from enum import StrEnum
 from typing import Any, Unpack
 
@@ -125,6 +126,16 @@ class MideaX9BDevice(MideaDevice):
             queries.append(MessageQueryCameraOta(self._message_protocol_version))
         return queries
 
+    def _power_save_silence_expected(self) -> bool:
+        """0x9B keeps TCP + auth up but answers no query in power-save (issue #307).
+
+        That silence is expected standby, not a missing protocol. Stay connected
+        and available with the queries still armed, and recover on the first
+        refresh after the oven is woken (cloud/panel), instead of churning
+        through close + reconnect.
+        """
+        return True
+
     def process_message(self, msg: bytes) -> dict[str, Any]:
         """Midea 0x9B device process message."""
         message = MessageX9BResponse(
@@ -161,7 +172,12 @@ class MideaX9BDevice(MideaDevice):
             new_status[attribute] = value
         return new_status
 
-    def build_send(self, cmd: MessageRequest, query: bool = False) -> None:
+    def build_send(
+        self,
+        cmd: MessageRequest,
+        query: bool = False,
+        on_sent: Callable[[], None] | None = None,
+    ) -> None:
         """Track probe replies and block unverified V4-layout controls."""
         if (
             self.supports_protocol(X9BProtocol.STATUS_V4)
@@ -188,7 +204,7 @@ class MideaX9BDevice(MideaDevice):
                 cmd.__class__.__name__,
                 cmd.serialize().hex(),
             )
-        super().build_send(cmd, query=query)
+        super().build_send(cmd, query=query, on_sent=on_sent)
 
     def _query_reply_ready(self, result: MessageResult) -> bool:
         """Resolve a checked probe only on its matching business reply.

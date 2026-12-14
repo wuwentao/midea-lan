@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from midealan.const import DeviceType, ProtocolVersion
+from midealan.crc8 import calculate
 from midealan.devices.ac import (
     CAPABILITY_QUERY_RETRY_INTERVAL,
     DeviceAttributes,
@@ -20,6 +21,7 @@ from midealan.devices.ac.message import (
     CapabilityValue,
     GroupOneQuery,
     GroupSevenQuery,
+    GroupThreeQuery,
     GroupTwoQuery,
     GroupZeroQuery,
     HumidityQuery,
@@ -38,6 +40,7 @@ from midealan.devices.ac.message import (
     SubProtocolQuery10,
     SubProtocolQuery11,
     SubProtocolQuery30,
+    SubProtocolWiredFollowMeSet,
     ToggleDisplay,
 )
 from midealan.message import (
@@ -101,6 +104,7 @@ class TestMideaACDevice:
         assert self.device.attributes[DeviceAttributes.fan_speed] == 102
         assert not self.device.attributes[DeviceAttributes.swing_vertical]
         assert not self.device.attributes[DeviceAttributes.swing_horizontal]
+        assert not self.device.attributes[DeviceAttributes.follow_me]
         assert not self.device.attributes[DeviceAttributes.power_saving]
         assert not self.device.attributes[DeviceAttributes.out_silent]
         assert self.device.temperature_step == 1
@@ -125,9 +129,9 @@ class TestMideaACDevice:
         )
 
     @staticmethod
-    def _response(body: bytearray) -> bytes:
-        """Wrap an AC response body in a complete query frame."""
-        header = bytearray([0xAA, 0, 0xAC, 0, 0, 0, 0, 0, 1, 3])
+    def _response(body: bytearray, message_type: int = 3) -> bytes:
+        """Wrap an AC response body in a complete query/notify frame."""
+        header = bytearray([0xAA, 0, 0xAC, 0, 0, 0, 0, 0, 1, message_type])
         header[1] = len(header) + len(body)
         frame = header + body
         frame.append(MessageBase.checksum(frame[1:]))
@@ -149,6 +153,35 @@ class TestMideaACDevice:
         )
 
         assert device._power_analysis_method == PowerFormats.BCD_ENERGY_BINARY_POWER
+
+    @pytest.mark.parametrize("model", ["00000Q16", "00000Q1B", "00000Q1F"])
+    def test_binary_power_analysis_is_default_for_model_family(
+        self,
+        model: str,
+    ) -> None:
+        """Use binary C1 power and energy decoding for the verified model family."""
+        device = self._make_device(model, 16)
+
+        assert device._default_power_analysis_method == PowerFormats.BINARY1
+        assert device._power_analysis_method == PowerFormats.BINARY1
+
+    def test_power_analysis_customize_overrides_model_default(self) -> None:
+        """Keep an explicit power analysis customization over the model default."""
+        device = MideaACDevice(
+            name="Customized Power Format Device",
+            device_id=1,
+            ip_address="192.168.1.1",
+            port=12345,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V1,
+            model="00000Q1B",
+            subtype=16,
+            customize='{"power_analysis_method": 1}',
+        )
+
+        assert device._default_power_analysis_method == PowerFormats.BINARY1
+        assert device._power_analysis_method == PowerFormats.BCD
 
     def test_set_attribute(self) -> None:
         """Test set attribute."""
@@ -725,7 +758,7 @@ class TestMideaACDevice:
         # optional PropertiesCapsQuery/PropertiesCapsQuery1 batches. Capability
         # queries are no longer part of the recurring status cycle; they are
         # returned by build_init_query().
-        assert len(queries) >= 8  # At least 8, more if capability queries added
+        assert len(queries) >= 9  # At least 9, more if capability queries added
         assert isinstance(queries[0], StateQuery)
         assert isinstance(queries[1], PropertiesDefaultQuery)
         # queries[2..N] may be PropertiesCapsQuery/...1 if capabilities exist
@@ -736,7 +769,8 @@ class TestMideaACDevice:
         assert isinstance(queries[power_idx + 2], GroupZeroQuery)
         assert isinstance(queries[power_idx + 3], GroupOneQuery)
         assert isinstance(queries[power_idx + 4], GroupTwoQuery)
-        assert isinstance(queries[power_idx + 5], GroupSevenQuery)
+        assert isinstance(queries[power_idx + 5], GroupThreeQuery)
+        assert isinstance(queries[power_idx + 6], GroupSevenQuery)
         assert not any(
             isinstance(q, CapabilitiesQuery | CapabilitiesAdditionalQuery)
             for q in queries
@@ -1335,7 +1369,7 @@ class TestMideaACDevice:
         [("unknown", 1), ("23096633", 8), ("22390001", 1)],
     )
     def test_model_attribute_gating(self, model: str, subtype: int) -> None:
-        """Test diagnostics and commands require an exact model/subtype pair."""
+        """Test BB fresh-air commands require an exact model/subtype pair."""
         device = self._make_device(model, subtype)
 
         assert DeviceAttributes.fresh_air_exhaust_power not in device.attributes
@@ -1354,6 +1388,43 @@ class TestMideaACDevice:
                 True,
             )
             build_send.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("model", "subtype"),
+        [
+            ("00000Q11", 0),
+            ("00000Q11", 44204),
+            ("00000Q11", 8),
+            ("00000Q13", 0),
+            ("00000Q1F", 8),
+            ("20601026", 1),
+            ("unknown", 1),
+        ],
+    )
+    def test_group5_attributes_are_optional_for_all_models(
+        self,
+        model: str,
+        subtype: int,
+    ) -> None:
+        """Offer diagnostics without requiring an exact model/subtype pair."""
+        device = self._make_device(model, subtype)
+
+        for attr in (
+            DeviceAttributes.defrost_phase,
+            DeviceAttributes.compressor_cumulative_hours,
+            DeviceAttributes.outdoor_fan_target_speed,
+            DeviceAttributes.compressor_current_runtime,
+        ):
+            assert device.attributes[attr] is None
+
+        frame = bytes.fromhex(
+            "aa20ac00000000000203c1210145004aae356400000000501a1200cc9c0001820f",
+        )
+        report = device.process_message(frame)
+        assert report[DeviceAttributes.defrost_phase] == "inactive"
+        assert report[DeviceAttributes.compressor_cumulative_hours] == 4634
+        assert report[DeviceAttributes.outdoor_fan_target_speed] == 800
+        assert report[DeviceAttributes.compressor_current_runtime] == 5120
 
     @pytest.mark.parametrize(
         ("decimal", "expected_temperature"),
@@ -1452,6 +1523,176 @@ class TestMideaACDevice:
         assert airflow[DeviceAttributes.fresh_air_exhaust_mode] == "off"
         assert frequency[DeviceAttributes.compressor_frequency] == 47
         assert frequency[DeviceAttributes.target_compressor_frequency] == 49
+
+    def test_bb_wired_follow_me_leaves_indoor_readings_unchanged(self) -> None:
+        """Use the wired status bit without changing normal X10 telemetry."""
+        device = self._make_device("23096633", 1)
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        indoor = bytearray(115)
+        indoor[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x10])
+        indoor[13:15] = (1700).to_bytes(2, "little")
+        indoor[36] = 35
+        assert device.attributes[DeviceAttributes.follow_me] is None
+        basic[10] = 0x40
+        status = device.process_message(self._response(basic))
+        assert status[DeviceAttributes.follow_me] is True
+        status = device.process_message(self._response(indoor))
+        assert status[DeviceAttributes.indoor_temperature] == 17.0
+        assert status[DeviceAttributes.indoor_humidity] == 35
+        assert DeviceAttributes.follow_me not in status
+
+        basic[10] = 0
+        basic[14] = 0x80  # Different field on non-wired models.
+        status = device.process_message(self._response(basic))
+        assert status[DeviceAttributes.follow_me] is False
+        indoor[13:15] = (3150).to_bytes(2, "little")
+        indoor[36] = 38
+        status = device.process_message(self._response(indoor))
+        assert status[DeviceAttributes.indoor_temperature] == 31.5
+        assert status[DeviceAttributes.indoor_humidity] == 38
+        assert DeviceAttributes.follow_me not in status
+        c0 = bytearray(MODEL_220F4047_C0_BODY)
+        c0[8] = 0x80
+        assert DeviceAttributes.follow_me not in device.process_message(
+            self._response(c0),
+        )
+
+        for model, subtype in (("23096633", 8), ("23096725", 1)):
+            other = self._make_device(model, subtype)
+            status = other.process_message(self._response(basic))
+            assert status[DeviceAttributes.follow_me] is True
+
+    @pytest.mark.parametrize(
+        ("enabled", "trailer"),
+        [(False, "dae14c"), (True, "caf03d")],
+    )
+    def test_bb_wired_follow_me_uses_vendor_single_control(
+        self,
+        enabled: bool,
+        trailer: str,
+    ) -> None:
+        """Send the Lua C0/02 command without a speculative state change."""
+        device = self._make_device("23096633", 1)
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.follow_me, enabled)
+        send.assert_called_once()
+        command = send.call_args.args[0]
+        assert isinstance(command, SubProtocolWiredFollowMeSet)
+        # Body from the vendor Lua's single_control and follow_body_sense_enable.
+        expected = (
+            "aa6800ffffc0000101000000000000000001c0025410"
+            + ("10" if enabled else "00")
+            + "00" * 78
+            + trailer
+        )
+        assert command.body == bytearray.fromhex(expected)
+        assert device.attributes[DeviceAttributes.follow_me] is None
+
+    def test_bb_wired_follow_me_survives_a_target_temperature_write(self) -> None:
+        """Keep follow_body_sense in the model's regular BB full-state writes."""
+        device = self._make_device("23096633", 1)
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[10] = 0x40
+        device.process_message(self._response(basic))
+        with patch.object(device, "build_send") as send:
+            device.set_target_temperature(21, mode=None)
+        command = send.call_args.args[0]
+        assert isinstance(command, MessageSubProtocolSet)
+        assert command.body[10] == 0x40
+        assert command.body[14] == 0x32
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_bb_wired_follow_me_pending_write_survives_stale_report(
+        self,
+        enabled: bool,
+    ) -> None:
+        """Do not echo an old value into a BB full write after a toggle."""
+        device = self._make_device("23096633", 1)
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[10] = 0 if enabled else 0x40
+        device.process_message(self._response(basic))
+
+        with (
+            patch.object(device, "build_send") as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            device.set_attribute(DeviceAttributes.follow_me, enabled)
+            assert device.attributes[DeviceAttributes.follow_me] is not enabled
+            device.process_message(self._response(basic))
+            device.set_target_temperature(21, mode=None)
+
+        assert bool(send.call_args.args[0].body[10] & 0x40) is enabled
+        basic[10] = 0x40 if enabled else 0
+        device.process_message(self._response(basic))
+        assert device.attributes[DeviceAttributes.follow_me] is enabled
+        assert device._pending_wired_follow_me is None
+
+    def test_bb_wired_follow_me_pending_write_expires_without_confirmation(
+        self,
+    ) -> None:
+        """Fall back to the reported state if the requested value never arrives."""
+        device = self._make_device("23096633", 1)
+        with (
+            patch.object(device, "build_send") as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            device.set_attribute(DeviceAttributes.follow_me, True)
+            device.set_target_temperature(21, mode=None)
+            assert send.call_args.args[0].body[10] & 0x40
+
+        assert device.attributes[DeviceAttributes.follow_me] is None
+        with patch("midealan.devices.ac.time.monotonic", return_value=106.0):
+            assert not device.make_subprotocol_message_set().body[10] & 0x40
+
+    @pytest.mark.parametrize("group", [0x11, 0x20, 0xF1])
+    def test_bb_wired_follow_me_status_requires_complete_payload(
+        self,
+        group: int,
+    ) -> None:
+        """Accept complete notifications without treating the trailer as data."""
+        body = bytearray(23)
+        body[:6] = bytearray([0xBB, 0, 0, 0, 0, group])
+        body[10] = 0x40
+        device = self._make_device("23096633", 1)
+        status = device.process_message(self._response(body[:22], message_type=5))
+        assert DeviceAttributes.follow_me not in status
+        status = device.process_message(self._response(body, message_type=5))
+        assert status[DeviceAttributes.follow_me] is True
+
+        if group == 0xF1:
+            assert DeviceAttributes.mode not in status
+            assert DeviceAttributes.fan_speed not in status
+            other = self._make_device("23096725", 1)
+            assert DeviceAttributes.follow_me not in other.process_message(
+                self._response(body, message_type=5),
+            )
+
+    def test_bb_wired_follow_me_control_reply_does_not_replace_status(self) -> None:
+        """Wait for a real status reply rather than treating the ACK as state."""
+        device = self._make_device("23096633", 1)
+        body = bytearray(75)
+        body[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        body[10] = 0x40
+        device.process_message(self._response(body))
+        with (
+            patch.object(device, "build_send"),
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            device.set_attribute(DeviceAttributes.follow_me, False)
+            body[5:10] = bytes([0xC0, 0, 1, 0xC0, 0x02])
+            body[10] = 0
+            status = device.process_message(self._response(body, message_type=2))
+            assert DeviceAttributes.follow_me not in status
+
+            legacy = bytearray(MODEL_220F4047_C0_BODY)
+            legacy[8] = 0
+            status = device.process_message(self._response(legacy))
+            assert DeviceAttributes.follow_me not in status
+            assert device.attributes[DeviceAttributes.follow_me] is True
+            assert not device.make_subprotocol_message_set().body[10] & 0x40
 
     def test_process_c1_frequency(self) -> None:
         """Test verified C1 model publishes compressor frequency."""
@@ -1904,6 +2145,7 @@ class TestMideaACDevice:
             mock_message.indoor_fan_speed = 424
             mock_message.target_indoor_fan_speed = 416
             mock_message.water_pump_running = False
+            mock_message.outdoor_fan_actual_speed = 792
             # group 5
             mock_message.defrosting = True
             # group 7
@@ -1923,6 +2165,7 @@ class TestMideaACDevice:
             assert result[DeviceAttributes.indoor_fan_speed.value] == 424
             assert result[DeviceAttributes.target_indoor_fan_speed.value] == 416
             assert result[DeviceAttributes.water_pump_running.value] is False
+            assert result[DeviceAttributes.outdoor_fan_actual_speed.value] == 792
             assert result[DeviceAttributes.defrosting.value] is True
             assert result[DeviceAttributes.compressor_power.value] == 269
 
@@ -1943,10 +2186,90 @@ class TestMideaACDevice:
                 DeviceAttributes.target_indoor_fan_speed,
                 DeviceAttributes.water_pump_running,
                 DeviceAttributes.defrosting,
+                DeviceAttributes.defrost_phase,
+                DeviceAttributes.compressor_cumulative_hours,
+                DeviceAttributes.outdoor_fan_target_speed,
+                DeviceAttributes.compressor_current_runtime,
+                DeviceAttributes.outdoor_fan_actual_speed,
                 DeviceAttributes.compressor_power,
             ]:
+                assert attr in self.device.attributes
                 self.device.set_attribute(attr.value, 1)
             mock_build_send.assert_not_called()
+
+    def test_c1_group5_diagnostics_invalid_values_clear_device_state(self) -> None:
+        """A short reply preserves diagnostics, explicit unknowns clear them."""
+        frame = bytearray.fromhex(
+            "aa20ac00000000000203c1210145004aae356400000000501a1200cc9c0001820f",
+        )
+        device = self._make_device("unknown", 1)
+        device.process_message(bytes(frame))
+
+        short = frame[:21]
+        short.append(calculate(short[10:]))
+        short[1] = len(short)
+        short.append(MessageBase.checksum(short[1:]))
+        reported = device.process_message(bytes(short))
+        assert DeviceAttributes.defrost_phase not in reported
+        assert DeviceAttributes.compressor_cumulative_hours not in reported
+        assert DeviceAttributes.outdoor_fan_target_speed not in reported
+        assert DeviceAttributes.compressor_current_runtime not in reported
+        assert device.attributes[DeviceAttributes.compressor_current_runtime] == 5120
+        assert device.attributes[DeviceAttributes.outdoor_fan_target_speed] == 800
+        assert device.attributes[DeviceAttributes.defrost_phase] == "inactive"
+        assert device.attributes[DeviceAttributes.compressor_cumulative_hours] == 4634
+
+        frame[18] = 0xFF  # All fan bytes are numeric until a sentinel is documented.
+        frame[20] = 0xFF
+        frame[24:26] = bytes.fromhex("ffff")
+        frame[-2] = calculate(frame[10:-2])
+        frame[-1] = MessageBase.checksum(frame[1:-1])
+        reported = device.process_message(bytes(frame))
+        assert reported[DeviceAttributes.defrosting] is True
+        assert reported[DeviceAttributes.outdoor_fan_target_speed] == 2040
+        assert reported[DeviceAttributes.defrost_phase] is None
+        assert reported[DeviceAttributes.compressor_cumulative_hours] is None
+        assert device.attributes[DeviceAttributes.defrost_phase] is None
+        assert device.attributes[DeviceAttributes.compressor_cumulative_hours] is None
+
+    def test_c1_group5_current_runtime_wraps(self) -> None:
+        """Report each step across the device counter wrap."""
+        frame = bytearray.fromhex(
+            "aa20ac00000000000203c1210145004aae356400000000501a1200cc9c0001820f",
+        )
+        device = self._make_device("00000Q11", 0)
+        attr = DeviceAttributes.compressor_current_runtime
+        for raw, seconds in ((0xFE, 16256), (0xFF, 16320), (0x00, 0), (0x01, 64)):
+            frame[23] = raw
+            frame[-2] = calculate(frame[10:-2])
+            frame[-1] = MessageBase.checksum(frame[1:-1])
+            report = device.process_message(bytes(frame))
+
+            assert report[attr] == seconds
+            assert device.attributes[attr] == seconds
+
+    @pytest.mark.parametrize(
+        ("raw_phase", "expected_phase"),
+        [(0, "inactive"), (1, "starting"), (2, "active"), (3, "ending")],
+    )
+    def test_c1_group5_defrost_phase_uses_semantic_state(
+        self,
+        raw_phase: int,
+        expected_phase: str,
+    ) -> None:
+        """Translate the Lua defrostingStep register at the device boundary."""
+        frame = bytearray.fromhex(
+            "aa20ac00000000000203c1210145004aae356400000000501a1200cc9c0001820f",
+        )
+        frame[20] = raw_phase
+        frame[-2] = calculate(frame[10:-2])
+        frame[-1] = MessageBase.checksum(frame[1:-1])
+        device = self._make_device("unknown", 1)
+
+        report = device.process_message(bytes(frame))
+
+        assert report[DeviceAttributes.defrost_phase] == expected_phase
+        assert device.attributes[DeviceAttributes.defrost_phase] == expected_phase
 
     @staticmethod
     def _c0_with_timers(on_slot: int, off_slot: int, minutes: int) -> bytearray:
@@ -1993,6 +2316,29 @@ class TestMideaACDevice:
         message = self.device.make_message_set()
         assert message.power_off_timer == 120
         assert message.power_on_timer == 0
+
+    def test_target_temperature_set_preserves_follow_me(self) -> None:
+        """A full-state target write must echo the remote's active Follow Me bit."""
+        c0_body = bytearray.fromhex(
+            "c00185507f7f00308000005e3000000000000000000000c3",
+        )
+        self.device.process_message(self._response(c0_body))
+
+        with patch.object(self.device, "build_send") as send:
+            self.device.set_target_temperature(20, mode=None)
+
+        message = send.call_args.args[0]
+        assert isinstance(message, StateSet)
+        assert message.follow_me is True
+        assert message.body[8] & 0x80
+
+    def test_explicit_follow_me_write_updates_full_state_cache(self) -> None:
+        """A successful explicit Follow Me write survives the next full set."""
+        with patch.object(self.device, "build_send"):
+            self.device.set_attribute(DeviceAttributes.follow_me, True)
+
+        assert self.device.attributes[DeviceAttributes.follow_me] is True
+        assert self.device.make_message_set().follow_me is True
 
     def test_power_set_clears_timers(self) -> None:
         """Test a power command clears armed timers, like the vendor app."""
@@ -2587,6 +2933,59 @@ class TestMideaACDevice:
         assert "fan_speeds" not in self.device._customize_capabilities
         # Other valid capabilities should still be set
         assert self.device._customize_capabilities.get("other_capability") is True
+
+    def test_a5_power_is_not_limited_by_model_or_subtype(self) -> None:
+        """Test a validated A5 payload is accepted for every AC identity."""
+        device = self._make_device("00000Q11", 3)
+        a5 = bytearray.fromhex(
+            "a539003900000000da07000000000000030050004b000075231900000000006692",
+        )
+        status = device.process_message(self._response(a5, message_type=4))
+        assert status[DeviceAttributes.realtime_power] == 2010
+        assert device._a5_power_seen
+
+        group44 = bytearray.fromhex(
+            "c1210144005eb8004b6200000000000000000000017a",
+        )
+        device.process_message(self._response(group44))
+        assert device.attributes[DeviceAttributes.realtime_power] == 2010
+
+    def test_a5_power_survives_c1_group44_and_resets(self) -> None:
+        """Test A5 power precedence is activated by a valid A5 body."""
+        device = self._make_device("00000Q1A", 0)
+        group44 = bytearray.fromhex(
+            "c1210144005eb8004b6200000000000000000000017a",
+        )
+        device.process_message(self._response(group44))
+        assert device.attributes[DeviceAttributes.realtime_power] == 0
+
+        a5 = bytearray.fromhex(
+            "a539003900000000da07000000000000030050004b000075231900000000006692",
+        )
+        status = device.process_message(self._response(a5, message_type=4))
+        assert status[DeviceAttributes.realtime_power] == 2010
+
+        group41_running = bytearray.fromhex(
+            "c121014100000001da055250424109000000000001a6",
+        )
+        group41_running[4] = 57
+        device.process_message(self._response(group41_running))
+        assert device.attributes[DeviceAttributes.realtime_power] == 2010
+
+        c0_off = bytearray.fromhex(
+            "c00085147f7f003f00000066410900730000000000000030fa",
+        )
+        device.process_message(self._response(c0_off))
+        assert device.attributes[DeviceAttributes.realtime_power] == 2010
+
+        device.process_message(self._response(group44))
+        assert device.attributes[DeviceAttributes.realtime_power] == 2010
+
+        group41_off = bytearray.fromhex(
+            "c121014100000001da055250424109000000000001a6",
+        )
+        device.process_message(self._response(group41_off))
+        assert device.attributes[DeviceAttributes.realtime_power] == 0
 
 
 class TestHASupportProperties:

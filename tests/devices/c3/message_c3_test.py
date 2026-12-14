@@ -1186,6 +1186,20 @@ class TestMessageC3Response:
         assert hasattr(response, "eco_timer_state")
         assert response.eco_timer_state is False
 
+    def test_message_eco_short_set_ack(self) -> None:
+        """A set ACK without a state byte must not raise or report ECO state.
+
+        171H120F acknowledges the ECO set with a body holding only the body
+        type 0x07 (issue #365).
+        """
+        self.header[-1] = MessageType.set
+        # Frame from the issue log: aa0bc3000000000000020729 (body 07, checksum 29).
+        body = bytearray([ListTypes.X07, 0x29])
+        response = MessageC3Response(bytes(self.header + body))
+        assert response.body_type == ListTypes.X07
+        assert not hasattr(response, "eco_function_state")
+        assert not hasattr(response, "eco_timer_state")
+
     def test_message_eco_reply_tagged_as_x05(self) -> None:
         """A short query 0x05 reply is an ECO frame some firmware mistags.
 
@@ -1717,8 +1731,8 @@ class TestC3UnitParaSignedTemperatures:
     @pytest.mark.parametrize(
         ("message_type", "body_type", "offsets"),
         [
-            (MessageType.query, ListTypes.X10, (7, 8, 47, 52)),
-            (MessageType.notify1, ListTypes.X05, (3, 4, 21, 23)),
+            (MessageType.query, ListTypes.X10, (7, 8, 47, 52, 36)),
+            (MessageType.notify1, ListTypes.X05, (3, 4, 21, 23, 13)),
         ],
         ids=["x10-query", "x05-notify"],
     )
@@ -1734,24 +1748,25 @@ class TestC3UnitParaSignedTemperatures:
             (0xFF, -1),
         ],
     )
-    def test_protocol_signed_fields_including_tf(
+    def test_protocol_signed_fields_including_tf_and_t2(
         self,
         message_type: MessageType,
         body_type: ListTypes,
-        offsets: tuple[int, int, int, int],
+        offsets: tuple[int, int, int, int, int],
         raw: int,
         expected: int,
     ) -> None:
-        """Decode T3/T4/TH/TF as signed 8-bit temperatures."""
+        """Decode T2/T3/T4/TH/TF as signed 8-bit temperatures."""
         header = bytearray(self.HEADER)
         header[-1] = message_type
         body = bytearray(96)
         body[0] = body_type
-        temp_t3, temp_t4, temp_th, temp_tf = offsets
+        temp_t3, temp_t4, temp_th, temp_tf, temp_t2 = offsets
         body[temp_t3] = raw
         body[temp_t4] = raw
         body[temp_th] = raw
         body[temp_tf] = raw
+        body[temp_t2] = raw
 
         response = MessageC3Response(bytes(header + body))
 
@@ -1759,6 +1774,7 @@ class TestC3UnitParaSignedTemperatures:
         assert response.temp_t4 == expected
         assert response.temp_th == expected
         assert response.temp_tf == expected
+        assert response.temp_t2 == expected
 
 
 class TestC3ProbeSentinels:
@@ -3770,3 +3786,94 @@ class TestC3InstantPowerWatts:
         )
 
         assert response.instant_power0 == 0
+
+
+class TestC3171000AUMessages:
+    """Test 171000AU 51-byte replies (T_0000_C3_171000AU_2024010201.lua)."""
+
+    HEADER = bytes.fromhex("aa3dc300000000000004")  # notify1 auto-report
+
+    @staticmethod
+    def _response(body: bytearray, model: str = "171000AU") -> MessageC3Response:
+        return MessageC3Response(
+            bytes(TestC3171000AUMessages.HEADER + body + bytes([0x00])),
+            model=model,
+        )
+
+    def test_basic_off_with_error_and_heaters(self) -> None:
+        """Test mode off, raw error code and status/pump bits decode."""
+        body = bytearray(51)
+        body[0:6] = bytes([0x01, 0x01, 0x00, 0x3D, 0x4B, 0x2D])
+        body[15] = 0x07
+        body[16] = 0x61  # sterilize + ibh1 + ibh2, compressor off
+        body[44:48] = bytes([0x01, 0x02, 0x00, 0x10])
+        body[50] = 0x03
+
+        response = self._response(body)
+
+        assert response.dhw_power is False
+        assert hasattr(response, "heat")
+        assert response.heat is False
+        assert response.dhw_target_temp == 26.0
+        assert response.error_code == 7
+        assert response.error_code_description == "Unknown code (raw=7)"
+        assert response.compressor_on is False
+        assert response.ibh1_on is True
+        assert response.ibh2_on is True
+        assert hasattr(response, "status_ibh")
+        assert response.status_ibh is True
+        assert hasattr(response, "disinfect_run")
+        assert response.disinfect_run is True
+        assert response.total_energy_consumption == 2.58
+        assert response.comp_total_run_time == 0x10
+        assert response.pump_o_running is True
+        assert response.pump_s_running is True
+
+    def test_run_para_unused_probe_is_none(self) -> None:
+        """Test an 0xFF temperature byte decodes as not installed."""
+        body = bytearray(51)
+        body[0:2] = bytes([0x02, 0x01])
+        body[22] = 0xFF
+        body[25] = 0x3D
+        body[26] = 0xFF
+
+        response = self._response(body)
+
+        assert response.temp_tw_in == 26.0
+        assert response.tank_actual_temperature == 26.0
+        assert response.temp_tw_out is None
+        assert response.outdoor_temperature is None
+
+    def test_other_models_keep_generic_parser(self) -> None:
+        """Test a 51-byte X01 from another model does not use this decoder."""
+        body = bytearray(51)
+        body[0:4] = bytes([0x01, 0x01, 0x00, 0x3D])
+
+        response = self._response(body, model="171H120F")
+
+        assert not hasattr(response, "pump_o_running")
+
+    @pytest.mark.parametrize(
+        ("header", "body_type"),
+        [
+            ("aa3dc300000000000002", 0x02),  # SET reply that is not 0x01
+            ("aa3dc300000000000006", 0x01),  # notify2, not a status reply
+            ("aa3dc300000000000003", 0x09),  # query reply of another type
+        ],
+    )
+    def test_other_51_byte_replies_skip_171000au_decoders(
+        self,
+        header: str,
+        body_type: int,
+    ) -> None:
+        """Test 51-byte replies outside the Lua status/SET paths fall through."""
+        body = bytearray(51)
+        body[0:2] = bytes([body_type, 0x01])
+
+        response = MessageC3Response(
+            bytes(bytes.fromhex(header) + body + bytes([0x00])),
+            model="171000AU",
+        )
+
+        assert not hasattr(response, "pump_o_running")
+        assert not hasattr(response, "temp_tw_out")

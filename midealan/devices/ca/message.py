@@ -39,8 +39,47 @@ TOSHIBA_CA_FREEZER_DOOR_MASK = 0x02
 TOSHIBA_CA_BAR_DOOR_MASK = 0x04
 TOSHIBA_CA_FLEX_ZONE_DOOR_MASK = 0x08
 
+CA_MODE_BYTE_OFFSET = 1
+# The oldest standard Midea CA Lua revision (v5) sends a 31-byte X00 body.
+# Shorter frames cannot be complete read-modify-write templates.
+CA_MODE_MIN_BODY_LENGTH = 31
+# Generic T_0000_CA_{5,16,21}.lua revisions allocate these fixed SET bodies.
+CA_MODE_BODY_LENGTHS = {
+    5: 31,
+    16: 40,
+    21: 61,
+}
+CA_MODE_MASKS = {
+    "storage_mode": 0x01,
+    "freezing_mode": 0x02,
+    "holiday_mode": 0x10,
+}
+
 
 ToshibaCAStatus = dict[str, bool | int]
+
+
+def build_ca_mode_body(
+    body: bytes | bytearray,
+    mask: int,
+    enabled: bool,
+    target_length: int | None = None,
+) -> bytes:
+    """Build an X00 control body from a query or notification template."""
+    if len(body) < CA_MODE_MIN_BODY_LENGTH:
+        raise ValueError(
+            f"CA mode body must contain at least {CA_MODE_MIN_BODY_LENGTH} bytes",
+        )
+    result = bytearray(body if target_length is None else body[:target_length])
+    if target_length is not None and len(result) < target_length:
+        result.extend(bytes(target_length - len(result)))
+    result[0] = ListTypes.X00
+    result[CA_MODE_BYTE_OFFSET] = (
+        (result[CA_MODE_BYTE_OFFSET] | mask)
+        if enabled
+        else (result[CA_MODE_BYTE_OFFSET] & ~mask)
+    )
+    return bytes(result)
 
 
 def decode_toshiba_ca_status(
@@ -137,6 +176,7 @@ class CAGeneralMessageBody(MessageBody):
         super().__init__(body)
 
         self.code_mode = (body[1] & 0x01) > 0
+        self.storage_mode = self.code_mode
         self.freezing_mode = (body[1] & 0x02) > 0
         self.smart_mode = (body[1] & 0x04) > 0
         self.energy_saving_mode = (body[1] & 0x08) > 0

@@ -37,6 +37,8 @@ class DeviceAttributes(StrEnum):
     filter_cleaning_reminder = "filter_cleaning_reminder"
     compressor = "compressor"
     evaporator_temperature = "evaporator_temperature"
+    # Write-only: clears the filter cleaning reminder; never reported back.
+    filter_reset = "filter_reset"
 
 
 class MideaA1Device(MideaDevice):
@@ -226,6 +228,10 @@ class MideaA1Device(MideaDevice):
         """Midea A1 device set attribute."""
         if attr in self._group_one_attributes:
             return
+        if attr == DeviceAttributes.filter_reset:
+            if value:
+                self.reset_filter()
+            return
         if attr == DeviceAttributes.prompt_tone:
             self._attributes[DeviceAttributes.prompt_tone] = value
             self.update_all({DeviceAttributes.prompt_tone.value: value})
@@ -245,6 +251,16 @@ class MideaA1Device(MideaDevice):
             else:
                 setattr(message, str(attr), value)
             self.build_send(message)
+
+    def reset_filter(self) -> None:
+        """Send the one-shot filter cleaning reminder reset command.
+
+        The packet carries the current cached settings, so only the filter
+        control bit (Lua ``filter_value``) changes on the appliance.
+        """
+        message = self.make_message_set()
+        message.filter_reset = True
+        self.build_send(message)
 
     def set_customize(self, customize: str) -> None:
         """Midea A1 Device set customize."""

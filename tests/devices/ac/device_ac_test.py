@@ -732,6 +732,14 @@ class TestMideaACDevice:
         assert self.device.attributes[DeviceAttributes.mode] == previous_mode
         assert self.device._pending_mode_state == previous_pending
 
+    def test_failed_temperature_send_without_mode_reraises(self) -> None:
+        """A failed ordinary temperature write propagates without rollback."""
+        with (
+            patch.object(self.device, "build_send", side_effect=RuntimeError),
+            pytest.raises(RuntimeError),
+        ):
+            self.device.set_target_temperature(21, None)
+
     def test_customize_temperature_limits(self) -> None:
         """Test customize min/max temperature limits."""
         self.device.set_customize('{"min_temperature": 17, "max_temperature": 28}')

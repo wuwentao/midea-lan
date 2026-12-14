@@ -936,8 +936,7 @@ class MideaACDevice(MideaDevice):
                     if pending is not None:
                         expected, set_at = pending
                         if value == expected:
-                            if self._pending_mode_state.get(attr) is pending:
-                                self._pending_mode_state.pop(attr, None)
+                            self._pending_mode_state.pop(attr, None)
                         elif time.monotonic() - set_at < PENDING_MODE_STATE_TIMEOUT:
                             _LOGGER.debug(
                                 "[%s] Ignoring stale %s status %s while awaiting %s",
@@ -947,7 +946,7 @@ class MideaACDevice(MideaDevice):
                                 expected,
                             )
                             continue
-                        elif self._pending_mode_state.get(attr) is pending:
+                        else:
                             self._pending_mode_state.pop(attr, None)
                     if attr == DeviceAttributes.fresh_air_power:
                         has_fresh_air = True

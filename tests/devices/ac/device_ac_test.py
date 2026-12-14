@@ -40,6 +40,7 @@ from midealan.devices.ac.message import (
     SubProtocolQuery10,
     SubProtocolQuery11,
     SubProtocolQuery30,
+    SubProtocolWiredFollowMeSet,
     ToggleDisplay,
 )
 from midealan.message import (
@@ -1442,6 +1443,176 @@ class TestMideaACDevice:
         assert airflow[DeviceAttributes.fresh_air_exhaust_mode] == "off"
         assert frequency[DeviceAttributes.compressor_frequency] == 47
         assert frequency[DeviceAttributes.target_compressor_frequency] == 49
+
+    def test_bb_wired_follow_me_leaves_indoor_readings_unchanged(self) -> None:
+        """Use the wired status bit without changing normal X10 telemetry."""
+        device = self._make_device("23096633", 1)
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        indoor = bytearray(115)
+        indoor[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x10])
+        indoor[13:15] = (1700).to_bytes(2, "little")
+        indoor[36] = 35
+        assert device.attributes[DeviceAttributes.follow_me] is None
+        basic[10] = 0x40
+        status = device.process_message(self._response(basic))
+        assert status[DeviceAttributes.follow_me] is True
+        status = device.process_message(self._response(indoor))
+        assert status[DeviceAttributes.indoor_temperature] == 17.0
+        assert status[DeviceAttributes.indoor_humidity] == 35
+        assert DeviceAttributes.follow_me not in status
+
+        basic[10] = 0
+        basic[14] = 0x80  # Different field on non-wired models.
+        status = device.process_message(self._response(basic))
+        assert status[DeviceAttributes.follow_me] is False
+        indoor[13:15] = (3150).to_bytes(2, "little")
+        indoor[36] = 38
+        status = device.process_message(self._response(indoor))
+        assert status[DeviceAttributes.indoor_temperature] == 31.5
+        assert status[DeviceAttributes.indoor_humidity] == 38
+        assert DeviceAttributes.follow_me not in status
+        c0 = bytearray(MODEL_220F4047_C0_BODY)
+        c0[8] = 0x80
+        assert DeviceAttributes.follow_me not in device.process_message(
+            self._response(c0),
+        )
+
+        for model, subtype in (("23096633", 8), ("23096725", 1)):
+            other = self._make_device(model, subtype)
+            status = other.process_message(self._response(basic))
+            assert status[DeviceAttributes.follow_me] is True
+
+    @pytest.mark.parametrize(
+        ("enabled", "trailer"),
+        [(False, "dae14c"), (True, "caf03d")],
+    )
+    def test_bb_wired_follow_me_uses_vendor_single_control(
+        self,
+        enabled: bool,
+        trailer: str,
+    ) -> None:
+        """Send the Lua C0/02 command without a speculative state change."""
+        device = self._make_device("23096633", 1)
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.follow_me, enabled)
+        send.assert_called_once()
+        command = send.call_args.args[0]
+        assert isinstance(command, SubProtocolWiredFollowMeSet)
+        # Body from the vendor Lua's single_control and follow_body_sense_enable.
+        expected = (
+            "aa6800ffffc0000101000000000000000001c0025410"
+            + ("10" if enabled else "00")
+            + "00" * 78
+            + trailer
+        )
+        assert command.body == bytearray.fromhex(expected)
+        assert device.attributes[DeviceAttributes.follow_me] is None
+
+    def test_bb_wired_follow_me_survives_a_target_temperature_write(self) -> None:
+        """Keep follow_body_sense in the model's regular BB full-state writes."""
+        device = self._make_device("23096633", 1)
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[10] = 0x40
+        device.process_message(self._response(basic))
+        with patch.object(device, "build_send") as send:
+            device.set_target_temperature(21, mode=None)
+        command = send.call_args.args[0]
+        assert isinstance(command, MessageSubProtocolSet)
+        assert command.body[10] == 0x40
+        assert command.body[14] == 0x32
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_bb_wired_follow_me_pending_write_survives_stale_report(
+        self,
+        enabled: bool,
+    ) -> None:
+        """Do not echo an old value into a BB full write after a toggle."""
+        device = self._make_device("23096633", 1)
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[10] = 0 if enabled else 0x40
+        device.process_message(self._response(basic))
+
+        with (
+            patch.object(device, "build_send") as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            device.set_attribute(DeviceAttributes.follow_me, enabled)
+            assert device.attributes[DeviceAttributes.follow_me] is not enabled
+            device.process_message(self._response(basic))
+            device.set_target_temperature(21, mode=None)
+
+        assert bool(send.call_args.args[0].body[10] & 0x40) is enabled
+        basic[10] = 0x40 if enabled else 0
+        device.process_message(self._response(basic))
+        assert device.attributes[DeviceAttributes.follow_me] is enabled
+        assert device._pending_wired_follow_me is None
+
+    def test_bb_wired_follow_me_pending_write_expires_without_confirmation(
+        self,
+    ) -> None:
+        """Fall back to the reported state if the requested value never arrives."""
+        device = self._make_device("23096633", 1)
+        with (
+            patch.object(device, "build_send") as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            device.set_attribute(DeviceAttributes.follow_me, True)
+            device.set_target_temperature(21, mode=None)
+            assert send.call_args.args[0].body[10] & 0x40
+
+        assert device.attributes[DeviceAttributes.follow_me] is None
+        with patch("midealan.devices.ac.time.monotonic", return_value=106.0):
+            assert not device.make_subprotocol_message_set().body[10] & 0x40
+
+    @pytest.mark.parametrize("group", [0x11, 0x20, 0xF1])
+    def test_bb_wired_follow_me_status_requires_complete_payload(
+        self,
+        group: int,
+    ) -> None:
+        """Accept complete notifications without treating the trailer as data."""
+        body = bytearray(23)
+        body[:6] = bytearray([0xBB, 0, 0, 0, 0, group])
+        body[10] = 0x40
+        device = self._make_device("23096633", 1)
+        status = device.process_message(self._response(body[:22], message_type=5))
+        assert DeviceAttributes.follow_me not in status
+        status = device.process_message(self._response(body, message_type=5))
+        assert status[DeviceAttributes.follow_me] is True
+
+        if group == 0xF1:
+            assert DeviceAttributes.mode not in status
+            assert DeviceAttributes.fan_speed not in status
+            other = self._make_device("23096725", 1)
+            assert DeviceAttributes.follow_me not in other.process_message(
+                self._response(body, message_type=5),
+            )
+
+    def test_bb_wired_follow_me_control_reply_does_not_replace_status(self) -> None:
+        """Wait for a real status reply rather than treating the ACK as state."""
+        device = self._make_device("23096633", 1)
+        body = bytearray(75)
+        body[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        body[10] = 0x40
+        device.process_message(self._response(body))
+        with (
+            patch.object(device, "build_send"),
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            device.set_attribute(DeviceAttributes.follow_me, False)
+            body[5:10] = bytes([0xC0, 0, 1, 0xC0, 0x02])
+            body[10] = 0
+            status = device.process_message(self._response(body, message_type=2))
+            assert DeviceAttributes.follow_me not in status
+
+            legacy = bytearray(MODEL_220F4047_C0_BODY)
+            legacy[8] = 0
+            status = device.process_message(self._response(legacy))
+            assert DeviceAttributes.follow_me not in status
+            assert device.attributes[DeviceAttributes.follow_me] is True
+            assert not device.make_subprotocol_message_set().body[10] & 0x40
 
     def test_process_c1_frequency(self) -> None:
         """Test verified C1 model publishes compressor frequency."""

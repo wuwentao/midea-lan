@@ -39,6 +39,10 @@ BB_FRESH_AIR_EXHAUST_SPEED_INDEX = 47
 BB_COMPRESSOR_TARGET_FREQUENCY_INDEX = 10
 BB_COMPRESSOR_FREQUENCY_INDEX = 11
 BB_BASIC_FAN_SPEED_INDEX = 7
+BB_WIRED_FOLLOW_ME_INDEX = 4
+BB_WIRED_FOLLOW_ME_MASK = 0x40
+BB_WIRED_FOLLOW_ME_MIN_PAYLOAD = 16
+BB_FOLLOW_ME_CONTROL_MASK = 0x10
 BB_HUMIDIFY_INDEX = 4
 BB_HUMIDIFY_MASK = 0x01
 BB_TARGET_HUMIDITY_INDEX = 13
@@ -193,8 +197,14 @@ XC1_FAN_SPEED_FACTOR = 8
 # Bit 4 of group 2 byte 8 indicates the condensate water pump is running.
 XC1_WATER_PUMP_MASK = 0x10
 
-BB_FRESH_AIR_CONTROL_BODY_LENGTH = 96
-BB_FRESH_AIR_CONTROL_CURSOR = 15
+BB_SINGLE_CONTROL_BODY_LENGTH = 96
+# The vendor single_control checksum starts at C0, excluding the BB prefix.
+BB_SINGLE_CONTROL_PREFIX = bytes.fromhex("00 01 01 00 00 00 00 00 00 00 00 01")
+BB_SINGLE_CONTROL_HEADER_START = len(BB_SINGLE_CONTROL_PREFIX)
+BB_SINGLE_CONTROL_HEADER = bytes((ListTypes.C0, 0x02, 0x54))
+BB_SINGLE_CONTROL_CURSOR = BB_SINGLE_CONTROL_HEADER_START + len(
+    BB_SINGLE_CONTROL_HEADER,
+)
 BB_FRESH_AIR_INTAKE_SWITCH_MASK = 0x04
 BB_FRESH_AIR_EXHAUST_SWITCH_MASK = 0x08
 BB_FRESH_AIR_INTAKE_CONTROL_SPEED_INDEX = 55
@@ -1173,6 +1183,7 @@ class MessageSubProtocolSet(MessageSubProtocol):
         self.timer = False
         self.prompt_tone = False
         self.follow_me = False
+        self.wired_follow_me = False
 
     @property
     def _subprotocol_body(self) -> bytearray:
@@ -1199,7 +1210,7 @@ class MessageSubProtocolSet(MessageSubProtocol):
                 aux_heating,
                 sleep_mode,
                 0x00,
-                0x00,
+                BB_WIRED_FOLLOW_ME_MASK if self.wired_follow_me else 0,
                 mode,
                 target_temperature,
                 fan_speed,
@@ -1236,7 +1247,49 @@ class MessageSubProtocolSet(MessageSubProtocol):
         )
 
 
-class SubProtocolFreshAirSet(MessageSubProtocol):
+class _SubProtocolSingleControlSet(MessageSubProtocol):
+    """AC BB C0/02 single-control command."""
+
+    def __init__(self, protocol_version: int) -> None:
+        super().__init__(
+            protocol_version=protocol_version,
+            message_type=MessageType.set,
+            subprotocol_query_type=ListTypes.C0,
+        )
+
+    def _control_body(self) -> bytearray:
+        body = bytearray(BB_SINGLE_CONTROL_BODY_LENGTH)
+        body[:BB_SINGLE_CONTROL_HEADER_START] = BB_SINGLE_CONTROL_PREFIX
+        body[BB_SINGLE_CONTROL_HEADER_START:BB_SINGLE_CONTROL_CURSOR] = (
+            BB_SINGLE_CONTROL_HEADER
+        )
+        return body
+
+    @staticmethod
+    def _with_checksum(body: bytearray) -> bytearray:
+        body[-1] = (-sum(body[BB_SINGLE_CONTROL_HEADER_START:-1])) & MAX_BYTE_VALUE
+        return body
+
+
+class SubProtocolWiredFollowMeSet(_SubProtocolSingleControlSet):
+    """Set follow_body_sense alone using the model's C0/02 enable/value bits."""
+
+    def __init__(self, protocol_version: int, enabled: bool) -> None:
+        """Initialize a wired Follow Me command."""
+        super().__init__(protocol_version)
+        self.enabled = enabled
+
+    @property
+    def _subprotocol_body(self) -> bytearray:
+        body = self._control_body()
+        body[BB_SINGLE_CONTROL_CURSOR] = BB_FOLLOW_ME_CONTROL_MASK
+        body[BB_SINGLE_CONTROL_CURSOR + 1] = (
+            BB_FOLLOW_ME_CONTROL_MASK if self.enabled else 0
+        )
+        return self._with_checksum(body)
+
+
+class SubProtocolFreshAirSet(_SubProtocolSingleControlSet):
     """AC BB C0/02 single-control fresh-air command."""
 
     def __init__(
@@ -1248,26 +1301,16 @@ class SubProtocolFreshAirSet(MessageSubProtocol):
         exhaust: bool = False,
     ) -> None:
         """Initialize a fresh-air intake or exhaust command."""
-        super().__init__(
-            protocol_version=protocol_version,
-            message_type=MessageType.set,
-            subprotocol_query_type=ListTypes.C0,
-        )
+        super().__init__(protocol_version)
         self.power = power
         self.speed = max(1, min(speed, 100))
         self.exhaust = exhaust
 
     @property
     def _subprotocol_body(self) -> bytearray:
-        body = bytearray(BB_FRESH_AIR_CONTROL_BODY_LENGTH)
+        body = self._control_body()
         # BB fresh-air controls are sparse C0/02 payloads. The switch bytes are
         # relative to the control cursor; speed bytes are offsets in that block.
-        body[1] = 0x01
-        body[2] = 0x01
-        body[11] = 0x01
-        body[12] = ListTypes.C0
-        body[13] = 0x02
-        body[14] = 0x54
         switch_mask = (
             BB_FRESH_AIR_EXHAUST_SWITCH_MASK
             if self.exhaust
@@ -1278,13 +1321,12 @@ class SubProtocolFreshAirSet(MessageSubProtocol):
             if self.exhaust
             else BB_FRESH_AIR_INTAKE_CONTROL_SPEED_INDEX
         )
-        body[BB_FRESH_AIR_CONTROL_CURSOR + 6] = switch_mask
-        body[BB_FRESH_AIR_CONTROL_CURSOR + 7] = switch_mask if self.power else 0
-        body[BB_FRESH_AIR_CONTROL_CURSOR + speed_index] = (
+        body[BB_SINGLE_CONTROL_CURSOR + 6] = switch_mask
+        body[BB_SINGLE_CONTROL_CURSOR + 7] = switch_mask if self.power else 0
+        body[BB_SINGLE_CONTROL_CURSOR + speed_index] = (
             BB_FRESH_AIR_SPEED_FLAG | self.speed
         )
-        body[-1] = (-sum(body[12:-1])) & MAX_BYTE_VALUE
-        return body
+        return self._with_checksum(body)
 
 
 class StateSet(MessageACBase):
@@ -2611,13 +2653,23 @@ class GroupBody(MessageBody):
 class SubProtocolBody(MessageBody):
     """AC BB message body."""
 
-    def __init__(self, body: bytearray) -> None:
-        """Initializ AC BB message body."""
+    def __init__(self, body: bytearray, *, wired_follow_me: bool = False) -> None:
+        """Initialize AC BB message body."""
         super().__init__(body)
         subprotocol_head = body[:6]
         subprotocol_body = body[6:]
         data_type = subprotocol_head[-1]
         subprotocol_body_len = len(subprotocol_body)
+        # The model's Lua reports follow_body_sense in X11, X20 and F1.
+        # MessageResponse retains one BB trailer byte; it is not payload.
+        if (
+            wired_follow_me
+            and data_type in (ListTypes.X11, ListTypes.X20, ListTypes.F1)
+            and subprotocol_body_len > BB_WIRED_FOLLOW_ME_MIN_PAYLOAD
+        ):
+            self.follow_me = bool(
+                subprotocol_body[BB_WIRED_FOLLOW_ME_INDEX] & BB_WIRED_FOLLOW_ME_MASK,
+            )
         if (
             data_type in (ListTypes.X11, ListTypes.X20)
             and subprotocol_body_len > BB_BASIC_FAN_SPEED_INDEX
@@ -2635,7 +2687,10 @@ class SubProtocolBody(MessageBody):
             self.fan_speed = subprotocol_body[7]
             # MessageResponse retains one BB trailer byte after stripping the
             # outer frame, so byte 8 is a payload field only beyond that tail.
-            if subprotocol_body_len > BB_BASIC_FAN_SPEED_INDEX + 2:
+            if (
+                not wired_follow_me
+                and subprotocol_body_len > BB_BASIC_FAN_SPEED_INDEX + 2
+            ):
                 self.follow_me = (subprotocol_body[8] & FOLLOW_ME_C0_MASK) > 0
             # Verified on model 22396945 (subtype 1): the X11 status frame
             # carries the humidify switch at byte 4 and the target humidity
@@ -2749,6 +2804,8 @@ class MessageACResponse(MessageResponse):
         message: bytearray,
         power_analysis_method: int = 3,
         new_protocol_temperature: bool = False,
+        *,
+        wired_follow_me: bool = False,
     ) -> None:
         """Initialize AC message response."""
         super().__init__(message)
@@ -2829,6 +2886,8 @@ class MessageACResponse(MessageResponse):
             and len(super().body) >= BB_MIN_BODY_LENGTH
         ):
             self.used_subprotocol = True
-            self.set_body(SubProtocolBody(super().body))
+            self.set_body(
+                SubProtocolBody(super().body, wired_follow_me=wired_follow_me),
+            )
 
         self.set_attr()

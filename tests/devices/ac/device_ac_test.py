@@ -689,6 +689,49 @@ class TestMideaACDevice:
             self.device.set_attribute(DeviceAttributes.power.value, False)
         assert not self.device._pending_mode_state
 
+    def test_explicit_temperature_mode_replaces_pending_mode(self) -> None:
+        """A temperature command with mode confirms its newer mode intent."""
+        with patch.object(self.device, "build_send"):
+            self.device.set_attribute(DeviceAttributes.mode.value, 2)
+            self.device.set_target_temperature(21, 4)
+
+        with (
+            patch.object(self.device, "build_send"),
+            patch(
+                "midealan.devices.ac.MessageACResponse",
+            ) as response,
+        ):
+            response.return_value.used_subprotocol = False
+            response.return_value.fresh_air_power = False
+            response.return_value.fresh_air_fan_speed = 0
+            response.return_value.power = True
+            response.return_value.mode = 4
+            self.device.process_message(b"")
+
+        assert self.device.attributes[DeviceAttributes.power] is True
+        assert self.device.attributes[DeviceAttributes.mode] == 4
+        assert not self.device._pending_mode_state
+
+    @pytest.mark.parametrize("setter", ["attribute", "temperature"])
+    def test_failed_mode_send_restores_pending_state(self, setter: str) -> None:
+        """A synchronous enqueue failure restores cache and older pending state."""
+        with patch.object(self.device, "build_send"):
+            self.device.set_attribute(DeviceAttributes.mode.value, 2)
+        previous_power = self.device.attributes[DeviceAttributes.power]
+        previous_mode = self.device.attributes[DeviceAttributes.mode]
+        previous_pending = self.device._pending_mode_state.copy()
+        with patch.object(self.device, "build_send", side_effect=RuntimeError):
+            if setter == "attribute":
+                with pytest.raises(RuntimeError):
+                    self.device.set_attribute(DeviceAttributes.mode.value, 4)
+            else:
+                with pytest.raises(RuntimeError):
+                    self.device.set_target_temperature(21, 4)
+
+        assert self.device.attributes[DeviceAttributes.power] is previous_power
+        assert self.device.attributes[DeviceAttributes.mode] == previous_mode
+        assert self.device._pending_mode_state == previous_pending
+
     def test_customize_temperature_limits(self) -> None:
         """Test customize min/max temperature limits."""
         self.device.set_customize('{"min_temperature": 17, "max_temperature": 28}')

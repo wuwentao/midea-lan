@@ -5,6 +5,7 @@ import logging
 import time
 from dataclasses import dataclass
 from enum import StrEnum
+from threading import RLock
 from typing import Any, ClassVar, Unpack, cast
 
 from midealan.const import MAX_BYTE_VALUE, DeviceType
@@ -464,6 +465,7 @@ class MideaACDevice(MideaDevice):
         self._a5_power_seen = False
         self._pending_self_clean: tuple[bool, float] | None = None
         self._pending_mode_state: dict[DeviceAttributes, tuple[bool | int, float]] = {}
+        self._pending_mode_state_lock = RLock()
         # Set once a B0/B1/B5 body reports the countdown timers.
         self._timers_in_new_protocol = False
         # Current iECO gear the device reports; echoed back when setting iECO.
@@ -929,38 +931,47 @@ class MideaACDevice(MideaDevice):
                 if is_stale_c0_timer and attr in TIMER_ATTRIBUTES:
                     continue
                 value = getattr(message, str(attr))
-                if attr in self._pending_mode_state:
-                    expected, set_at = self._pending_mode_state[attr]
-                    if value == expected:
-                        del self._pending_mode_state[attr]
-                    elif time.monotonic() - set_at < PENDING_MODE_STATE_TIMEOUT:
-                        _LOGGER.debug(
-                            "[%s] Ignoring stale %s status %s while awaiting %s",
-                            self.device_id,
-                            attr,
+                with self._pending_mode_state_lock:
+                    pending = self._pending_mode_state.get(attr)
+                    if pending is not None:
+                        expected, set_at = pending
+                        if value == expected:
+                            if self._pending_mode_state.get(attr) is pending:
+                                self._pending_mode_state.pop(attr, None)
+                        elif time.monotonic() - set_at < PENDING_MODE_STATE_TIMEOUT:
+                            _LOGGER.debug(
+                                "[%s] Ignoring stale %s status %s while awaiting %s",
+                                self.device_id,
+                                attr,
+                                value,
+                                expected,
+                            )
+                            continue
+                        elif self._pending_mode_state.get(attr) is pending:
+                            self._pending_mode_state.pop(attr, None)
+                    if attr == DeviceAttributes.fresh_air_power:
+                        has_fresh_air = True
+                    # wind_lr_angle
+                    if attr == DeviceAttributes.wind_lr_angle:
+                        self._attributes[attr] = MideaACDevice._wind_lr_angles.get(
                             value,
-                            expected,
                         )
-                        continue
+                    # wind_ud_angle
+                    elif attr == DeviceAttributes.wind_ud_angle:
+                        self._attributes[attr] = MideaACDevice._wind_ud_angles.get(
+                            value,
+                        )
+                    # rate_select
+                    elif attr == DeviceAttributes.rate_select:
+                        self._attributes[attr] = self._rate_select_map().get(value)
+                    # Expose the Lua defrostingStep values as stable semantic states.
+                    elif attr == DeviceAttributes.defrost_phase:
+                        self._attributes[attr] = MideaACDevice._defrost_phases.get(
+                            value,
+                        )
                     else:
-                        del self._pending_mode_state[attr]
-                if attr == DeviceAttributes.fresh_air_power:
-                    has_fresh_air = True
-                # wind_lr_angle
-                if attr == DeviceAttributes.wind_lr_angle:
-                    self._attributes[attr] = MideaACDevice._wind_lr_angles.get(value)
-                # wind_ud_angle
-                elif attr == DeviceAttributes.wind_ud_angle:
-                    self._attributes[attr] = MideaACDevice._wind_ud_angles.get(value)
-                # rate_select
-                elif attr == DeviceAttributes.rate_select:
-                    self._attributes[attr] = self._rate_select_map().get(value)
-                # Expose the Lua defrostingStep values as stable semantic states.
-                elif attr == DeviceAttributes.defrost_phase:
-                    self._attributes[attr] = MideaACDevice._defrost_phases.get(value)
-                else:
-                    self._attributes[attr] = value
-                new_status[str(attr)] = self._attributes[attr]
+                        self._attributes[attr] = value
+                    new_status[str(attr)] = self._attributes[attr]
         self._confirm_wired_follow_me(message)
         if has_fresh_air:
             if self._attributes[DeviceAttributes.fresh_air_power]:
@@ -1781,6 +1792,37 @@ class MideaACDevice(MideaDevice):
         self._attributes.update(cleared)
         self.update_all({str(key): value for key, value in cleared.items()})
 
+    def _set_pending_mode_state(
+        self,
+        mode: int,
+    ) -> tuple[Any, Any, dict[DeviceAttributes, tuple[bool | int, float]]]:
+        """Optimistically apply a mode and return state needed to roll it back."""
+        with self._pending_mode_state_lock:
+            previous = (
+                self._attributes[DeviceAttributes.power],
+                self._attributes[DeviceAttributes.mode],
+                self._pending_mode_state.copy(),
+            )
+            self._attributes[DeviceAttributes.power] = True
+            self._attributes[DeviceAttributes.mode] = mode
+            now = time.monotonic()
+            self._pending_mode_state = {
+                DeviceAttributes.power: (True, now),
+                DeviceAttributes.mode: (mode, now),
+            }
+            return previous
+
+    def _restore_pending_mode_state(
+        self,
+        previous: tuple[Any, Any, dict[DeviceAttributes, tuple[bool | int, float]]],
+    ) -> None:
+        """Restore mode state when enqueueing the corresponding command fails."""
+        with self._pending_mode_state_lock:
+            power, mode, pending = previous
+            self._attributes[DeviceAttributes.power] = power
+            self._attributes[DeviceAttributes.mode] = mode
+            self._pending_mode_state = pending
+
     @staticmethod
     def _reset_exclusive_modes(
         message: MessageSubProtocolSet | StateSet,
@@ -1856,6 +1898,14 @@ class MideaACDevice(MideaDevice):
             | None
         ) = None
         optimistic_self_clean: bool | None = None
+        previous_mode_state: (
+            tuple[
+                Any,
+                Any,
+                dict[DeviceAttributes, tuple[bool | int, float]],
+            ]
+            | None
+        ) = None
         # Resync the electric aux-heat cache from the outgoing frame after a
         # successful send; force_heat mirrors the power/mode forced by the
         # aux_heat_mode control but not by the plain aux_heating switch.
@@ -1892,7 +1942,8 @@ class MideaACDevice(MideaDevice):
             DeviceAttributes.compressor_power,
         ]:
             if attr == DeviceAttributes.power and not bool(value):
-                self._pending_mode_state.clear()
+                with self._pending_mode_state_lock:
+                    self._pending_mode_state.clear()
             if attr == DeviceAttributes.prompt_tone:
                 self._attributes[DeviceAttributes.prompt_tone] = value
                 self.update_all({DeviceAttributes.prompt_tone.value: value})
@@ -1971,15 +2022,14 @@ class MideaACDevice(MideaDevice):
                     # follow-up reuses the stale last-confirmed power=False and
                     # turns the unit back off before the mode response arrives.
                     # https://github.com/midea-lan/midea-local/issues/495
-                    self._attributes[DeviceAttributes.power] = True
-                    self._attributes[DeviceAttributes.mode] = value
-                    now = time.monotonic()
-                    self._pending_mode_state = {
-                        DeviceAttributes.power: (True, now),
-                        DeviceAttributes.mode: (int(value), now),
-                    }
+                    previous_mode_state = self._set_pending_mode_state(int(value))
         if message is not None:
-            self.build_send(message)
+            try:
+                self.build_send(message)
+            except Exception:
+                if previous_mode_state is not None:
+                    self._restore_pending_mode_state(previous_mode_state)
+                raise
             if attr == DeviceAttributes.follow_me:
                 self._attributes[DeviceAttributes.follow_me] = bool(value)
                 self.update_all({DeviceAttributes.follow_me.value: bool(value)})
@@ -2005,10 +2055,24 @@ class MideaACDevice(MideaDevice):
         self.reject_toshiba_write()
         message: MessageSubProtocolSet | StateSet = self.make_message_uniq_set()
         message.target_temperature = target_temperature
+        previous_mode_state: (
+            tuple[
+                Any,
+                Any,
+                dict[DeviceAttributes, tuple[bool | int, float]],
+            ]
+            | None
+        ) = None
         if mode is not None:
             message.power = True
             message.mode = mode
-        self.build_send(message)
+            previous_mode_state = self._set_pending_mode_state(mode)
+        try:
+            self.build_send(message)
+        except Exception:
+            if previous_mode_state is not None:
+                self._restore_pending_mode_state(previous_mode_state)
+            raise
 
     def set_swing(self, swing_vertical: bool, swing_horizontal: bool) -> None:
         """Midea AC device set swing."""

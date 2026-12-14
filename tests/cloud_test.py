@@ -446,6 +446,26 @@ class CloudTest(IsolatedAsyncioTestCase):
         with pytest.raises(NotImplementedError):
             await cloud.download_plugin("path", 10, "0000AC000ABCD1234000")
 
+    async def test_cloud_login_backoff_suppresses_repeated_failures(self) -> None:
+        """A rejected login is not retried until its backoff has elapsed."""
+        cloud = get_midea_cloud(
+            "美的美居",
+            session=Mock(),
+            account="account",
+            password="password",
+        )
+        assert cloud is not None
+        login = AsyncMock(side_effect=[False, True])
+        with (
+            patch.object(cloud, "login", login),
+            patch("midealan.cloud._LOGIN_RANDOM.uniform", return_value=0.0),
+            patch("midealan.cloud.time.monotonic", side_effect=[0.0, 0.0, 1.0, 30.0]),
+        ):
+            assert not await cloud.login_with_backoff()
+            assert not await cloud.login_with_backoff()
+            assert await cloud.login_with_backoff()
+        assert login.await_count == 2
+
     async def test_meijucloud_login_success(self) -> None:
         """Test MeijuCloud login."""
         session = Mock()

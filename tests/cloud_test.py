@@ -501,7 +501,7 @@ class CloudTest(IsolatedAsyncioTestCase):
         )
         assert first is not None
         assert second is not None
-        first_login = AsyncMock(side_effect=[False, True])
+        first_login = AsyncMock(side_effect=[False, False, True])
         second_login = AsyncMock(return_value=True)
         with (
             patch.object(first, "login", first_login),
@@ -509,13 +509,15 @@ class CloudTest(IsolatedAsyncioTestCase):
             patch("midealan.cloud._LOGIN_RANDOM.uniform", return_value=0.0),
             patch(
                 "midealan.cloud.time.monotonic",
-                side_effect=[0.0, 0.0, 30.0, 31.0, 31.0],
+                side_effect=[0.0, 0.0, 30.0, 31.0, 31.0, 60.0, 61.0],
             ),
         ):
             assert not await first.login_with_backoff()
             assert await second.login_with_backoff()
+            assert not await first.login_with_backoff()
+            assert not await first.login_with_backoff()
             assert await first.login_with_backoff()
-        assert first_login.await_count == 2
+        assert first_login.await_count == 3
         assert second_login.await_count == 1
 
     async def test_meijucloud_login_success(self) -> None:

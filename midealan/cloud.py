@@ -1,5 +1,6 @@
 """Midea Lan cloud."""
 
+import asyncio
 import base64
 import json
 import logging
@@ -14,6 +15,7 @@ from http import HTTPStatus
 from pathlib import Path
 from secrets import SystemRandom, token_hex
 from typing import Any, cast
+from weakref import WeakKeyDictionary
 
 import aiofiles
 from aiohttp import ClientConnectionError, ClientError, ClientSession, ClientTimeout
@@ -39,7 +41,10 @@ CLOUD_LOGIN_BACKOFF_SECONDS = (30, 60, 120, 300, 900)
 CLOUD_LOGIN_BACKOFF_JITTER = 0.1
 _LOGIN_RANDOM = SystemRandom()
 _LOGIN_BACKOFF_STATE: dict[tuple[str, str], tuple[int, float]] = {}
-_LOGIN_LOCKS: dict[tuple[str, str], Lock] = {}
+_LOGIN_LOCKS: WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    dict[tuple[str, str], Lock],
+] = WeakKeyDictionary()
 
 
 def _normalize_model_number(value: object) -> int | str:
@@ -552,7 +557,8 @@ class MideaCloud:
         tight login loop or a notification storm.
         """
         key = (type(self).__name__, self._account)
-        lock = _LOGIN_LOCKS.setdefault(key, Lock())
+        loop_locks = _LOGIN_LOCKS.setdefault(asyncio.get_running_loop(), {})
+        lock = loop_locks.setdefault(key, Lock())
         async with lock:
             if self._login_valid:
                 return True

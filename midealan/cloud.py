@@ -31,6 +31,171 @@ from .tls import CertBundle, build_csr, generate_ec_keypair
 
 SN8_MIN_SERIAL_LENGTH = 17
 
+# Country choices accepted by the SmartHome-family country router. Keep the
+# display names alongside the ISO-like codes so integrations can expose the
+# same readable selector without maintaining a second list.
+COUNTRY_CODES: tuple[tuple[str, str], ...] = (
+    ("AF", "Afghanistan"),
+    ("AL", "Albania"),
+    ("DZ", "Algeria"),
+    ("AD", "Andorra"),
+    ("AO", "Angola"),
+    ("AG", "Antigua and Barbuda"),
+    ("AE", "United Arab Emirates"),
+    ("AR", "Argentina"),
+    ("AM", "Armenia"),
+    ("AU", "Australia"),
+    ("AZ", "Azerbaijan"),
+    ("BS", "Bahamas"),
+    ("BH", "Bahrain"),
+    ("BD", "Bangladesh"),
+    ("BB", "Barbados"),
+    ("BY", "Belarus"),
+    ("BE", "Belgium"),
+    ("BZ", "Belize"),
+    ("BT", "Bhutan"),
+    ("BO", "Bolivia"),
+    ("BA", "Bosnia and Herzegovina"),
+    ("BR", "Brazil"),
+    ("BG", "Bulgaria"),
+    ("MM", "Myanmar"),
+    ("CA", "Canada"),
+    ("CL", "Chile"),
+    ("CO", "Colombia"),
+    ("CR", "Costa Rica"),
+    ("HR", "Croatia"),
+    ("CU", "Cuba"),
+    ("CY", "Cyprus"),
+    ("CZ", "Czech Republic"),
+    ("DK", "Denmark"),
+    ("DO", "Dominican Republic"),
+    ("EC", "Ecuador"),
+    ("EG", "Egypt"),
+    ("SV", "El Salvador"),
+    ("EE", "Estonia"),
+    ("FJ", "Fiji"),
+    ("FI", "Finland"),
+    ("FR", "France"),
+    ("GE", "Georgia"),
+    ("DE", "Germany"),
+    ("GH", "Ghana"),
+    ("GR", "Greece"),
+    ("GD", "Grenada"),
+    ("GT", "Guatemala"),
+    ("GY", "Guyana"),
+    ("HT", "Haiti"),
+    ("HN", "Honduras"),
+    ("HK", "Hong Kong"),
+    ("HU", "Hungary"),
+    ("IS", "Iceland"),
+    ("IN", "India"),
+    ("ID", "Indonesia"),
+    ("IR", "Iran"),
+    ("IQ", "Iraq"),
+    ("IE", "Ireland"),
+    ("IL", "Israel"),
+    ("IT", "Italy"),
+    ("JM", "Jamaica"),
+    ("JP", "Japan"),
+    ("JO", "Jordan"),
+    ("KH", "Cambodia"),
+    ("KZ", "Kazakhstan"),
+    ("KI", "Kiribati"),
+    ("KR", "South Korea"),
+    ("KW", "Kuwait"),
+    ("KG", "Kyrgyzstan"),
+    ("LA", "Laos"),
+    ("LV", "Latvia"),
+    ("LB", "Lebanon"),
+    ("LI", "Liechtenstein"),
+    ("LT", "Lithuania"),
+    ("LU", "Luxembourg"),
+    ("MO", "Macao"),
+    ("MK", "North Macedonia"),
+    ("MY", "Malaysia"),
+    ("MV", "Maldives"),
+    ("MT", "Malta"),
+    ("MH", "Marshall Islands"),
+    ("MU", "Mauritius"),
+    ("MX", "Mexico"),
+    ("MD", "Moldova"),
+    ("MC", "Monaco"),
+    ("MN", "Mongolia"),
+    ("ME", "Montenegro"),
+    ("MA", "Morocco"),
+    ("NR", "Nauru"),
+    ("NP", "Nepal"),
+    ("NL", "Netherlands"),
+    ("NZ", "New Zealand"),
+    ("NI", "Nicaragua"),
+    ("NG", "Nigeria"),
+    ("KP", "North Korea"),
+    ("NO", "Norway"),
+    ("OM", "Oman"),
+    ("PK", "Pakistan"),
+    ("PW", "Palau"),
+    ("PA", "Panama"),
+    ("PY", "Paraguay"),
+    ("PE", "Peru"),
+    ("PH", "Philippines"),
+    ("PL", "Poland"),
+    ("PT", "Portugal"),
+    ("PR", "Puerto Rico"),
+    ("QA", "Qatar"),
+    ("RO", "Romania"),
+    ("RU", "Russia"),
+    ("SW", "Samoa"),
+    ("SM", "San Marino"),
+    ("SA", "Saudi Arabia"),
+    ("RS", "Serbia"),
+    ("SG", "Singapore"),
+    ("SK", "Slovakia"),
+    ("SI", "Slovenia"),
+    ("SB", "Solomon Islands"),
+    ("ZA", "South Africa"),
+    ("ES", "Spain"),
+    ("LK", "Sri Lanka"),
+    ("PS", "Palestine"),
+    ("SD", "Sudan"),
+    ("SR", "Suriname"),
+    ("SE", "Sweden"),
+    ("CH", "Switzerland"),
+    ("SY", "Syria"),
+    ("TW", "Taiwan"),
+    ("TJ", "Tajikistan"),
+    ("TH", "Thailand"),
+    ("FM", "Micronesia"),
+    ("TO", "Tonga"),
+    ("TT", "Trinidad and Tobago"),
+    ("TN", "Tunisia"),
+    ("TR", "Turkey"),
+    ("TM", "Turkmenistan"),
+    ("TV", "Tuvalu"),
+    ("UA", "Ukraine"),
+    ("GB", "United Kingdom"),
+    ("US", "United States"),
+    ("UY", "Uruguay"),
+    ("UZ", "Uzbekistan"),
+    ("VU", "Vanuatu"),
+    ("VA", "Vatican City"),
+    ("VE", "Venezuela"),
+    ("VN", "Vietnam"),
+    ("YE", "Yemen"),
+    ("ZM", "Zambia"),
+    ("ZW", "Zimbabwe"),
+)
+COUNTRY_CODE_VALUES = frozenset(code for code, _ in COUNTRY_CODES)
+
+
+def normalize_country_code(value: str | None) -> str | None:
+    """Normalize and validate an optional country-router code."""
+    if not value or not value.strip():
+        return None
+    country_code = value.strip().upper()
+    if country_code not in COUNTRY_CODE_VALUES:
+        raise ValueError(f"Unsupported country code: {country_code}")
+    return country_code
+
 
 def _normalize_model_number(value: object) -> int | str:
     """Keep numeric model numbers numeric and preserve model identifiers."""
@@ -1253,6 +1418,8 @@ class MeijuCloud(MideaCloud):
 class SmartHomeCloud(MideaCloud):
     """MSmart Home Cloud."""
 
+    _router_platform_id = 1
+
     # Narrow the base ``CloudSecurity`` attribute so ``encrypt_account`` (used
     # by ``_re_route``) resolves; the constructor always builds this subclass.
     _security: MSmartCloudSecurity
@@ -1263,6 +1430,7 @@ class SmartHomeCloud(MideaCloud):
         session: ClientSession,
         account: str,
         password: str,
+        country_code: str | None = None,
     ) -> None:
         """Initialize MSmart Cloud."""
         cloud_data = cast("dict[str, Any]", SUPPORTED_CLOUDS[cloud_name])
@@ -1279,6 +1447,7 @@ class SmartHomeCloud(MideaCloud):
             password=password,
             api_url=cloud_data["api_url"],
         )
+        self._country_code = normalize_country_code(country_code)
         self._configured_api_url = self._api_url
         self._auth_base = base64.b64encode(
             f"{self._app_key}:{cloud_data['iot_key']}".encode(
@@ -1317,6 +1486,7 @@ class SmartHomeCloud(MideaCloud):
         # Always resolve from the configured host. ``login`` retains the last
         # region separately and uses it only as the final login-ID candidate.
         self._api_url = self._configured_api_url
+        routed = False
         # Resolve the account's regional server first. The default host can
         # only report a route for accounts it hosts, so an account homed on
         # another cluster must be looked up through the account router, which
@@ -1337,19 +1507,40 @@ class SmartHomeCloud(MideaCloud):
             )
         ) and (api_url := response.get("masUrl")):
             self._api_url = api_url
-            return
+            routed = True
+        else:
+            # Fall back to the legacy route endpoint for accounts the router
+            # does not resolve (preserves prior behavior).
+            data = self._make_general_data()
+            data.update({"userType": "0", "userName": f"{self._account}"})
+            if (
+                response := await self._api_request(
+                    endpoint="/v1/multicloud/platform/user/route",
+                    data=data,
+                )
+            ) and (api_url := response.get("masUrl")):
+                self._api_url = api_url
+                routed = True
 
-        # Fall back to the legacy route endpoint for accounts the router does
-        # not resolve (preserves prior behavior).
-        data = self._make_general_data()
-        data.update({"userType": "0", "userName": f"{self._account}"})
-        if (
-            response := await self._api_request(
-                endpoint="/v1/multicloud/platform/user/route",
-                data=data,
+        # Some country deployments are not indexed by the account router. If
+        # the caller supplied the account's country, use the official country
+        # router instead of guessing among unrelated production clusters.
+        if self._country_code and not routed:
+            self._api_url = self._configured_api_url
+            response = await self._api_request(
+                endpoint="/v1/unitcenter/router/country",
+                data={
+                    **self._make_general_data(),
+                    "countryCode": self._country_code,
+                    "platformId": self._router_platform_id,
+                },
             )
-        ) and (api_url := response.get("masUrl")):
-            self._api_url = api_url
+            if response and (api_url := response.get("masUrl")):
+                self._api_url = api_url
+                _LOGGER.debug(
+                    "Country router selected a MAS endpoint for country %s",
+                    self._country_code,
+                )
 
     async def login(self) -> bool:
         """Authenticate to MSmart Cloud."""
@@ -1844,12 +2035,15 @@ class TSmartLifeCloud(SmartHomeCloud):
     of attempting a doomed login with empty credentials.
     """
 
+    _router_platform_id = 2
+
     def __init__(
         self,
         cloud_name: str,
         session: ClientSession,
         account: str,
         password: str,
+        country_code: str | None = None,
     ) -> None:
         """Initialize TSmartLife cloud."""
         cloud_data = cast("dict[str, Any]", SUPPORTED_CLOUDS[cloud_name])
@@ -1865,6 +2059,7 @@ class TSmartLifeCloud(SmartHomeCloud):
             session=session,
             account=account,
             password=password,
+            country_code=country_code,
         )
 
     async def get_cloud_keys(self, appliance_id: int) -> dict[int, dict[str, Any]]:
@@ -2004,6 +2199,7 @@ def get_midea_cloud(
     session: ClientSession,
     account: str,
     password: str,
+    country_code: str | None = None,
 ) -> MideaCloud:
     """Get Midea Cloud implementation."""
     if cloud_name not in SUPPORTED_CLOUDS:
@@ -2012,12 +2208,8 @@ def get_midea_cloud(
         )
 
     cloud_data = cast("dict[str, Any]", SUPPORTED_CLOUDS[cloud_name])
-    return cast(
-        "MideaCloud",
-        globals()[cloud_data["class_name"]](
-            cloud_name=cloud_name,
-            session=session,
-            account=account,
-            password=password,
-        ),
-    )
+    common_args = (cloud_name, session, account, password)
+    cloud_class = globals()[cloud_data["class_name"]]
+    if issubclass(cloud_class, SmartHomeCloud):
+        return cast("MideaCloud", cloud_class(*common_args, country_code))
+    return cast("MideaCloud", cloud_class(*common_args))

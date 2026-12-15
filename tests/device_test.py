@@ -2260,7 +2260,11 @@ class TestMideaDevice:
             patch.object(
                 self.device,
                 "parse_message",
-                side_effect=[MessageResult.SUCCESS, MessageResult.SUCCESS],
+                side_effect=[
+                    MessageResult.SUCCESS,
+                    MessageResult.SUCCESS,
+                    MessageResult.SUCCESS,
+                ],
             ),
         ):
             self.device._reader = reader
@@ -2298,7 +2302,10 @@ class TestMideaDevice:
             patch.object(
                 self.device,
                 "parse_message",
-                side_effect=[MessageResult.SUCCESS, MessageResult.SUCCESS],
+                side_effect=[
+                    MessageResult.SUCCESS,
+                    MessageResult.SUCCESS,
+                ],
             ),
         ):
             self.device._reader = reader
@@ -2375,6 +2382,7 @@ class TestMideaDevice:
                 bytearray([0x0]),
                 TimeoutError(),
                 bytearray([0x0]),
+                bytearray([0x0]),
             ],
         )
         self.device._appliance_query = False
@@ -2416,10 +2424,8 @@ class TestMideaDevice:
             # must not raise (real query answered)
             await self.device.refresh_status(True)
 
-        assert "_Additional" in self.device._unsupported_protocol
-        # The basic probe already answered in this pass, so a later timeout is
-        # treated as unsupported without another wait.
-        assert sum(isinstance(c, _Additional) for c in sent) == 1
+        assert self.device._unsupported_protocol == []
+        assert sum(isinstance(c, _Additional) for c in sent) == 2
 
     @pytest.mark.asyncio
     async def test_blacklisted_init_query_still_advances_stage_in_checked_pass(
@@ -2549,6 +2555,7 @@ class TestMideaDevice:
                 bytearray([0x0]),
                 bytearray([0x0]),
                 TimeoutError(),
+                bytearray([0x0]),
             ],
         )
         # Distinct classes on purpose: _unsupported_protocol keys off
@@ -2567,13 +2574,17 @@ class TestMideaDevice:
             patch.object(
                 self.device,
                 "parse_message",
-                side_effect=[MessageResult.SUCCESS, MessageResult.SUCCESS],
+                side_effect=[
+                    MessageResult.SUCCESS,
+                    MessageResult.SUCCESS,
+                    MessageResult.SUCCESS,
+                ],
             ),
         ):
             self.device._reader = reader
             self.device._writer = writer
             await self.device.refresh_status(True)  # must not raise
-            assert reader.read.call_count == 3
+            assert reader.read.call_count == 4
 
     @pytest.mark.asyncio
     async def test_all_queries_failing_among_several_raises(self) -> None:
@@ -2581,6 +2592,8 @@ class TestMideaDevice:
         reader, writer = self._stream_mocks(
             read_side_effect=[
                 bytearray([0x0]),
+                TimeoutError(),
+                TimeoutError(),
                 TimeoutError(),
                 TimeoutError(),
             ],
@@ -2600,10 +2613,9 @@ class TestMideaDevice:
             self.device._writer = writer
             with pytest.raises(NoSupportedProtocol):
                 await self.device.refresh_status(True)
-            # The appliance query answered, so both status timeouts are treated
-            # as unsupported without a second wait.
+            # Both status queries timed out twice before being classified.
             assert self.device._unsupported_protocol == ["QueryA", "QueryB"]
-            assert reader.read.call_count == 3
+            assert reader.read.call_count == 5
 
     @pytest.mark.asyncio
     async def test_refresh_status_probes_fallback_query_family(self) -> None:
@@ -2776,8 +2788,8 @@ class TestMideaDevice:
         ]
 
     @pytest.mark.asyncio
-    async def test_probe_success_disables_later_timeout_retries(self) -> None:
-        """Once this pass gets a reply, later timeouts are not retried."""
+    async def test_probe_success_does_not_disable_later_timeout_retries(self) -> None:
+        """A successful probe does not make a later timeout permanent."""
         init = type("InitQuery", (), {})()
         primary = [type("PrimaryA", (), {})(), type("PrimaryB", (), {})()]
         fallback = [type("FallbackA", (), {})()]
@@ -2800,6 +2812,7 @@ class TestMideaDevice:
                     TimeoutError(),
                     TimeoutError(),
                     None,
+                    None,
                 ],
             ),
         ):
@@ -2808,14 +2821,14 @@ class TestMideaDevice:
         assert [call.args[0] for call in build_send_mock.call_args_list] == [
             init,
             primary[0],
+            primary[0],
             primary[1],
-            fallback[0],
         ]
-        assert self.device._unsupported_protocol == ["PrimaryA", "PrimaryB"]
+        assert self.device._unsupported_protocol == ["PrimaryA"]
 
     @pytest.mark.asyncio
     async def test_probe_answered_state_resets_each_checked_pass(self) -> None:
-        """A later checked pass still retries before any reply is seen."""
+        """A later checked pass still retries before blacklisting a query."""
         first_cmd = type("FirstPassQuery", (), {})()
         second_cmd = type("SecondPassQuery", (), {})()
         self.device._writer = MagicMock()
@@ -2845,6 +2858,42 @@ class TestMideaDevice:
             second_cmd,
         ]
         assert self.device._unsupported_protocol == ["SecondPassQuery"]
+
+    @pytest.mark.asyncio
+    async def test_late_power_query_timeout_is_retried(self) -> None:
+        """A late PowerQuery timeout must not freeze periodic energy sensors.
+
+        The connect pass has already received an earlier status reply when the
+        device misses PowerQuery once. The retry must keep PowerQuery out of
+        ``_unsupported_protocol`` so subsequent refreshes can send it again.
+        """
+        first_cmd = type("StateQuery", (), {})()
+        power_cmd = type("PowerQuery", (), {})()
+        self.device._writer = MagicMock()
+        self.device._appliance_query = False
+        sent: list[object] = []
+
+        with (
+            patch.object(
+                self.device,
+                "build_query",
+                return_value=[first_cmd, power_cmd],
+            ),
+            patch.object(
+                self.device,
+                "build_send",
+                side_effect=lambda cmd, **_kwargs: sent.append(cmd),
+            ),
+            patch.object(
+                self.device,
+                "_await_query_reply",
+                side_effect=[None, TimeoutError(), None],
+            ),
+        ):
+            await self.device.refresh_status(True)
+
+        assert sent == [first_cmd, power_cmd, power_cmd]
+        assert self.device._unsupported_protocol == []
 
     @pytest.mark.asyncio
     async def test_refresh_status_fallback_is_probed_only_once(self) -> None:

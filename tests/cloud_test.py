@@ -481,6 +481,8 @@ class CloudTest(IsolatedAsyncioTestCase):
             assert not await cloud.login_with_backoff()
             assert not await cloud.login_with_backoff()
             assert await cloud.login_with_backoff()
+            assert await cloud.login_with_backoff()
+            cloud.invalidate_login()
         assert login.await_count == 2
 
     async def test_meijucloud_login_success(self) -> None:

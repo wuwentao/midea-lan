@@ -117,6 +117,14 @@ class MideaX9BDevice(MideaDevice):
         self._last_response_protocol: X9BProtocol | None = None
         self._active_probe_protocol: X9BProtocol | None = None
         self._probe_response_protocols: set[X9BProtocol] = set()
+        # VALUE_VERSION=4 setControl has no leave-unchanged time sentinel, so a
+        # single-field time write must resend all of hour/minute/second. These
+        # are the time values most recently sent but not yet confirmed by a
+        # status refresh: rapid consecutive single-field writes merge from here
+        # instead of overwriting each other from the same stale decoded cache,
+        # because fire-and-forget sends never update _attributes
+        # (_seed_v4_sibling_time, issue #307).
+        self._pending_v4_time: dict[str, int] = {}
 
     @property
     def protocol_flags(self) -> dict[X9BProtocol, bool]:
@@ -193,6 +201,12 @@ class MideaX9BDevice(MideaDevice):
             attribute = DeviceAttributes(name)
             self._attributes[attribute] = value
             new_status[attribute] = value
+        # A status refresh makes the decoded time authoritative again, so drop
+        # any pending single-field time write this response now reports; a
+        # sibling not yet echoed back stays pending for the next merge (#307).
+        for name in list(self._pending_v4_time):
+            if DeviceAttributes(name) in new_status:
+                del self._pending_v4_time[name]
         return new_status
 
     def build_send(
@@ -292,6 +306,13 @@ class MideaX9BDevice(MideaDevice):
             message = self._build_param_message(attr, value, status_v4=status_v4)
         if message is not None:
             self.build_send(message)
+            if status_v4 and attr in PARAM_TIME_ATTRIBUTES:
+                # Record the value just sent so a rapid follow-up single-field
+                # time write seeds this sibling from the pending value instead
+                # of the stale decoded cache. Stored only after build_send
+                # returns, so a failed send leaves no phantom pending value;
+                # cleared on the next status refresh (process_message). #307.
+                self._pending_v4_time[attr] = int(getattr(message, attr))
 
     def _build_state_message(
         self,
@@ -368,13 +389,19 @@ class MideaX9BDevice(MideaDevice):
 
         The VALUE_VERSION=4 setControl time block is a full h/m/s set with no
         leave-unchanged sentinel (absent fields encode 0x00), so writing one
-        time field alone would zero the others. Seed the sibling fields from the
-        device's current decoded time; the caller then overwrites ``attr``
-        itself. A sibling with no known value is left for the encoder's 0x00
-        fallback.
+        time field alone would zero the others. Seed each sibling, preferring a
+        pending value from a not-yet-confirmed sibling write over the decoded
+        device time, so two rapid single-field writes merge instead of
+        overwriting each other from the same stale cache (issue #307). The
+        caller then overwrites ``attr`` itself. A sibling with neither a pending
+        nor a decoded value is left for the encoder's 0x00 fallback.
         """
         for sibling in PARAM_TIME_ATTRIBUTES:
             if sibling == attr:
+                continue
+            pending = self._pending_v4_time.get(sibling)
+            if pending is not None:
+                setattr(message, sibling, pending)
                 continue
             current = self._attributes.get(DeviceAttributes(sibling))
             if isinstance(current, int):

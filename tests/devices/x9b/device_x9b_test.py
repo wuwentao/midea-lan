@@ -225,6 +225,62 @@ class TestMideaX9BDevice:
         assert message.second_set is None
         assert list(message.body)[3:7] == [0x01, 0x00, 30, 0x00]
 
+    def test_status_v4_time_write_merges_pending_sibling(self) -> None:
+        """Two rapid single-field time writes merge, not clobber (issue #307).
+
+        Fire-and-forget writes never refresh ``_attributes``, so the second
+        write must seed the first field from the value just sent, not the stale
+        decoded cache.
+        """
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        device._attributes["hour_set"] = 0
+        device._attributes["minute_set"] = 20
+        device._attributes["second_set"] = 0
+        # First write: hour_set -> 1. Siblings seed from the decoded cache.
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute("hour_set", 1)
+        first = mock_send.call_args.args[0]
+        assert list(first.body)[3:7] == [0x01, 1, 20, 0]
+        assert device._pending_v4_time == {"hour_set": 1}
+        # Second write before any status refresh: minute_set -> 30. hour_set
+        # must come from the pending first write (1), not the stale cache (0).
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute("minute_set", 30)
+        second = mock_send.call_args.args[0]
+        assert (second.hour_set, second.minute_set, second.second_set) == (1, 30, 0)
+        assert list(second.body)[3:7] == [0x01, 1, 30, 0]
+        assert device._pending_v4_time == {"hour_set": 1, "minute_set": 30}
+
+    def test_status_v4_time_refresh_clears_confirmed_pending(self) -> None:
+        """A status refresh drops only the pending time it now reports (#307)."""
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        device._pending_v4_time["hour_set"] = 5
+        # A response without time fields (camera OTA) leaves pending intact.
+        with patch("midealan.devices.x9b.MessageX9BResponse") as mock_response:
+            instance = mock_response.return_value
+            instance.protocol_version = ProtocolVersion.V3
+            instance.response_protocol = X9BProtocol.CAMERA_OTA
+            instance.detected_protocols = {X9BProtocol.CAMERA_OTA}
+            instance.protocol_evidence = {X9BProtocol.CAMERA_OTA: "camera OTA frame"}
+            instance.attributes = {"camera_version": "V1.2.3"}
+            device.process_message(b"camera response")
+        assert device._pending_v4_time == {"hour_set": 5}
+        # A status refresh reporting the time fields clears the confirmed entry.
+        with patch("midealan.devices.x9b.MessageX9BResponse") as mock_response:
+            instance = mock_response.return_value
+            instance.protocol_version = ProtocolVersion.V3
+            instance.response_protocol = X9BProtocol.STATUS
+            instance.detected_protocols = {X9BProtocol.STATUS, X9BProtocol.STATUS_V4}
+            instance.protocol_evidence = {
+                X9BProtocol.STATUS: "status frame",
+                X9BProtocol.STATUS_V4: "complete V4 status tail",
+            }
+            instance.attributes = {"hour_set": 2, "minute_set": 0, "second_set": 0}
+            device.process_message(b"V4 status response")
+        assert device._pending_v4_time == {}
+
     def test_status_v4_set_commands_pass_through(self) -> None:
         """With the V4 gate removed, set and query frames reach the transport."""
         device = self._make_device(model="unlisted")

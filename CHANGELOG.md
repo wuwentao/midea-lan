@@ -4,6 +4,66 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [2026.12.1](https://github.com/wuwentao/midea-lan/compare/v2026.11.0...v2026.12.1) (2026-12-15)
+
+### Features
+- **tls:** Add udp_version>=4 cert/ECDH LAN control [#267](https://github.com/wuwentao/midea-lan/pull/267) by [@wuwentao](https://github.com/wuwentao) ([c163894](https://github.com/wuwentao/midea-lan/commit/c163894b90ff1bd4118508ad2a732fbb2310d8b2))
+- **cli:** Download protocols by device identity [#341](https://github.com/wuwentao/midea-lan/pull/341) by [@wuwentao](https://github.com/wuwentao) ([c3f615b](https://github.com/wuwentao/midea-lan/commit/c3f615b898125ae240ac29332ff9a873744430ca))
+- **e1:** Add drying switch and storage duration for verified models [#322](https://github.com/wuwentao/midea-lan/pull/322) by [@chliny](https://github.com/chliny) ([01636cd](https://github.com/wuwentao/midea-lan/commit/01636cdeb56f5b405eaa70858cee585ac74ce12a))
+- **cloud:** Add transparent-transmission control primitive and LAN-first fallback [#334](https://github.com/wuwentao/midea-lan/pull/334) by [@wuwentao](https://github.com/wuwentao) ([3d968ab](https://github.com/wuwentao/midea-lan/commit/3d968ab1351e13b3efe5974baf5b30799ad4ea06))
+- **device:** Add cloud-only run mode for socketless appliances [#349](https://github.com/wuwentao/midea-lan/pull/349) by [@wuwentao](https://github.com/wuwentao) ([fb74074](https://github.com/wuwentao/midea-lan/commit/fb74074a2a9e68d5351f5f9ef2499303adcbfb83))
+- **c8:** Add beverage cooler support [#350](https://github.com/wuwentao/midea-lan/pull/350) by [@jonaslpalma-br](https://github.com/jonaslpalma-br) ([e9732d8](https://github.com/wuwentao/midea-lan/commit/e9732d88440d94ad743cb863d9a562e47c45dbbc))
+- **ac:** Expose extended C1 group 5 diagnostics [#360](https://github.com/wuwentao/midea-lan/pull/360) by [@mattes1984](https://github.com/mattes1984) ([da4dadf](https://github.com/wuwentao/midea-lan/commit/da4dadf6b0e9a4c4898846ec7c1a07f454cc605e))
+- **a1:** Add filter cleaning reminder reset command [#359](https://github.com/wuwentao/midea-lan/pull/359) by [@ziptbm](https://github.com/ziptbm) ([6aeb173](https://github.com/wuwentao/midea-lan/commit/6aeb173179ef8bc1eca9ade65b6a1d77625ea068))
+- **ca:** Add safe mode control for Midea refrigerators [#323](https://github.com/wuwentao/midea-lan/pull/323) by [@ARafaelSF](https://github.com/ARafaelSF) ([b81cc2e](https://github.com/wuwentao/midea-lan/commit/b81cc2e8f78cead22d727bb90845d56a8f158e06))
+- **fd:** Add Lua 25 light ring control [#308](https://github.com/wuwentao/midea-lan/pull/308) by [@wuwentao](https://github.com/wuwentao) ([7a1f469](https://github.com/wuwentao/midea-lan/commit/7a1f469ae6c83ddc4f8dc9012e70d6b4f8d86ac5))
+- **ac:** Decode validated A5 outdoor-unit telemetry [#319](https://github.com/wuwentao/midea-lan/pull/319) by [@lkusinski](https://github.com/lkusinski) ([0c7597b](https://github.com/wuwentao/midea-lan/commit/0c7597baa21e3435d87e141c77f860e8eb91544d))
+- **ac:** Expose outdoor fan actual speed attribute [#370](https://github.com/wuwentao/midea-lan/pull/370) by [@mattes1984](https://github.com/mattes1984) ([76d8878](https://github.com/wuwentao/midea-lan/commit/76d8878f7930f9c7593ae203ea44b9101ccc86b3))
+
+### Bug Fixes
+- **release:** Include contributors in generated notes [#325](https://github.com/wuwentao/midea-lan/pull/325) by [@wuwentao](https://github.com/wuwentao) ([c36ff11](https://github.com/wuwentao/midea-lan/commit/c36ff11855c616a5996d22a28f72ae2d2dc7fa7b))
+- **cloud:** Resolve SmartHome accounts via the account router [#326](https://github.com/wuwentao/midea-lan/pull/326) by [@wuwentao](https://github.com/wuwentao) ([685e6e0](https://github.com/wuwentao/midea-lan/commit/685e6e06ee06e6cdeac9ea0ab7fbc869fd263afc))
+- **cloud:** Retry login on the start server when the routed region rejects the account [#320](https://github.com/wuwentao/midea-lan/pull/320) by [@orzazade](https://github.com/orzazade) ([f21735b](https://github.com/wuwentao/midea-lan/commit/f21735b7bab16ff75ae122854ea188a85438e7b3))
+- **cd:** Decode RSJRAC05 temperatures [#332](https://github.com/wuwentao/midea-lan/pull/332) by [@wuwentao](https://github.com/wuwentao) ([5acedd1](https://github.com/wuwentao/midea-lan/commit/5acedd16cc9ee458a983e61f8dc8407e1becb613))
+- **device:** Serialize async transport sends [#336](https://github.com/wuwentao/midea-lan/pull/336) by [@wuwentao](https://github.com/wuwentao) ([692c38e](https://github.com/wuwentao/midea-lan/commit/692c38e3cd3d1250dd009cafc840180a179b03cb))
+- **eb:** Preserve pending controls between writes [#309](https://github.com/wuwentao/midea-lan/pull/309) by [@wuwentao](https://github.com/wuwentao) ([60a56bb](https://github.com/wuwentao/midea-lan/commit/60a56bb22c5328d13143cfc42e62c0a8800ef3f5))
+- **e7:** Preserve pending controls between writes [#310](https://github.com/wuwentao/midea-lan/pull/310) by [@wuwentao](https://github.com/wuwentao) ([e220236](https://github.com/wuwentao/midea-lan/commit/e22023638bec273a09bfedf19da6ba88d279cd2f))
+- **e2:** Correct 510003CN tank heater states by [@wuwentao](https://github.com/wuwentao) ([7ee4fcb](https://github.com/wuwentao/midea-lan/commit/7ee4fcb00eeb70b7fdbfb5a2027015cbf454113f))
+- **x9a:** Preserve unchanged status echo fields [#312](https://github.com/wuwentao/midea-lan/pull/312) by [@wuwentao](https://github.com/wuwentao) ([06488b7](https://github.com/wuwentao/midea-lan/commit/06488b77f744dda6d5f6befea4489d312ec1a122))
+- **b2:** Preserve pending controls between writes [#313](https://github.com/wuwentao/midea-lan/pull/313) by [@wuwentao](https://github.com/wuwentao) ([4a81ad1](https://github.com/wuwentao/midea-lan/commit/4a81ad1f65634a5a218a75c618afe26df3da798d))
+- **e9:** Poll product volume query [#314](https://github.com/wuwentao/midea-lan/pull/314) by [@wuwentao](https://github.com/wuwentao) ([3c05272](https://github.com/wuwentao/midea-lan/commit/3c05272f5a5012d0daaa43a8fb7d74f032758e0b))
+- **f1:** Preserve power across control writes [#316](https://github.com/wuwentao/midea-lan/pull/316) by [@wuwentao](https://github.com/wuwentao) ([a120a95](https://github.com/wuwentao/midea-lan/commit/a120a95dedce78fcac8bbb81d353dfb60066d151))
+- **ef:** Preserve write-only timer settings [#317](https://github.com/wuwentao/midea-lan/pull/317) by [@wuwentao](https://github.com/wuwentao) ([c605a87](https://github.com/wuwentao/midea-lan/commit/c605a87603b98ed6827d91aaffa3a39cfa94e5fd))
+- **cloud:** Use SmartHome for preset account [#342](https://github.com/wuwentao/midea-lan/pull/342) by [@wuwentao](https://github.com/wuwentao) ([549cd79](https://github.com/wuwentao/midea-lan/commit/549cd794f06538288135107179cb53fea6f06ef8))
+- **security:** Reject unencrypted 8370 frames after handshake [#347](https://github.com/wuwentao/midea-lan/pull/347) by [@sscchimera-crypto](https://github.com/sscchimera-crypto) ([933bf94](https://github.com/wuwentao/midea-lan/commit/933bf946dbabb2af592972ff3ccce66f6b40cf69))
+- **c3:** Decode negative TF temperatures for 171H120F [#343](https://github.com/wuwentao/midea-lan/pull/343) by [@przymul](https://github.com/przymul) ([9eded97](https://github.com/wuwentao/midea-lan/commit/9eded975ba80501787c663687561fe79c372973d))
+- **dc:** Parse dry temperature from its protocol byte [#348](https://github.com/wuwentao/midea-lan/pull/348) by [@wuwentao](https://github.com/wuwentao) ([d13f6ab](https://github.com/wuwentao/midea-lan/commit/d13f6abccb4ce7e57149d1a563bc7e9900d7e0a2))
+- **c3:** Report instant_power0 in watts for X10 and UP_UNITPARA bodies [#353](https://github.com/wuwentao/midea-lan/pull/353) by [@kmich](https://github.com/kmich) ([4f57525](https://github.com/wuwentao/midea-lan/commit/4f57525fba52b3ce5c6851faef410c92633efa06))
+- **ac:** Add 40 tag as unknown to prevent warning msg [#355](https://github.com/wuwentao/midea-lan/pull/355) by [@wuwentao](https://github.com/wuwentao) ([4f8bce7](https://github.com/wuwentao/midea-lan/commit/4f8bce7f5db4010d4065ac1d6518d0e8b671b3a4))
+- **ca:** Update refrigerator door states from X02 notifications [#345](https://github.com/wuwentao/midea-lan/pull/345) by [@ARafaelSF](https://github.com/ARafaelSF) ([dba2d1b](https://github.com/wuwentao/midea-lan/commit/dba2d1b382680fe6b712f75ec428121d57d38159))
+- **ac:** Decode Q1 model power as binary [#363](https://github.com/wuwentao/midea-lan/pull/363) by [@wuwentao](https://github.com/wuwentao) ([b5b7a58](https://github.com/wuwentao/midea-lan/commit/b5b7a580e84dc2c9329f55b556bcf0aeb12af850))
+- **cloud:** Handle malformed API response envelopes [#367](https://github.com/wuwentao/midea-lan/pull/367) by [@mattes1984](https://github.com/mattes1984) ([d87ad95](https://github.com/wuwentao/midea-lan/commit/d87ad9595ed49ae1119039eb94f2a72db0afee78))
+- **c3:** Support 171000AU pool heat pump 51-byte status and control [#362](https://github.com/wuwentao/midea-lan/pull/362) by [@RoanWambackPersonal](https://github.com/RoanWambackPersonal) ([97225bd](https://github.com/wuwentao/midea-lan/commit/97225bddd0093f1e854fbf458545516619be3ee1))
+- **c3:** Ignore ECO set ack that carries no state byte [#366](https://github.com/wuwentao/midea-lan/pull/366) by [@bycorekci](https://github.com/bycorekci) ([2b7b5b4](https://github.com/wuwentao/midea-lan/commit/2b7b5b41976541a073091e464b5b446e2ee7959f))
+- **c3:** Decode negative T2 temperatures for 171H120F [#368](https://github.com/wuwentao/midea-lan/pull/368) by [@przymul](https://github.com/przymul) ([f626506](https://github.com/wuwentao/midea-lan/commit/f626506ef04bd8354fbfa0f1a65fb84f7fb51d86))
+- **e2:** Support 51032DV5 double-tank mode [#339](https://github.com/wuwentao/midea-lan/pull/339) by [@wuwentao](https://github.com/wuwentao) ([ad11e55](https://github.com/wuwentao/midea-lan/commit/ad11e5596471400d5de3b4ef687e05dfc47309f0))
+- **e2:** Support capacity plus and efficient mode controls by [@wuwentao](https://github.com/wuwentao) ([9b16710](https://github.com/wuwentao/midea-lan/commit/9b167104930f80980a2c4af8b854aab2763a9f19))
+- **ac:** Preserve Follow Me on state writes [#369](https://github.com/wuwentao/midea-lan/pull/369) by [@wuwentao](https://github.com/wuwentao) ([e8f0cc3](https://github.com/wuwentao/midea-lan/commit/e8f0cc352231a3ca39bdb46de55a80e89685f06f))
+- **x9b:** Treat power-save query silence as standby, not a bug [#307](https://github.com/wuwentao/midea-lan/pull/307) [#358](https://github.com/wuwentao/midea-lan/pull/358) by [@wuwentao](https://github.com/wuwentao) ([09f58c3](https://github.com/wuwentao/midea-lan/commit/09f58c3078137d892c5bd5e5dd7503e5f6693c83))
+- **ac:** Support wired Follow Me on 23096633 subtype 1 [#374](https://github.com/wuwentao/midea-lan/pull/374) by [@cold-snap](https://github.com/cold-snap) ([6613d16](https://github.com/wuwentao/midea-lan/commit/6613d168505f09fc3511b67355a780283178077b))
+- **ac:** Preserve pending mode across stale status by [@wuwentao](https://github.com/wuwentao) ([33458e7](https://github.com/wuwentao/midea-lan/commit/33458e7c4be8fbb9111e6312edf7c7c925d046d9))
+- **device:** Retry late protocol probes [#375](https://github.com/wuwentao/midea-lan/pull/375) by [@wuwentao](https://github.com/wuwentao) ([093f537](https://github.com/wuwentao/midea-lan/commit/093f5378fc9c9f54462a74c3a08c33fac42dcad5))
+- **cloud:** Back off repeated login failures by [@wuwentao](https://github.com/wuwentao) ([16d4d5c](https://github.com/wuwentao/midea-lan/commit/16d4d5c2ecde0af97b3991b4bcd62e343fe88750))
+- **ac:** Honor Lua Fahrenheit setpoint tables by [@wuwentao](https://github.com/wuwentao) ([a32abdd](https://github.com/wuwentao/midea-lan/commit/a32abdd2aeec4c5bc9f5873fe05caf434c873e47))
+- **e2:** Refresh heating target after power on [#361](https://github.com/wuwentao/midea-lan/pull/361) by [@wuwentao](https://github.com/wuwentao) ([50b7e30](https://github.com/wuwentao/midea-lan/commit/50b7e30bfa964752eee5bf4d688771ed5a826ef4))
+- **cloud:** Guard session invalidation by generation [#378](https://github.com/wuwentao/midea-lan/pull/378) by [@wuwentao](https://github.com/wuwentao) ([3125554](https://github.com/wuwentao/midea-lan/commit/3125554bdd8b7912c629094574ab3e3b4cdf11c5))
+
+### Refactor
+- **device:** Migrate LAN transport from threads to asyncio [#335](https://github.com/wuwentao/midea-lan/pull/335) [**BREAKING**] by [@wuwentao](https://github.com/wuwentao) ([d52cf71](https://github.com/wuwentao/midea-lan/commit/d52cf7159d7b1a01835e3b94c08725a2690b1269))
+
+### Documentation
+- Add contributors to release changelog [#324](https://github.com/wuwentao/midea-lan/pull/324) by [@wuwentao](https://github.com/wuwentao) ([866a470](https://github.com/wuwentao/midea-lan/commit/866a47076f8c577bc314f79679cb762527600e81))
+- Document integration dependency handoff [#329](https://github.com/wuwentao/midea-lan/pull/329) by [@wuwentao](https://github.com/wuwentao) ([9de8bf0](https://github.com/wuwentao/midea-lan/commit/9de8bf07dee953a158b4fed662dfaebe1fbb499b))
 ## [2026.11.0](https://github.com/wuwentao/midea-lan/compare/v2026.10.0...v2026.11.0) (2026-11-18)
 
 ### Features

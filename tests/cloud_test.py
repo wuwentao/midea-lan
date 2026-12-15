@@ -531,6 +531,7 @@ class CloudTest(IsolatedAsyncioTestCase):
         assert cloud is not None
         cloud._login_valid = True
         cloud._session_generation = 2
+        assert cloud.session_generation == 2
         assert not cloud.invalidate_login(expected_generation=1)
         assert cloud._login_valid
         assert cloud.invalidate_login(expected_generation=2)

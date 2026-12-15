@@ -485,6 +485,39 @@ class CloudTest(IsolatedAsyncioTestCase):
             cloud.invalidate_login()
         assert login.await_count == 2
 
+    async def test_cloud_login_backoff_reset_is_shared(self) -> None:
+        """A successful shared-account login clears another client's retry window."""
+        first = get_midea_cloud(
+            "美的美居",
+            session=Mock(),
+            account="shared-account",
+            password="password",
+        )
+        second = get_midea_cloud(
+            "美的美居",
+            session=Mock(),
+            account="shared-account",
+            password="password",
+        )
+        assert first is not None
+        assert second is not None
+        first_login = AsyncMock(side_effect=[False, True])
+        second_login = AsyncMock(return_value=True)
+        with (
+            patch.object(first, "login", first_login),
+            patch.object(second, "login", second_login),
+            patch("midealan.cloud._LOGIN_RANDOM.uniform", return_value=0.0),
+            patch(
+                "midealan.cloud.time.monotonic",
+                side_effect=[0.0, 0.0, 30.0, 31.0, 31.0],
+            ),
+        ):
+            assert not await first.login_with_backoff()
+            assert await second.login_with_backoff()
+            assert await first.login_with_backoff()
+        assert first_login.await_count == 2
+        assert second_login.await_count == 1
+
     async def test_meijucloud_login_success(self) -> None:
         """Test MeijuCloud login."""
         session = Mock()

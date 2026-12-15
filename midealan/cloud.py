@@ -39,6 +39,7 @@ CLOUD_LOGIN_BACKOFF_SECONDS = (30, 60, 120, 300, 900)
 CLOUD_LOGIN_BACKOFF_JITTER = 0.1
 _LOGIN_RANDOM = SystemRandom()
 _LOGIN_BACKOFF_STATE: dict[tuple[str, str], tuple[int, float]] = {}
+_LOGIN_LOCKS: dict[tuple[str, str], Lock] = {}
 
 
 def _normalize_model_number(value: object) -> int | str:
@@ -426,10 +427,7 @@ class MideaCloud:
         self._access_token: str | None = None
         self._uid: str | None = None
         self._login_id = ""
-        self._login_lock = Lock()
         self._login_valid = False
-        self._login_failures = 0
-        self._login_retry_at = 0.0
         self._last_api_code: int | None = None
 
     def _make_general_data(self) -> dict[Any, Any]:
@@ -553,14 +551,13 @@ class MideaCloud:
         during the capped backoff window so one rejected account cannot cause a
         tight login loop or a notification storm.
         """
-        async with self._login_lock:
+        key = (type(self).__name__, self._account)
+        lock = _LOGIN_LOCKS.setdefault(key, Lock())
+        async with lock:
             if self._login_valid:
                 return True
-            key = (type(self).__name__, self._account)
             failures, retry_at = _LOGIN_BACKOFF_STATE.get(key, (0, 0.0))
-            self._login_failures = max(self._login_failures, failures)
-            self._login_retry_at = max(self._login_retry_at, retry_at)
-            remaining = self._login_retry_at - time.monotonic()
+            remaining = retry_at - time.monotonic()
             if remaining > 0:
                 _LOGGER.debug(
                     "Cloud login backoff active for %.1f seconds",
@@ -570,21 +567,18 @@ class MideaCloud:
             success = await self.login()
             if success:
                 self._login_valid = True
-                self._login_failures = 0
-                self._login_retry_at = 0.0
                 _LOGIN_BACKOFF_STATE.pop(key, None)
                 return True
             index = min(
-                self._login_failures,
+                failures,
                 len(CLOUD_LOGIN_BACKOFF_SECONDS) - 1,
             )
             delay = CLOUD_LOGIN_BACKOFF_SECONDS[index]
             jitter = _LOGIN_RANDOM.uniform(0.0, delay * CLOUD_LOGIN_BACKOFF_JITTER)
-            self._login_failures += 1
-            self._login_retry_at = time.monotonic() + delay + jitter
+            retry_at = time.monotonic() + delay + jitter
             _LOGIN_BACKOFF_STATE[key] = (
-                self._login_failures,
-                self._login_retry_at,
+                failures + 1,
+                retry_at,
             )
             return False
 

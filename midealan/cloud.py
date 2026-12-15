@@ -40,10 +40,10 @@ SN8_MIN_SERIAL_LENGTH = 17
 CLOUD_LOGIN_BACKOFF_SECONDS = (30, 60, 120, 300, 900)
 CLOUD_LOGIN_BACKOFF_JITTER = 0.1
 _LOGIN_RANDOM = SystemRandom()
-_LOGIN_BACKOFF_STATE: dict[tuple[str, str], tuple[int, float]] = {}
+_LOGIN_BACKOFF_STATE: dict[tuple[str, str, str], tuple[int, float]] = {}
 _LOGIN_LOCKS: WeakKeyDictionary[
     asyncio.AbstractEventLoop,
-    WeakValueDictionary[tuple[str, str], Lock],
+    WeakValueDictionary[tuple[str, str, str], Lock],
 ] = WeakKeyDictionary()
 
 
@@ -433,6 +433,7 @@ class MideaCloud:
         self._uid: str | None = None
         self._login_id = ""
         self._login_valid = False
+        self._session_generation = 0
         self._last_api_code: int | None = None
 
     def _make_general_data(self) -> dict[Any, Any]:
@@ -442,6 +443,11 @@ class MideaCloud:
     def last_api_code(self) -> int | None:
         """Return the business code from the most recent API response."""
         return self._last_api_code
+
+    @property
+    def session_generation(self) -> int:
+        """Return the generation of the currently installed login session."""
+        return self._session_generation
 
     async def _api_request(
         self,
@@ -556,7 +562,7 @@ class MideaCloud:
         during the capped backoff window so one rejected account cannot cause a
         tight login loop or a notification storm.
         """
-        key = (type(self).__name__, self._account)
+        key = (type(self).__name__, self._account, self._password)
         loop_locks = _LOGIN_LOCKS.setdefault(
             asyncio.get_running_loop(),
             WeakValueDictionary(),
@@ -576,6 +582,7 @@ class MideaCloud:
             success = await self.login()
             if success:
                 self._login_valid = True
+                self._session_generation += 1
                 _LOGIN_BACKOFF_STATE.pop(key, None)
                 return True
             index = min(
@@ -591,9 +598,15 @@ class MideaCloud:
             )
             return False
 
-    def invalidate_login(self) -> None:
-        """Forget a session after the cloud rejects a transparent request."""
+    def invalidate_login(self, expected_generation: int | None = None) -> bool:
+        """Forget a session if it is still the one used by a failed request."""
+        if (
+            expected_generation is not None
+            and expected_generation != self._session_generation
+        ):
+            return False
         self._login_valid = False
+        return True
 
     @staticmethod
     async def get_default_keys() -> dict[int, dict[str, Any]]:

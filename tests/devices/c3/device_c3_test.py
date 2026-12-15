@@ -19,7 +19,7 @@ from midealan.devices.c3.message import (
     MessageQueryECO,
     MessageQuerySilence,
 )
-from midealan.message import ListTypes, MessageQuestCustom, MessageType
+from midealan.message import ListTypes, MessageBase, MessageQuestCustom, MessageType
 
 # Real 51-byte 0x01 query reply captured from a 171000AU pool heat pump:
 # modeValue=heat, tsValue=30 degC, t5sMax/Min=40/10 degC, compSta set.
@@ -995,6 +995,42 @@ class TestMideaC3Device:
             result = self.device.process_message(b"")
 
             assert result[DeviceAttributes.mode.value] == 3
+
+    @pytest.mark.parametrize("power", [0x00, 0x03], ids=["off", "on"])
+    @pytest.mark.parametrize(
+        ("mode", "mode_auto", "lower", "upper"),
+        [
+            (3, 2, 25, 55),  # HEAT with a stale COOL result
+            (2, 3, 5, 25),  # COOL with a stale HEAT result
+            (1, 2, 5, 25),  # AUTO cooling
+            (1, 3, 25, 55),  # AUTO heating
+            (1, 0, 0, 0),  # AUTO without a resolved mode
+        ],
+    )
+    def test_basic_zone_temperature_limits(
+        self,
+        power: int,
+        mode: int,
+        mode_auto: int,
+        lower: int,
+        upper: int,
+    ) -> None:
+        """Only AUTO uses runmode_under_auto for water temperature limits."""
+        self.device._model = "171H120F"
+        # Synthetic X01 reply. Zone 1 controls water and zone 2 controls room air.
+        frame = (
+            bytes.fromhex("aa23c300000000000303")
+            + bytes([ListTypes.X01, power, 0x18, 0, mode, mode_auto])
+            + bytes([35, 30, 55, 43])  # Zone targets, DHW and room (half degrees)
+            + bytes([55, 25, 25, 5, 50, 20, 20, 7])  # Heat/cool max/min per zone
+            + bytes([60, 34, 65, 30, 45, 0, 0])
+        )
+        self.device.process_message(frame + bytes([MessageBase.checksum(frame[1:])]))
+
+        attrs = self.device.attributes
+        assert attrs[DeviceAttributes.temperature_min] == [lower, 17]
+        assert attrs[DeviceAttributes.temperature_max] == [upper, 30]
+        assert attrs[DeviceAttributes.target_temperature] == [35, 21.5]
 
     def test_process_message_without_zone_temp_type(self) -> None:
         """Test process message without zone temperature metadata."""

@@ -520,6 +520,23 @@ class CloudTest(IsolatedAsyncioTestCase):
         assert first_login.await_count == 3
         assert second_login.await_count == 1
 
+    async def test_invalidate_login_preserves_replacement_session(self) -> None:
+        """An old request must not invalidate a newer successful login."""
+        cloud = get_midea_cloud(
+            "美的美居",
+            session=Mock(),
+            account="account",
+            password="password",
+        )
+        assert cloud is not None
+        cloud._login_valid = True
+        cloud._session_generation = 2
+        assert cloud.session_generation == 2
+        assert not cloud.invalidate_login(expected_generation=1)
+        assert cloud._login_valid
+        assert cloud.invalidate_login(expected_generation=2)
+        assert not cloud._login_valid
+
     async def test_meijucloud_login_success(self) -> None:
         """Test MeijuCloud login."""
         session = Mock()

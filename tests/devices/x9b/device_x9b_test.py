@@ -1,6 +1,6 @@
 """Test x9b Device."""
 
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Mapping
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -242,7 +242,9 @@ class TestMideaX9BDevice:
             device.set_attribute("hour_set", 1)
         first = mock_send.call_args.args[0]
         assert list(first.body)[3:7] == [0x01, 1, 20, 0]
-        assert device._pending_v4_time == {"hour_set": 1}
+        assert {k: v.value for k, v in device._pending_v4_time.items()} == {
+            "hour_set": 1,
+        }
         # Second write before any status refresh: minute_set -> 30. hour_set
         # must come from the pending first write (1), not the stale cache (0).
         with patch.object(device, "build_send") as mock_send:
@@ -250,13 +252,18 @@ class TestMideaX9BDevice:
         second = mock_send.call_args.args[0]
         assert (second.hour_set, second.minute_set, second.second_set) == (1, 30, 0)
         assert list(second.body)[3:7] == [0x01, 1, 30, 0]
-        assert device._pending_v4_time == {"hour_set": 1, "minute_set": 30}
+        assert {k: v.value for k, v in device._pending_v4_time.items()} == {
+            "hour_set": 1,
+            "minute_set": 30,
+        }
 
     def test_status_v4_time_refresh_clears_confirmed_pending(self) -> None:
-        """A status refresh drops only the pending time it now reports (#307)."""
+        """A refresh reporting the sent value confirms and clears pending (#307)."""
         device = self._make_device(model="unlisted")
         device._protocol_flags[X9BProtocol.STATUS_V4] = True
-        device._pending_v4_time["hour_set"] = 5
+        with patch.object(device, "build_send"):
+            device.set_attribute("hour_set", 5)
+        assert device._pending_v4_time["hour_set"].value == 5
         # A response without time fields (camera OTA) leaves pending intact.
         with patch("midealan.devices.x9b.MessageX9BResponse") as mock_response:
             instance = mock_response.return_value
@@ -266,8 +273,20 @@ class TestMideaX9BDevice:
             instance.protocol_evidence = {X9BProtocol.CAMERA_OTA: "camera OTA frame"}
             instance.attributes = {"camera_version": "V1.2.3"}
             device.process_message(b"camera response")
-        assert device._pending_v4_time == {"hour_set": 5}
-        # A status refresh reporting the time fields clears the confirmed entry.
+        assert device._pending_v4_time["hour_set"].value == 5
+        # A status refresh reporting the same value confirms and clears it.
+        self._feed_v4_status(
+            device,
+            {"hour_set": 5, "minute_set": 0, "second_set": 0},
+        )
+        assert device._pending_v4_time == {}
+
+    @staticmethod
+    def _feed_v4_status(
+        device: MideaX9BDevice,
+        attributes: Mapping[str, object],
+    ) -> None:
+        """Deliver a V4 status response carrying ``attributes`` to ``device``."""
         with patch("midealan.devices.x9b.MessageX9BResponse") as mock_response:
             instance = mock_response.return_value
             instance.protocol_version = ProtocolVersion.V3
@@ -277,9 +296,45 @@ class TestMideaX9BDevice:
                 X9BProtocol.STATUS: "status frame",
                 X9BProtocol.STATUS_V4: "complete V4 status tail",
             }
-            instance.attributes = {"hour_set": 2, "minute_set": 0, "second_set": 0}
+            instance.attributes = dict(attributes)
             device.process_message(b"V4 status response")
-        assert device._pending_v4_time == {}
+
+    def test_status_v4_time_refresh_keeps_then_retires_unconfirmed(self) -> None:
+        """A stale snapshot must not resurrect an older time sibling (issue #307).
+
+        A periodic query reply can be an older snapshot that predates a write
+        (refresh_status parses periodic replies asynchronously), so a refresh
+        reporting a different value does not confirm the write: the pending
+        value is kept so a following sibling write still merges it, and is
+        retired only after repeated refreshes keep disagreeing (a rejected or
+        panel-overridden write).
+        """
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        device._attributes["hour_set"] = 0
+        device._attributes["minute_set"] = 20
+        device._attributes["second_set"] = 0
+        # Write hour -> 1 (records pending hour 1), simulating a user change.
+        with patch.object(device, "build_send"):
+            device.set_attribute("hour_set", 1)
+        assert device._pending_v4_time["hour_set"].value == 1
+        # A stale in-flight snapshot still reporting hour 0 must not confirm it.
+        self._feed_v4_status(
+            device,
+            {"hour_set": 0, "minute_set": 20, "second_set": 0},
+        )
+        assert device._pending_v4_time["hour_set"].value == 1
+        # So a sibling write still merges the kept hour 1, not the stale 0.
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute("minute_set", 30)
+        merged = mock_send.call_args.args[0]
+        assert list(merged.body)[3:7] == [0x01, 1, 30, 0]
+        # A second disagreeing refresh retires the never-confirmed hour write.
+        self._feed_v4_status(
+            device,
+            {"hour_set": 0, "minute_set": 30, "second_set": 0},
+        )
+        assert "hour_set" not in device._pending_v4_time
 
     def test_status_v4_set_commands_pass_through(self) -> None:
         """With the V4 gate removed, set and query frames reach the transport."""

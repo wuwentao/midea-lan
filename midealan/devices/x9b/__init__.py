@@ -13,6 +13,7 @@ what the protocol actually reports.
 
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Unpack
 
@@ -97,6 +98,23 @@ STATUS_V4_REJECTED_STATE_ATTRIBUTES = (
     "volume",
 )
 
+# A V4 single-field time write records the value it sent so a rapid follow-up
+# sibling write merges it. Fire-and-forget writes get no ack, so a pending value
+# is retired only when a status refresh reports the same value. A disagreeing
+# refresh may be an older in-flight snapshot (refresh_status parses periodic
+# replies asynchronously), so the value is kept across this many disagreements
+# and only then given up -- a rejected or panel-changed write -- so a
+# never-confirmed value cannot pin the time forever (issue #307).
+PENDING_V4_TIME_MAX_UNCONFIRMED = 2
+
+
+@dataclass
+class _PendingV4Time:
+    """A V4 time component just sent and awaiting confirmation (issue #307)."""
+
+    value: int
+    unconfirmed_refreshes: int = 0
+
 
 class MideaX9BDevice(MideaDevice):
     """Midea 0x9B microwave-steam-convection combi oven."""
@@ -124,7 +142,7 @@ class MideaX9BDevice(MideaDevice):
         # instead of overwriting each other from the same stale decoded cache,
         # because fire-and-forget sends never update _attributes
         # (_seed_v4_sibling_time, issue #307).
-        self._pending_v4_time: dict[str, int] = {}
+        self._pending_v4_time: dict[str, _PendingV4Time] = {}
 
     @property
     def protocol_flags(self) -> dict[X9BProtocol, bool]:
@@ -201,13 +219,35 @@ class MideaX9BDevice(MideaDevice):
             attribute = DeviceAttributes(name)
             self._attributes[attribute] = value
             new_status[attribute] = value
-        # A status refresh makes the decoded time authoritative again, so drop
-        # any pending single-field time write this response now reports; a
-        # sibling not yet echoed back stays pending for the next merge (#307).
-        for name in list(self._pending_v4_time):
-            if DeviceAttributes(name) in new_status:
-                del self._pending_v4_time[name]
+        # Retire any pending single-field V4 time write this refresh confirms;
+        # a stale snapshot that merely contains the field does not count (see
+        # _retire_confirmed_v4_time). #307
+        self._retire_confirmed_v4_time(new_status)
         return new_status
+
+    def _retire_confirmed_v4_time(self, new_status: dict[str, Any]) -> None:
+        """Drop pending V4 time writes a status refresh has now confirmed.
+
+        A fire-and-forget write gets no ack, so the only confirmation is a
+        later status report. A periodic refresh parses replies asynchronously
+        (see :meth:`MideaDevice.refresh_status`), so a report can be an older
+        snapshot that predates the write and still shows the old value. Retire a
+        pending field only when a refresh reports the value actually sent; keep
+        it across a disagreeing refresh so a stale snapshot cannot resurrect an
+        older sibling on the next merge, and give up after
+        ``PENDING_V4_TIME_MAX_UNCONFIRMED`` disagreements so a rejected or
+        panel-changed write cannot pin a stale value forever (issue #307).
+        """
+        for name, pending in list(self._pending_v4_time.items()):
+            attribute = DeviceAttributes(name)
+            if attribute not in new_status:
+                continue
+            if new_status[attribute] == pending.value:
+                del self._pending_v4_time[name]
+            else:
+                pending.unconfirmed_refreshes += 1
+                if pending.unconfirmed_refreshes >= PENDING_V4_TIME_MAX_UNCONFIRMED:
+                    del self._pending_v4_time[name]
 
     def build_send(
         self,
@@ -311,8 +351,10 @@ class MideaX9BDevice(MideaDevice):
                 # time write seeds this sibling from the pending value instead
                 # of the stale decoded cache. Stored only after build_send
                 # returns, so a failed send leaves no phantom pending value;
-                # cleared on the next status refresh (process_message). #307.
-                self._pending_v4_time[attr] = int(getattr(message, attr))
+                # retired on a confirming status refresh (process_message). #307.
+                self._pending_v4_time[attr] = _PendingV4Time(
+                    int(getattr(message, attr)),
+                )
 
     def _build_state_message(
         self,
@@ -401,7 +443,7 @@ class MideaX9BDevice(MideaDevice):
                 continue
             pending = self._pending_v4_time.get(sibling)
             if pending is not None:
-                setattr(message, sibling, pending)
+                setattr(message, sibling, pending.value)
                 continue
             current = self._attributes.get(DeviceAttributes(sibling))
             if isinstance(current, int):

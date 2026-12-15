@@ -15,7 +15,7 @@ from http import HTTPStatus
 from pathlib import Path
 from secrets import SystemRandom, token_hex
 from typing import Any, cast
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import aiofiles
 from aiohttp import ClientConnectionError, ClientError, ClientSession, ClientTimeout
@@ -43,7 +43,7 @@ _LOGIN_RANDOM = SystemRandom()
 _LOGIN_BACKOFF_STATE: dict[tuple[str, str], tuple[int, float]] = {}
 _LOGIN_LOCKS: WeakKeyDictionary[
     asyncio.AbstractEventLoop,
-    dict[tuple[str, str], Lock],
+    WeakValueDictionary[tuple[str, str], Lock],
 ] = WeakKeyDictionary()
 
 
@@ -557,7 +557,10 @@ class MideaCloud:
         tight login loop or a notification storm.
         """
         key = (type(self).__name__, self._account)
-        loop_locks = _LOGIN_LOCKS.setdefault(asyncio.get_running_loop(), {})
+        loop_locks = _LOGIN_LOCKS.setdefault(
+            asyncio.get_running_loop(),
+            WeakValueDictionary(),
+        )
         lock = loop_locks.setdefault(key, Lock())
         async with lock:
             if self._login_valid:

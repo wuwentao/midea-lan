@@ -12,20 +12,17 @@ what the protocol actually reports.
 """
 
 import logging
-import time
+from collections.abc import Callable
 from enum import StrEnum
 from typing import Any, Unpack
 
 from midealan.const import DeviceType
 from midealan.device import (
-    QUERY_TIMEOUT,
-    SOCKET_TIMEOUT,
     MessageResult,
     MideaDevice,
     MideaDeviceInitKwargs,
-    ResponseException,
 )
-from midealan.exceptions import SocketException, ValueOutOfRange, ValueWrongType
+from midealan.exceptions import ValueOutOfRange, ValueWrongType
 from midealan.message import MessageRequest, MessageType
 
 from .message import (
@@ -129,6 +126,16 @@ class MideaX9BDevice(MideaDevice):
             queries.append(MessageQueryCameraOta(self._message_protocol_version))
         return queries
 
+    def _power_save_silence_expected(self) -> bool:
+        """0x9B keeps TCP + auth up but answers no query in power-save (issue #307).
+
+        That silence is expected standby, not a missing protocol. Stay connected
+        and available with the queries still armed, and recover on the first
+        refresh after the oven is woken (cloud/panel), instead of churning
+        through close + reconnect.
+        """
+        return True
+
     def process_message(self, msg: bytes) -> dict[str, Any]:
         """Midea 0x9B device process message."""
         message = MessageX9BResponse(
@@ -165,7 +172,12 @@ class MideaX9BDevice(MideaDevice):
             new_status[attribute] = value
         return new_status
 
-    def build_send(self, cmd: MessageRequest, query: bool = False) -> None:
+    def build_send(
+        self,
+        cmd: MessageRequest,
+        query: bool = False,
+        on_sent: Callable[[], None] | None = None,
+    ) -> None:
         """Track probe replies and block unverified V4-layout controls."""
         if (
             self.supports_protocol(X9BProtocol.STATUS_V4)
@@ -192,33 +204,27 @@ class MideaX9BDevice(MideaDevice):
                 cmd.__class__.__name__,
                 cmd.serialize().hex(),
             )
-        super().build_send(cmd, query=query)
+        super().build_send(cmd, query=query, on_sent=on_sent)
 
-    def _await_query_reply(self) -> None:
-        """Keep reading a checked probe until its matching business reply arrives."""
+    def _query_reply_ready(self, result: MessageResult) -> bool:
+        """Resolve a checked probe only on its matching business reply.
+
+        While a probe targets a specific family, a bare heartbeat or a reply to
+        a different family parses as SUCCESS but must not end the probe: keep
+        reading until this family's own response is recorded in
+        ``_probe_response_protocols``. With no active probe, fall back to the
+        base rule (resolve on the first fully parsed frame).
+        """
         expected = self._active_probe_protocol
         if expected is None:
-            super()._await_query_reply()
-            return
-        deadline = time.monotonic() + QUERY_TIMEOUT
-        while True:
-            if not self._socket:
-                _LOGGER.debug("[%s] device socket is none", self.device_id)
-                raise SocketException
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError
-            self._socket.settimeout(min(remaining, QUERY_TIMEOUT))
-            msg = self._socket.recv(512)
-            if len(msg) == 0:
-                raise ConnectionResetError("Connection closed by peer.")
-            result = self.parse_message(msg)
-            if expected in self._probe_response_protocols:
-                break
-            if result in (MessageResult.PADDING, MessageResult.SUCCESS):
-                continue
-            raise ResponseException
-        self._socket.settimeout(SOCKET_TIMEOUT)
+            return super()._query_reply_ready(result)
+        # One read can batch a valid status frame and a trailing ERROR: the
+        # frame records its protocol, but the batch result is ERROR. Require
+        # SUCCESS as well so a batch ending in ERROR keeps waiting (then raises
+        # ResponseException) instead of counting the probe as answered.
+        return result == MessageResult.SUCCESS and (
+            expected in self._probe_response_protocols
+        )
 
     def _is_query_response_valid(self, cmd: MessageRequest) -> bool:
         """Require a matching x9b business response, not only a heartbeat."""

@@ -54,6 +54,7 @@ DRY_TIME_END = 7
 DRYNESS_OFFSET = 9
 DRYNESS_READY_TO_WEAR = 2
 DRYNESS_STORAGE = 3
+GENERIC_DRY_TEMPERATURE_OFFSET = 11
 STERILIZE_MODE_OFFSET = 11
 ANTI_WRINKLE_OFFSET = 12
 STERILIZE_FLAG_OFFSET = 13
@@ -396,7 +397,8 @@ class DCGeneralMessageBody(MessageBody):
         self.program = body[4]
         self.intensity = body[9]
         self.dryness_level = body[10]
-        self.dry_temperature = body[10]
+        # Generic Lua reportMapping[22] is dry_temp after the 10-byte header.
+        self.dry_temperature = body[GENERIC_DRY_TEMPERATURE_OFFSET]
         self.error_code = body[24]
         self.door_warn = body[25]
         self.ai_switch = body[27]

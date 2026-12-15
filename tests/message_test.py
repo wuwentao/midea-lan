@@ -18,6 +18,7 @@ from midealan.message import (
     MessageQueryAppliance,
     MessageQuestCustom,
     MessageRequest,
+    MessageResponse,
     MessageType,
     NewProtocolMessageBody,
     SubBodyType,
@@ -604,6 +605,15 @@ class TestToshibaMessage:
 
 class TestMessageResponse:
     """Test MessageResponse and MessageApplianceResponse."""
+
+    def test_empty_body_is_rejected_by_default(self) -> None:
+        """Only parsers that opt in may accept a checksum-only response."""
+        message = bytearray(11)
+        message[2] = DeviceType.AC
+        message[9] = MessageType.query
+
+        with pytest.raises(IndexError):
+            MessageResponse(message)
 
     def test_too_short_message(self) -> None:
         """Test a too short message raises MessageLenError."""

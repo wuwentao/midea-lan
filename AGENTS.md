@@ -84,6 +84,60 @@ user-facing harnesses.
 - Recommended dev environment is **uv + a local `.venv`** (`./scripts/setup.sh` or
   `scripts\setup.ps1`); see `.github/CONTRIBUTING.md`.
 
+### Cloud Lua/plugin download workflow
+
+Use `midealan download` to retrieve cloud protocol assets. Run it from a fresh empty
+directory because downloaded Lua and plugin files are written to the current directory.
+From a source checkout, replace `midealan` below with
+`uv run python -m midealan.cli`.
+
+```bash
+# Discover one LAN appliance and use its cloud identity.
+midealan download --cloud "SmartHome" --username USER --password PASSWORD \
+  --host 192.0.2.121
+
+# Resolve one complete serial number directly through the cloud account.
+midealan download --cloud "SmartHome" --username USER --password PASSWORD \
+  --sn SERIAL
+
+# Keep the complete-SN workflow and override only a type it cannot identify.
+midealan download --cloud "SmartHome" --username USER --password PASSWORD \
+  --sn SERIAL --type AC
+
+# A complete serial is not required when type and SN8/appModel are known.
+midealan download --cloud "美的美居" --username USER --password PASSWORD \
+  --type AC --model 22013279 --subtype 8
+
+# Type plus subtype/modelNumber can select subtype/common Lua without SN8.
+midealan download --cloud "美的美居" --username USER --password PASSWORD \
+  --type DB --subtype 16695
+
+# Omit identity selectors to process every appliance in the account.
+midealan download --cloud "SmartHome" --username USER --password PASSWORD
+```
+
+These are parallel choices based on the identity data available. The type/model/subtype
+forms extend the original complete-SN download and must not replace or remove the `--sn`
+path from code, tests, README examples, or device-development guidance.
+
+`--model` is the 8-character SN8/appModel used for Lua and plugin matching,
+not a marketing model name. `--subtype` is the cloud
+`modelNumber`/device `deviceSubType`; it may be numeric or alphanumeric. The CLI creates
+the 32-character serial shape required by the cloud when no complete serial is available.
+Plugin matching needs type plus SN8 and does not use subtype, so subtype-only downloads
+must skip the plugin rather than accept an unrelated generic plugin. `--host` takes
+precedence over other selectors. Account-wide downloads isolate failures per appliance.
+
+Before adding device support, check the exact Lua under
+[`wuwentao/midea-lua`](https://github.com/wuwentao/midea-lua) and use a full GitHub file
+URL in documentation and PR text. The examples above already exist as
+[`T_0000_AC_22013279_2025030601.lua`](https://github.com/wuwentao/midea-lua/blob/main/lua/0xAC/T_0000_AC_22013279_2025030601.lua)
+and
+[`T_0000_DB_41.lua`](https://github.com/wuwentao/midea-lua/blob/main/lua/0xDB/T_0000_DB_41.lua),
+which is the Lua returned for DB subtype `16695`. If the exact Lua is absent, format the
+download with StyLua according to that repository's README and submit a `midea-lua` PR
+first; link the full PR URL from the `midea-lan` PR.
+
 ## Pull request requirements
 
 - Complete `.github/pull_request_template.md`; use N/A with a short reason when a
@@ -96,14 +150,25 @@ user-facing harnesses.
 - PRs should link any related
   [`midea_ac_lan`](https://github.com/wuwentao/midea_ac_lan) issue, regardless of
   its title or change type; explain when no related issue exists.
-- PRs should link a matching `midea_ac_lan` PR when they affect Home Assistant
-  behavior or device support; explain when no integration PR is needed. Do not
-  update the `midea-lan` version in
-  `midea_ac_lan/custom_components/midea_ac_lan/manifest.json`; maintainers update
-  it centrally after release.
-- A merge does not trigger an immediate release. Maintainers accumulate changes,
-  publish `midea-lan` manually on a periodic basis, and then synchronize
-  `midea_ac_lan`.
+- PRs should link a matching `midea_ac_lan` integration PR when they affect Home Assistant
+  behavior or device support; explain when no integration PR is needed. While
+  this `midea-lan` lib PR is unmerged, the integration PR may point the
+  `midea-lan` requirement in its `manifest.json` at the contributor fork/branch
+  for CI and end-to-end testing.
+  The integration manifest is the sole source of its `midea-lan` runtime
+  requirement; CI and local setup install from it. Its `pyproject.toml` and
+  `uv.lock` contain development/test dependencies only and must not include
+  `midea-lan`. After the library PR merges, the integration PR switches only
+  its manifest to `wuwentao/midea-lan@main` unless it already does. Before the
+  integration PR merges, its manifest must reference upstream `main` or a
+  released version containing all library changes it depends on; it must not
+  retain a contributor fork/branch. The library repository's
+  own `uv.lock` remains independent of the integration requirement.
+- A merge does not trigger an immediate library release, and the integration PR
+  does not need to wait for one. Maintainers periodically publish `midea-lan`
+  and then `midea_ac_lan` based on merged PRs: they generate the changelog,
+  update the integration manifest to a released library version containing the
+  merged changes, and publish the integration release.
 - After GitHub Actions finish, verify 100% Codecov patch coverage and wait for the
   automatic CodeRabbit review. Address each actionable comment, reply in its
   thread with the fix and test evidence, and resolve the conversation before merge.

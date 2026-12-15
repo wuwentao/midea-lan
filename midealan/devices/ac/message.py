@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 from enum import IntEnum
 from types import MappingProxyType
 
-from midealan.const import MAX_BYTE_VALUE, DeviceType
+from midealan.const import MAX_BYTE_VALUE, MAX_DOUBLE_BYTE_VALUE, DeviceType
 from midealan.crc8 import calculate
 from midealan.message import (
     ListTypes,
@@ -39,6 +39,10 @@ BB_FRESH_AIR_EXHAUST_SPEED_INDEX = 47
 BB_COMPRESSOR_TARGET_FREQUENCY_INDEX = 10
 BB_COMPRESSOR_FREQUENCY_INDEX = 11
 BB_BASIC_FAN_SPEED_INDEX = 7
+BB_WIRED_FOLLOW_ME_INDEX = 4
+BB_WIRED_FOLLOW_ME_MASK = 0x40
+BB_WIRED_FOLLOW_ME_MIN_PAYLOAD = 16
+BB_FOLLOW_ME_CONTROL_MASK = 0x10
 BB_HUMIDIFY_INDEX = 4
 BB_HUMIDIFY_MASK = 0x01
 BB_TARGET_HUMIDITY_INDEX = 13
@@ -48,6 +52,24 @@ BB_SN8_FLAG_INDEX = 80
 BB_OUTDOOR_TEMPERATURE_HIGH_INDEX = 6
 
 A0_A1_C0_MIN_BODY_LENGTH = 18
+# The notify1/A5 layout was captured from 00000Q1A subtype 0 in issue #318.
+# It is decoded for every AC identity after the framing checks below: byte 1 is
+# the compressor frequency (byte 3 echoes it), bytes 8-9 little-endian are the
+# whole outdoor-unit input power in W, bytes 23-24 are the coil temperatures
+# T2/T3 as (byte - 50) / 2 and byte 25 is the discharge-pipe temperature. The
+# power field holds a ~470 W offset when the compressor is off, so it is
+# reported as 0 W when the frequency is 0. Add an identity restriction only if
+# a future device report demonstrates an incompatible A5 layout.
+A5_MIN_BODY_LENGTH = 27
+A5_FREQUENCY_OFFSET = 1
+A5_FREQUENCY_ECHO_OFFSET = 3
+A5_POWER_OFFSET = 8
+A5_POWER_END = 10
+A5_INDOOR_COIL_OFFSET = 23
+A5_OUTDOOR_COIL_OFFSET = 24
+A5_DISCHARGE_PIPE_OFFSET = 25
+A5_TEMPERATURE_BASE = 50
+A5_TEMPERATURE_DIVISOR = 2
 # Toshiba AC versions 24-30 share these base-status offsets. Their C0/D0
 # bodies differ from the ordinary Midea C0 body despite matching type bytes.
 TOSHIBA_AC_BASE_LENGTH = 22
@@ -123,6 +145,7 @@ AUX_HEATING_PTC_MASK = 0x08
 INDEPENDENT_PTC_SET_MASK = 0x08
 INDEPENDENT_PTC_C0_MASK = 0x40
 INDEPENDENT_PTC_A0_MASK = 0x08
+FOLLOW_ME_C0_MASK = 0x80
 SMART_EYE_A0_MASK = 0x01
 SUB_PROTOCOL_BODY_TEMP_CHECK = 0x80
 TEMP_DECIMAL_MIN_BODY_LENGTH = 20
@@ -131,6 +154,8 @@ XBB_SN8_BYTE_FLAG = 0x31
 XC1_SUBBODY_TYPE_40 = 0x40
 XC1_SUBBODY_TYPE_41 = 0x41
 XC1_SUBBODY_TYPE_42 = 0x42
+XC1_SUBBODY_TYPE_03 = 0x03
+XC1_SUBBODY_TYPE_43 = 0x43
 XC1_SUBBODY_TYPE_44 = 0x44
 XC1_SUBBODY_TYPE_45 = 0x45
 XC1_SUBBODY_TYPE_47 = 0x47
@@ -138,11 +163,26 @@ XC1_SUBBODY_TYPE_INDEX = 3
 XC1_HUMIDITY_INDEX = 4
 # Group 5 byte 10 is non-zero while the outdoor unit is defrosting (heat mode).
 XC1_DEFROST_INDEX = 10
+# Compact group 5 layout captured on Q11, including its inner checksum.
+# Q-family and generic AC 24 Lua share this query. The C1-02 service layout in
+# T_0000_AC_22019023_2022030801.lua uses different offsets and must not match.
+XC1_GROUP_FIVE_DIAGNOSTIC_HEADER = b"\xc1\x21\x01\x45"
+XC1_GROUP_FIVE_DIAGNOSTIC_LENGTH = 22
+XC1_GROUP_FIVE_FAN_TARGET_INDEX = 8
+XC1_GROUP_FIVE_DEFROST_PHASES = frozenset({0, 1, 2, 3})
+XC1_GROUP_FIVE_CURRENT_RUNTIME_INDEX = 13
+XC1_GROUP_FIVE_CURRENT_RUNTIME_STEP_S = 64
+XC1_GROUP_FIVE_RUNTIME_START = 14
+XC1_GROUP_FIVE_RUNTIME_END = 16
+# Neither endpoint has been validated as a usable hours reading.
+XC1_GROUP_FIVE_UNVERIFIED_HOURS = frozenset({0, MAX_DOUBLE_BYTE_VALUE})
 XC1_CONSUMPTION_MIN_LENGTH = 19
 XC1_OPERATING_TIME_MIN_LENGTH = 19
 
 # Group data query: the third payload byte selects the group, 0x40 | group number.
 XC1_GROUP_QUERY_BASE = 0x40
+XC1_GROUP_THREE_FAN_SPEED_INDEX = 10
+XC1_GROUP_THREE_MIN_BODY_LENGTH = XC1_GROUP_THREE_FAN_SPEED_INDEX + 1
 # Minimum body length required to parse each group data response.
 XC1_GROUP_ONE_MIN_LENGTH = 15
 XC1_GROUP_TWO_MIN_LENGTH = 9
@@ -157,8 +197,14 @@ XC1_FAN_SPEED_FACTOR = 8
 # Bit 4 of group 2 byte 8 indicates the condensate water pump is running.
 XC1_WATER_PUMP_MASK = 0x10
 
-BB_FRESH_AIR_CONTROL_BODY_LENGTH = 96
-BB_FRESH_AIR_CONTROL_CURSOR = 15
+BB_SINGLE_CONTROL_BODY_LENGTH = 96
+# The vendor single_control checksum starts at C0, excluding the BB prefix.
+BB_SINGLE_CONTROL_PREFIX = bytes.fromhex("00 01 01 00 00 00 00 00 00 00 00 01")
+BB_SINGLE_CONTROL_HEADER_START = len(BB_SINGLE_CONTROL_PREFIX)
+BB_SINGLE_CONTROL_HEADER = bytes((ListTypes.C0, 0x02, 0x54))
+BB_SINGLE_CONTROL_CURSOR = BB_SINGLE_CONTROL_HEADER_START + len(
+    BB_SINGLE_CONTROL_HEADER,
+)
 BB_FRESH_AIR_INTAKE_SWITCH_MASK = 0x04
 BB_FRESH_AIR_EXHAUST_SWITCH_MASK = 0x08
 BB_FRESH_AIR_INTAKE_CONTROL_SPEED_INDEX = 55
@@ -377,6 +423,7 @@ class CapabilityTag(IntEnum):
     # Live self-clean status. Reported in B0 (set echo) and B1 (query) bodies.
     # The same tag in a B5 capability body only advertises support, not state.
     self_clean = 0x0039
+    unknown_40 = 0x0040
     child_prevent_cold_wind = 0x003A
     error_code = 0x003F
     mode_query = 0x0041
@@ -735,6 +782,12 @@ class GroupTwoQuery(GroupDataQuery):
     """AC message indoor fan query(queryType == "group_data_two")."""
 
     _group = 2
+
+
+class GroupThreeQuery(GroupDataQuery):
+    """AC message outdoor fan query(queryType == "group_data_three")."""
+
+    _group = 3
 
 
 class PowerQuery(GroupDataQuery):
@@ -1129,6 +1182,8 @@ class MessageSubProtocolSet(MessageSubProtocol):
         self.sn8_flag = False
         self.timer = False
         self.prompt_tone = False
+        self.follow_me = False
+        self.wired_follow_me = False
 
     @property
     def _subprotocol_body(self) -> bytearray:
@@ -1145,6 +1200,7 @@ class MessageSubProtocolSet(MessageSubProtocol):
         water_model_temperature_set = int((self.target_temperature - 1) * 2 + 50)
         fan_speed = int(self.fan_speed)
         eco = 0x40 if self.eco_mode else 0
+        follow_me = FOLLOW_ME_C0_MASK if self.follow_me else 0
 
         prompt_tone = 0x01 if self.prompt_tone else 0
         timer = 0x04 if (self.sn8_flag and self.timer) else 0
@@ -1154,11 +1210,11 @@ class MessageSubProtocolSet(MessageSubProtocol):
                 aux_heating,
                 sleep_mode,
                 0x00,
-                0x00,
+                BB_WIRED_FOLLOW_ME_MASK if self.wired_follow_me else 0,
                 mode,
                 target_temperature,
                 fan_speed,
-                0x32,
+                0x32 | follow_me,
                 0x00,
                 0x00,
                 0x00,
@@ -1191,7 +1247,49 @@ class MessageSubProtocolSet(MessageSubProtocol):
         )
 
 
-class SubProtocolFreshAirSet(MessageSubProtocol):
+class _SubProtocolSingleControlSet(MessageSubProtocol):
+    """AC BB C0/02 single-control command."""
+
+    def __init__(self, protocol_version: int) -> None:
+        super().__init__(
+            protocol_version=protocol_version,
+            message_type=MessageType.set,
+            subprotocol_query_type=ListTypes.C0,
+        )
+
+    def _control_body(self) -> bytearray:
+        body = bytearray(BB_SINGLE_CONTROL_BODY_LENGTH)
+        body[:BB_SINGLE_CONTROL_HEADER_START] = BB_SINGLE_CONTROL_PREFIX
+        body[BB_SINGLE_CONTROL_HEADER_START:BB_SINGLE_CONTROL_CURSOR] = (
+            BB_SINGLE_CONTROL_HEADER
+        )
+        return body
+
+    @staticmethod
+    def _with_checksum(body: bytearray) -> bytearray:
+        body[-1] = (-sum(body[BB_SINGLE_CONTROL_HEADER_START:-1])) & MAX_BYTE_VALUE
+        return body
+
+
+class SubProtocolWiredFollowMeSet(_SubProtocolSingleControlSet):
+    """Set follow_body_sense alone using the model's C0/02 enable/value bits."""
+
+    def __init__(self, protocol_version: int, enabled: bool) -> None:
+        """Initialize a wired Follow Me command."""
+        super().__init__(protocol_version)
+        self.enabled = enabled
+
+    @property
+    def _subprotocol_body(self) -> bytearray:
+        body = self._control_body()
+        body[BB_SINGLE_CONTROL_CURSOR] = BB_FOLLOW_ME_CONTROL_MASK
+        body[BB_SINGLE_CONTROL_CURSOR + 1] = (
+            BB_FOLLOW_ME_CONTROL_MASK if self.enabled else 0
+        )
+        return self._with_checksum(body)
+
+
+class SubProtocolFreshAirSet(_SubProtocolSingleControlSet):
     """AC BB C0/02 single-control fresh-air command."""
 
     def __init__(
@@ -1203,26 +1301,16 @@ class SubProtocolFreshAirSet(MessageSubProtocol):
         exhaust: bool = False,
     ) -> None:
         """Initialize a fresh-air intake or exhaust command."""
-        super().__init__(
-            protocol_version=protocol_version,
-            message_type=MessageType.set,
-            subprotocol_query_type=ListTypes.C0,
-        )
+        super().__init__(protocol_version)
         self.power = power
         self.speed = max(1, min(speed, 100))
         self.exhaust = exhaust
 
     @property
     def _subprotocol_body(self) -> bytearray:
-        body = bytearray(BB_FRESH_AIR_CONTROL_BODY_LENGTH)
+        body = self._control_body()
         # BB fresh-air controls are sparse C0/02 payloads. The switch bytes are
         # relative to the control cursor; speed bytes are offsets in that block.
-        body[1] = 0x01
-        body[2] = 0x01
-        body[11] = 0x01
-        body[12] = ListTypes.C0
-        body[13] = 0x02
-        body[14] = 0x54
         switch_mask = (
             BB_FRESH_AIR_EXHAUST_SWITCH_MASK
             if self.exhaust
@@ -1233,13 +1321,12 @@ class SubProtocolFreshAirSet(MessageSubProtocol):
             if self.exhaust
             else BB_FRESH_AIR_INTAKE_CONTROL_SPEED_INDEX
         )
-        body[BB_FRESH_AIR_CONTROL_CURSOR + 6] = switch_mask
-        body[BB_FRESH_AIR_CONTROL_CURSOR + 7] = switch_mask if self.power else 0
-        body[BB_FRESH_AIR_CONTROL_CURSOR + speed_index] = (
+        body[BB_SINGLE_CONTROL_CURSOR + 6] = switch_mask
+        body[BB_SINGLE_CONTROL_CURSOR + 7] = switch_mask if self.power else 0
+        body[BB_SINGLE_CONTROL_CURSOR + speed_index] = (
             BB_FRESH_AIR_SPEED_FLAG | self.speed
         )
-        body[-1] = (-sum(body[12:-1])) & MAX_BYTE_VALUE
-        return body
+        return self._with_checksum(body)
 
 
 class StateSet(MessageACBase):
@@ -1267,6 +1354,7 @@ class StateSet(MessageACBase):
         # Single electric aux-heat (electric heat only). Vendor lua
         # keyP["independent_ptc"], distinct from aux_heating/PTCValue above.
         self.independent_ptc = False
+        self.follow_me = False
         self.eco_mode = False
         self.temp_fahrenheit = False
         self.sleep_mode = False
@@ -1341,6 +1429,7 @@ class StateSet(MessageACBase):
         # Vendor lua: bodyBytes[22] = bit.bor(keyP["independent_ptc"], ...).
         comfort_mode = 0x01 if self.comfort_mode else 0
         independent_ptc = INDEPENDENT_PTC_SET_MASK if self.independent_ptc else 0
+        follow_me = FOLLOW_ME_C0_MASK if self.follow_me else 0
         # Byte 3 timer flag, bytes 4-6 countdown timers
         timer_flag, power_on_timer, power_off_timer, timer_minutes = self._timer_bytes()
 
@@ -1353,7 +1442,7 @@ class StateSet(MessageACBase):
                 power_off_timer,
                 timer_minutes,
                 swing_mode,
-                boost_mode | power_saving,
+                boost_mode | power_saving | follow_me,
                 smart_eye | dry | aux_heating | eco_mode | anion,
                 temp_fahrenheit | sleep_mode | boost_mode_1,
                 0x00,
@@ -1659,6 +1748,37 @@ class XA0Body(MessageBody):
             self.fresh_filter_time_total = body[25] * 256 + body[24]
             self.fresh_filter_time_use = body[16] * 256 + body[15]
             self.fresh_filter_timeout = (body[13] & 0x40) >> 6
+
+
+class A5Body(MessageBody):
+    """AC A5 outdoor-unit telemetry body."""
+
+    def __init__(self, body: bytearray) -> None:
+        """Initialize AC A5 message body."""
+        super().__init__(body)
+        if len(body) < A5_MIN_BODY_LENGTH:
+            return
+        # The A5 frame repeats the compressor frequency at byte 3. Require the
+        # echo so an unrelated A5 body on another model is not misdecoded.
+        if body[A5_FREQUENCY_OFFSET] != body[A5_FREQUENCY_ECHO_OFFSET]:
+            return
+        frequency = body[A5_FREQUENCY_OFFSET]
+        self.compressor_frequency = frequency
+        # A5 carries the whole outdoor-unit input power. The field keeps a
+        # ~470 W offset when the compressor is off, so expose 0 W when the
+        # frequency is 0 instead of a phantom standby load.
+        self.realtime_power = (
+            int.from_bytes(body[A5_POWER_OFFSET:A5_POWER_END], "little")
+            if frequency > 0
+            else 0
+        )
+        self.indoor_coil_temperature = (
+            body[A5_INDOOR_COIL_OFFSET] - A5_TEMPERATURE_BASE
+        ) / A5_TEMPERATURE_DIVISOR
+        self.outdoor_coil_temperature = (
+            body[A5_OUTDOOR_COIL_OFFSET] - A5_TEMPERATURE_BASE
+        ) / A5_TEMPERATURE_DIVISOR
+        self.discharge_pipe_temperature = body[A5_DISCHARGE_PIPE_OFFSET]
 
 
 class XMessageBody(MessageBody):
@@ -2285,6 +2405,8 @@ class StateBody(XMessageBody):
         # midea_ac_lan #1127. If a device is ever confirmed to use this C0 bit
         # for smart_eye, gate per model/subtype instead of reverting globally.
         self.independent_ptc = (body[8] & INDEPENDENT_PTC_C0_MASK) > 0
+        # The IR remote sets this flag when Follow Me supplies room temperature.
+        self.follow_me = (body[8] & FOLLOW_ME_C0_MASK) > 0
         self.natural_wind = (body[9] & 0x2) > 0  # naturalWind
         self.dry = (body[9] & 0x4) > 0  # dryValue
         self.eco_mode = (body[9] & 0x10) > 0  # ecoValue
@@ -2366,6 +2488,13 @@ class GroupBody(MessageBody):
             self._parse_group_one(body)
         elif group_type == XC1_SUBBODY_TYPE_42:
             self._parse_group_two(body)
+        elif group_type in (XC1_SUBBODY_TYPE_03, XC1_SUBBODY_TYPE_43):
+            if len(body) < XC1_GROUP_THREE_MIN_BODY_LENGTH:
+                return
+            # Q11 plugin outDoorIFanSpeed maps Group 3 response byte 10 in 8 RPM units.
+            self.outdoor_fan_actual_speed = (
+                body[XC1_GROUP_THREE_FAN_SPEED_INDEX] * XC1_FAN_SPEED_FACTOR
+            )
         elif group_type == XC1_SUBBODY_TYPE_47:
             self._parse_group_seven(body)
         elif group_type == XC1_SUBBODY_TYPE_40:
@@ -2411,6 +2540,32 @@ class GroupBody(MessageBody):
             self.indoor_humidity = body[4] if body[4] != 0 else None
             if len(body) > XC1_DEFROST_INDEX:
                 self.defrosting = body[XC1_DEFROST_INDEX] != 0
+            if (
+                len(body) == XC1_GROUP_FIVE_DIAGNOSTIC_LENGTH
+                and body.startswith(XC1_GROUP_FIVE_DIAGNOSTIC_HEADER)
+                and calculate(body[:-1]) == body[-1]
+            ):
+                # The plugin reports a fan target, including zero during defrost.
+                self.outdoor_fan_target_speed = (
+                    body[XC1_GROUP_FIVE_FAN_TARGET_INDEX] * XC1_FAN_SPEED_FACTOR
+                )
+                # Q11 engineCurWorkedTime: unsigned 64-second steps, modulo 256.
+                self.compressor_current_runtime = (
+                    body[XC1_GROUP_FIVE_CURRENT_RUNTIME_INDEX]
+                    * XC1_GROUP_FIVE_CURRENT_RUNTIME_STEP_S
+                )
+                # Q11 plugin 3.7.261105: defrostingStep and engineTotalWorkedTime.
+                phase = body[XC1_DEFROST_INDEX]
+                hours = int.from_bytes(
+                    body[XC1_GROUP_FIVE_RUNTIME_START:XC1_GROUP_FIVE_RUNTIME_END],
+                    "little",
+                )
+                self.defrost_phase = (
+                    phase if phase in XC1_GROUP_FIVE_DEFROST_PHASES else None
+                )
+                self.compressor_cumulative_hours = (
+                    None if hours in XC1_GROUP_FIVE_UNVERIFIED_HOURS else hours
+                )
 
     def _parse_group_one(self, body: bytearray) -> None:
         """Parse group 1 data: compressor and refrigerant circuit.
@@ -2498,13 +2653,23 @@ class GroupBody(MessageBody):
 class SubProtocolBody(MessageBody):
     """AC BB message body."""
 
-    def __init__(self, body: bytearray) -> None:
-        """Initializ AC BB message body."""
+    def __init__(self, body: bytearray, *, wired_follow_me: bool = False) -> None:
+        """Initialize AC BB message body."""
         super().__init__(body)
         subprotocol_head = body[:6]
         subprotocol_body = body[6:]
         data_type = subprotocol_head[-1]
         subprotocol_body_len = len(subprotocol_body)
+        # The model's Lua reports follow_body_sense in X11, X20 and F1.
+        # MessageResponse retains one BB trailer byte; it is not payload.
+        if (
+            wired_follow_me
+            and data_type in (ListTypes.X11, ListTypes.X20, ListTypes.F1)
+            and subprotocol_body_len > BB_WIRED_FOLLOW_ME_MIN_PAYLOAD
+        ):
+            self.follow_me = bool(
+                subprotocol_body[BB_WIRED_FOLLOW_ME_INDEX] & BB_WIRED_FOLLOW_ME_MASK,
+            )
         if (
             data_type in (ListTypes.X11, ListTypes.X20)
             and subprotocol_body_len > BB_BASIC_FAN_SPEED_INDEX
@@ -2520,6 +2685,13 @@ class SubProtocolBody(MessageBody):
                 self.mode = 0
             self.target_temperature = (subprotocol_body[6] - 30) / 2
             self.fan_speed = subprotocol_body[7]
+            # MessageResponse retains one BB trailer byte after stripping the
+            # outer frame, so byte 8 is a payload field only beyond that tail.
+            if (
+                not wired_follow_me
+                and subprotocol_body_len > BB_BASIC_FAN_SPEED_INDEX + 2
+            ):
+                self.follow_me = (subprotocol_body[8] & FOLLOW_ME_C0_MASK) > 0
             # Verified on model 22396945 (subtype 1): the X11 status frame
             # carries the humidify switch at byte 4 and the target humidity
             # percentage at byte 13. X20 shares the basic fields above but
@@ -2613,12 +2785,27 @@ class MessageACResponse(MessageResponse):
     power_on_timer: int
     power_off_timer: int
     self_clean_active: bool
+    # Populated by A5Body for a validated notify1/A5 payload.
+    compressor_frequency: int
+    realtime_power: int
+    indoor_coil_temperature: float
+    outdoor_coil_temperature: float
+    discharge_pipe_temperature: int
+    defrosting: bool
+    indoor_humidity: int | None
+    defrost_phase: int | None
+    compressor_cumulative_hours: int | None
+    outdoor_fan_target_speed: int
+    compressor_current_runtime: int
+    outdoor_fan_actual_speed: int
 
     def __init__(
         self,
         message: bytearray,
         power_analysis_method: int = 3,
         new_protocol_temperature: bool = False,
+        *,
+        wired_follow_me: bool = False,
     ) -> None:
         """Initialize AC message response."""
         super().__init__(message)
@@ -2646,6 +2833,19 @@ class MessageACResponse(MessageResponse):
                 )
             else:
                 self.set_body(XA1Body(super().body))
+        # dataType 0x04 and messageBytes[0] 0xA5
+        elif (
+            self.message_type == MessageType.notify1 and self.body_type == ListTypes.A5
+        ):
+            if len(super().body) < A5_MIN_BODY_LENGTH:
+                _LOGGER.debug(
+                    "Skipping notify1 A5 body too short to parse (%d < %d bytes): %s",
+                    len(super().body),
+                    A5_MIN_BODY_LENGTH,
+                    super().body.hex(),
+                )
+            else:
+                self.set_body(A5Body(super().body))
         # parse CapabilitiesQuery/CapabilitiesAdditionalQuery response
         # dataType 0x03 and messageBytes[0] 0xB5
         elif self.message_type == MessageType.query and self.body_type == ListTypes.B5:
@@ -2686,6 +2886,8 @@ class MessageACResponse(MessageResponse):
             and len(super().body) >= BB_MIN_BODY_LENGTH
         ):
             self.used_subprotocol = True
-            self.set_body(SubProtocolBody(super().body))
+            self.set_body(
+                SubProtocolBody(super().body, wired_follow_me=wired_follow_me),
+            )
 
         self.set_attr()

@@ -1,10 +1,12 @@
 """Midea lan devices."""
 
+from collections.abc import Callable, Coroutine
 from importlib import import_module
-from typing import cast
+from typing import Any, cast
 
 from midealan.const import DeviceType, ProtocolVersion
 from midealan.device import MideaDevice
+from midealan.tls import CertBundle
 
 
 def device_selector(
@@ -24,6 +26,12 @@ def device_selector(
     sn8: str | None = None,
     manufacturer_code: str | None = None,
     cloud_name: str | None = None,
+    cert_bundle: CertBundle | None = None,
+    cloud_send_factory: (
+        Callable[[bytes], Coroutine[Any, Any, bytes | None]] | None
+    ) = None,
+    cloud_only: bool = False,
+    protocol_code: int | None = None,
 ) -> MideaDevice:
     """Select and load device."""
     try:
@@ -48,7 +56,20 @@ def device_selector(
             sn8=sn8,
             manufacturer_code=manufacturer_code,
             cloud_name=cloud_name,
+            protocol_code=protocol_code,
         )
+        # Provision the udp_version>=4 TLS certificate bundle after
+        # construction; device subclasses forward MideaDeviceInitKwargs and do
+        # not accept cert_bundle as a constructor argument.
+        device.apply_cert_bundle(cert_bundle)
+        # Install the optional cloud transparent-control coroutine factory the
+        # same way (also kept off the constructor so subclasses need not forward
+        # it).
+        device.set_cloud_send_factory(cloud_send_factory)
+        # Opt the device into cloud-only run mode (no LAN socket, cloud-driven
+        # refresh). Only meaningful together with cloud_send_factory; defaults
+        # off so LAN devices are unaffected.
+        device.set_cloud_only(cloud_only)
     except ModuleNotFoundError:
         device = None
     return cast("MideaDevice", device)

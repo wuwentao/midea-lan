@@ -75,6 +75,8 @@ class TestNewProtocolSet:
             ("target_temperature", 65, 0x07, 65),
             ("whole_tank_heating", True, 0x04, 0x02),
             ("whole_tank_heating", False, 0x04, 0x01),
+            ("double_tank_heating", True, 0x19, 0x02),
+            ("double_tank_heating", False, 0x19, 0x01),
             ("variable_heating", True, 0x10, 0x01),
             ("variable_heating", False, 0x10, 0x00),
             ("sterilization", True, 0x0D, 0x01),
@@ -109,6 +111,30 @@ class TestNewProtocolSet:
         msg = NewProtocolSet(protocol_version=ProtocolVersion.V1)
         setattr(msg, attr, value)
         assert msg._body == bytearray([byte12, byte13])
+
+    @pytest.mark.parametrize(
+        ("eplus", "flag"),
+        [(True, 0x01), (False, 0x00)],
+    )
+    def test_body_eplus(self, eplus: bool, flag: int) -> None:
+        """Test eplus uses the Lua mode-command representation."""
+        msg = NewProtocolSet(protocol_version=ProtocolVersion.V1)
+        msg.eplus = eplus
+        assert msg._body == bytearray(
+            [0x03, flag, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        )
+
+    @pytest.mark.parametrize(
+        ("efficient", "flag"),
+        [(True, 0x10), (False, 0x00)],
+    )
+    def test_body_efficient(self, efficient: bool, flag: int) -> None:
+        """Test efficient uses the Lua mode-command representation."""
+        msg = NewProtocolSet(protocol_version=ProtocolVersion.V1)
+        msg.efficient = efficient
+        assert msg._body == bytearray(
+            [0x03, flag, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        )
 
     @pytest.mark.parametrize(
         ("memory", "flag"),
@@ -158,6 +184,28 @@ class TestMessageSet:
 class TestE2GeneralMessageBody:
     """Test E2 general message body."""
 
+    @pytest.mark.parametrize(
+        ("tank_heat", "expected_bottom", "expected_top"),
+        [
+            (0x01, True, False),
+            (0x02, False, True),
+        ],
+    )
+    def test_tank_heat_bits_follow_lua_protocol(
+        self,
+        tank_heat: int,
+        expected_bottom: bool,
+        expected_top: bool,
+    ) -> None:
+        """Keep the raw bit mapping defined by T_0000_E2_24.lua."""
+        raw = bytearray(17)
+        raw[15] = tank_heat
+
+        body = E2GeneralMessageBody(raw)
+
+        assert body.bottom_heat is expected_bottom
+        assert body.top_heat is expected_top
+
     def test_short_body(self) -> None:
         """Test short body skips the optional trailing fields."""
         raw = bytearray(17)
@@ -183,6 +231,8 @@ class TestE2GeneralMessageBody:
         assert body.in_temperature is None
         assert body.protection is False
         assert body.memory is None
+        assert body.one_egg is None
+        assert body.two_egg is None
         assert not hasattr(body, "day_water_consumption")
         assert not hasattr(body, "water_consumption")
         assert not hasattr(body, "volume")
@@ -215,6 +265,7 @@ class TestE2GeneralMessageBody:
         raw[25] = 0x02  # water consumption high byte
         raw[27] = 5  # volume
         raw[28] = 3  # rate
+        raw[33] = 0x30  # one_egg and two_egg
         raw[34] = 20  # heating power
         body = E2GeneralMessageBody(raw)
         assert body.power is True
@@ -257,6 +308,8 @@ class TestE2GeneralMessageBody:
         assert body.water_consumption == 544
         assert body.volume == 5
         assert body.rate == 300
+        assert body.one_egg is True
+        assert body.two_egg is True
         assert body.heating_power == 2000
 
 

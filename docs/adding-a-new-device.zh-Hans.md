@@ -77,22 +77,46 @@ else:
 美的云端为每个型号提供一个 Lua 文件，定义了每条查询、上报、控制消息的字节布局。
 这是实现的唯一权威来源。
 
-### 2.1 通过序列号（SN）下载 Lua
+### 2.1 通过完整序列号（SN）或其他设备身份信息下载 Lua
 
 使用 `midealan` CLI 的 `download` 命令（完整参数见
 [README](../README_hans.md#下载云端-lua-与插件文件)）。在源码检出环境中，把
 `midealan` 替换为 `uv run python -m midealan.cli`：
 
+能够取得完整 SN 时，下面的 SN 命令仍是主要的直接查询方式；后续 model/subtype
+命令只是新增的并列选择，不会替代完整 SN 下载。
+
 ```bash
 uv run python -m midealan.cli download \
-  --cloud-name "SmartHome" --username "user@example.com" --password "password" \
-  --device-sn "0000005112429652937220340014X2X3"
+  --cloud "SmartHome" --username "user@example.com" --password "password" \
+  --sn "0000005112429652937220340014X2X3"
 ```
 
-若序列号无法正确解析设备类型，用 `--device-type HEX` 显式指定（例如
-`--device-type D9`）。也可用 `--host` 针对某个 LAN 设备下载，或同时省略
-`--host` 与 `--device-sn` 处理整个云账号下的全部设备。Lua（以及在支持时的插件）
-文件会写入当前工作目录 —— 建议使用一个全新的空目录集中保存。
+若序列号无法正确解析设备类型，继续使用同一个 `--sn` 命令，并用 `--type HEX`
+显式补充类型（例如 `--type D9`）。无法取得完整 SN、但已知 8 位 SN8/appModel 时，
+可选择另一种下载方式：
+
+```bash
+uv run python -m midealan.cli download \
+  --cloud "SmartHome" --username "user@example.com" --password "password" \
+  --type AC --model 22013279 --subtype 8
+```
+
+此示例会获取
+[`T_0000_AC_22013279_2025030601.lua`](https://github.com/wuwentao/midea-lua/blob/main/lua/0xAC/T_0000_AC_22013279_2025030601.lua)。
+
+`--subtype` 是设备的 `deviceSubType`（云端 `modelNumber`）；通常为数字，部分
+海外云使用字母数字型号。只有类型与 subtype、没有 `--model` 时仍可匹配
+subtype/通用 Lua，但精确插件需要 SN8。也可用 `--host` 针对某个 LAN 设备下载，或省略
+所有身份参数处理整个云账号下的设备。Lua（以及在支持时的插件）文件会写入当前工作目录
+—— 建议使用一个全新的空目录集中保存。
+
+只使用 subtype 的示例中，DB subtype `16695` 对应
+[`T_0000_DB_41.lua`](https://github.com/wuwentao/midea-lua/blob/main/lua/0xDB/T_0000_DB_41.lua)。
+
+请根据已有信息自行选择：`--host`、完整 `--sn`、完整 SN 加显式 `--type`、
+`--type` + `--model`、`--type` + `--subtype`，或不传选择参数处理整个账号。
+所有方式均继续支持。
 
 ### 2.2 将 Lua 提交到参考仓库
 
@@ -521,15 +545,22 @@ CI 会在多 OS/Python 矩阵（Python 3.12–3.14）上运行完整的 `prek` �
 - **Lua 收录**：如果所需 Lua 尚未收录到 `midea-lua`，请按照该仓库 README 下载并
   先向该仓库提交 PR，然后在 `midea-lan` PR 中链接它。
 - **Home Assistant PR**：同时提交对应的 `midea_ac_lan` PR，并在其中链接当前 PR。
-  不要修改其 `custom_components/midea_ac_lan/manifest.json` 中的 `midea-lan`
-  版本；维护者会在发布后统一处理。不区分改动类型，应链接任何相关的
-  `midea_ac_lan` Issue；不适用时请说明原因。
+  当前 `midea-lan` lib PR 尚未合并时，对应的 `midea_ac_lan` 集成 PR 可以把
+  `custom_components/midea_ac_lan/manifest.json` 指向你的 fork/分支，让 CI 和
+  端到端测试使用尚未发布的代码。集成仓库的 CI 与本地开发环境直接从 manifest 安装
+  运行时依赖；其 `pyproject.toml` 与 `uv.lock` 只包含开发和测试依赖，不包含
+  `midea-lan`。当前 PR 合并后，只需将 manifest 切换到 `wuwentao/midea-lan@main`；如果
+  已经指向上游 `main`，则保持不变。集成 PR 只能在
+  依赖指向上游 `main` 或包含所需全部库改动的正式发布版本时合并，不能保留贡献者fork分支。不区分改动
+  类型，应链接任何相关的 `midea_ac_lan` Issue；不适用时请说明原因。
 - **CodeRabbit**：该 AI 评审会跳过草稿 PR。要让草稿获得评审，评论
   `@coderabbitai review`。逐条处理所有意见，并在对应线程中回复，说明修复方式与
   覆盖它的测试，然后 resolve 对话。
 
-PR 合并后不会立即发布新版本。维护者会积累一批已合并变更后定期手工发布
-`midea-lan`，再统一同步 `midea_ac_lan`。
+lib PR 合并后不会立即发布库版本，但对应的集成 PR 无需等待：合并前基于 fork/分支验证，
+合并后基于上游 `main` 验证即可。维护者会根据已合并的 PR 定期发布 `midea-lan` 和
+`midea_ac_lan`：生成 changelog，将集成 manifest 更新为包含所需库改动的正式版本，并发布
+集成 release。
 
 可参照的范例 PR：
 
@@ -754,7 +785,8 @@ if self.message_type == MessageType.set:
 
 `midea-lan` 是协议库；Home Assistant 集成
 [`midea_ac_lan`](https://github.com/wuwentao/midea_ac_lan) 消费它。库支持该设备
-后，再在 HA 中暴露它（通常是一个依赖库版本发布的独立 PR）：
+后，用一个独立且相互链接的 PR 在 HA 中暴露它。当前库 PR 尚未合并时，该 PR 可依赖
+fork/分支；合并后改用上游 `main`，无需等待库发布：
 
 - **`custom_components/midea_ac_lan/midea_devices.py`**：导入该设备的
   `DeviceAttributes`，并注册一个 `0x<TYPE>:` 条目，包含 `name` 与 `entities`
@@ -786,7 +818,9 @@ D9 对应的集成参见
 - [ ] `uv run prek run --all-files` 通过。
 - [ ] 在特性分支上提 PR，标题为 Conventional Commit，链接 Lua，回复 CodeRabbit
       意见并 resolve 全部对话。
-- [ ] 链接相关的 `midea_ac_lan` Issue 和对应 PR，且不修改 manifest 依赖版本；
-      任一链接不适用时说明原因。
+- [ ] 链接相关的 `midea_ac_lan` Issue 和对应 PR；当前库 PR 尚未合并时，其 manifest
+      可使用 fork/分支运行 CI。
+- [ ] 集成 PR 合并前，其 manifest 使用 `wuwentao/midea-lan@main` 或包含所需全部库改动的
+      正式发布版本，不能保留贡献者fork分支。
 - [ ] （若在 HA 中暴露）更新 `midea_ac_lan` 的设备条目、翻译、文档与 README。
 </content>

@@ -23,7 +23,12 @@ from midealan.devices.e2.message import (
 class TestMideaE2Device:
     """Test Midea E2 Device."""
 
-    def _device(self, customize: str = "", subtype: int = 1) -> MideaE2Device:
+    def _device(
+        self,
+        customize: str = "",
+        subtype: int = 1,
+        model: str = "test_model",
+    ) -> MideaE2Device:
         return MideaE2Device(
             name="Test Device",
             device_id=1,
@@ -32,7 +37,7 @@ class TestMideaE2Device:
             token="AA",
             key="BB",
             device_protocol=ProtocolVersion.V1,
-            model="test_model",
+            model=model,
             subtype=subtype,
             customize=customize,
         )
@@ -241,6 +246,74 @@ class TestMideaE2Device:
         assert status[DeviceAttributes.current_temperature.value] == 65
         assert status[DeviceAttributes.target_temperature.value] == 75
 
+    @pytest.mark.parametrize(
+        ("model", "subtype", "expected_bottom", "expected_top"),
+        [
+            ("510003CN", E2SubType.T255, False, True),
+            ("other", E2SubType.T255, True, False),
+            ("510003CN", 1, True, False),
+        ],
+    )
+    def test_process_message_reverses_tank_heat_for_verified_device_only(
+        self,
+        model: str,
+        subtype: int,
+        expected_bottom: bool,
+        expected_top: bool,
+    ) -> None:
+        """Reverse tank-heater states only for model 510003CN subtype 255."""
+
+        class FakeMessage:
+            bottom_heat = True
+            top_heat = False
+
+        device = self._device(model=model, subtype=subtype)
+        with patch(
+            "midealan.devices.e2.MessageE2Response",
+            return_value=FakeMessage(),
+        ):
+            status = device.process_message(b"")
+
+        assert status[DeviceAttributes.bottom_heat.value] is expected_bottom
+        assert status[DeviceAttributes.top_heat.value] is expected_top
+
+    @pytest.mark.parametrize(
+        ("model", "subtype", "one_egg", "two_egg", "expected"),
+        [
+            ("51032DV5", E2SubType.T123, True, False, False),
+            ("51032DV5", E2SubType.T123, False, True, True),
+            ("51032DV5", E2SubType.T123, False, False, False),
+            ("other", E2SubType.T123, False, True, False),
+            ("51032DV5", 1, False, True, False),
+        ],
+    )
+    def test_process_message_maps_double_tank_status_for_verified_device_only(
+        self,
+        model: str,
+        subtype: int,
+        one_egg: bool,
+        two_egg: bool,
+        expected: bool,
+    ) -> None:
+        """Map one_egg/two_egg only for model 51032DV5 subtype 123."""
+
+        class FakeMessage:
+            whole_tank_heating = False
+            one_egg = False
+            two_egg = False
+
+        message = FakeMessage()
+        message.one_egg = one_egg
+        message.two_egg = two_egg
+        device = self._device(model=model, subtype=subtype)
+        with patch(
+            "midealan.devices.e2.MessageE2Response",
+            return_value=message,
+        ):
+            status = device.process_message(b"")
+
+        assert status[DeviceAttributes.whole_tank_heating.value] is expected
+
     def test_temperature_round_trips(self) -> None:
         """What is written must read back unchanged, in both modes."""
         for customize in ("", '{"precision_halves": true}'):
@@ -316,3 +389,57 @@ class TestMideaE2Device:
             message = mock_build_send.call_args[0][0]
         assert isinstance(message, NewProtocolSet)
         assert message.sterilization is True
+
+    def test_set_eplus_uses_mode_command(self) -> None:
+        """Test eplus is sent with the Lua mode command."""
+        device = self._device('{"old_protocol": "false"}')
+        with patch.object(device, "build_send") as mock_build_send:
+            device.set_attribute(DeviceAttributes.eplus.value, True)
+            mock_build_send.assert_called_once()
+            message = mock_build_send.call_args[0][0]
+        assert isinstance(message, NewProtocolSet)
+        assert message.eplus is True
+        assert message._body == bytearray(
+            [0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        )
+
+    def test_set_efficient_uses_mode_command(self) -> None:
+        """Test efficient is sent with the Lua mode command."""
+        device = self._device('{"old_protocol": "false"}')
+        with patch.object(device, "build_send") as mock_build_send:
+            device.set_attribute(DeviceAttributes.efficient.value, True)
+            mock_build_send.assert_called_once()
+            message = mock_build_send.call_args[0][0]
+        assert isinstance(message, NewProtocolSet)
+        assert message.efficient is True
+        assert message._body == bytearray(
+            [0x03, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        )
+
+    @pytest.mark.parametrize("customize", ["", '{"old_protocol": "true"}'])
+    def test_set_whole_tank_uses_double_tank_command_for_51032dv5(
+        self,
+        customize: str,
+    ) -> None:
+        """51032DV5 subtype 123 always uses the plugin's property 0x19."""
+        device = self._device(
+            customize,
+            model="51032DV5",
+            subtype=E2SubType.T123,
+        )
+        with patch.object(device, "build_send") as mock_build_send:
+            device.set_attribute(DeviceAttributes.whole_tank_heating.value, True)
+            message = mock_build_send.call_args[0][0]
+
+        assert isinstance(message, NewProtocolSet)
+        assert message._body == bytearray([0x19, 0x02])
+
+    def test_set_whole_tank_keeps_existing_command_for_other_devices(self) -> None:
+        """Other E2 devices keep the half_heat/whole_heat property 0x04."""
+        device = self._device('{"old_protocol": "false"}', subtype=E2SubType.T123)
+        with patch.object(device, "build_send") as mock_build_send:
+            device.set_attribute(DeviceAttributes.whole_tank_heating.value, True)
+            message = mock_build_send.call_args[0][0]
+
+        assert isinstance(message, NewProtocolSet)
+        assert message._body == bytearray([0x04, 0x02])

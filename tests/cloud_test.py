@@ -424,15 +424,13 @@ class CloudTest(IsolatedAsyncioTestCase):
         response.read = AsyncMock(return_value=b'{"code": 1306, "msg": "async"}')
         cloud._session.request = AsyncMock(return_value=response)
         assert (
-            await cloud._api_request(endpoint=TRANSPARENT_SEND_ALIAS, data={})
-            is None
+            await cloud._api_request(endpoint=TRANSPARENT_SEND_ALIAS, data={}) is None
         )
         assert cloud.last_api_code == 1306
 
         response.read = AsyncMock(return_value=b'{"code": 40002, "msg": "expired"}')
         assert (
-            await cloud._api_request(endpoint=TRANSPARENT_SEND_ALIAS, data={})
-            is None
+            await cloud._api_request(endpoint=TRANSPARENT_SEND_ALIAS, data={}) is None
         )
         assert cloud.last_api_code == 40002
 

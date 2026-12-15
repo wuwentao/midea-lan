@@ -170,7 +170,6 @@ class MideaE2Device(MideaDevice):
         self._default_precision_halves = False
         self._default_heating_power_multiplier = 1.0
         self._heating_power_multiplier = self._default_heating_power_multiplier
-        self._power_on_temperature_refresh = False
         self.set_customize(customize)
 
     @property
@@ -283,6 +282,12 @@ class MideaE2Device(MideaDevice):
             )
             return
         step = self._temperature_step or self._default_temperature_step
+        # New-protocol temperature payloads use an integer Celsius byte unless
+        # half-degree precision is enabled. Keep a positive custom step
+        # distinguishable after serialization so the refresh changes the wire
+        # value (the plugin uses a one-degree picker for this model).
+        if step > 0 and not self._precision_halves:
+            step = max(step, 1.0)
         refreshed = target - step if target >= E2_TEMPERATURE_MAX else target + step
         refreshed = max(E2_TEMPERATURE_MIN, min(E2_TEMPERATURE_MAX, refreshed))
         if refreshed == target:
@@ -310,7 +315,6 @@ class MideaE2Device(MideaDevice):
                 if (
                     bool(value)
                     and not self._attributes[DeviceAttributes.power]
-                    and self._power_on_temperature_refresh
                     and self._normalize_old_protocol(self._old_protocol)
                     == OldProtocol.false
                     and (str(self.model), int(self.subtype))
@@ -355,7 +359,6 @@ class MideaE2Device(MideaDevice):
         self._temperature_step = self._default_temperature_step
         self._precision_halves = self._default_precision_halves
         self._heating_power_multiplier = self._default_heating_power_multiplier
-        self._power_on_temperature_refresh = False
         if customize and len(customize) > 0:
             try:
                 params = json.loads(customize)
@@ -373,10 +376,6 @@ class MideaE2Device(MideaDevice):
                     )
                     if math.isfinite(heating_power_multiplier):
                         self._heating_power_multiplier = heating_power_multiplier
-                if params and "power_on_temperature_refresh" in params:
-                    self._power_on_temperature_refresh = (
-                        params["power_on_temperature_refresh"] is True
-                    )
             except Exception:
                 _LOGGER.exception("[%s] Set customize error", self.device_id)
             self.update_all(
@@ -385,7 +384,6 @@ class MideaE2Device(MideaDevice):
                     "old_protocol": self._old_protocol,
                     "precision_halves": self._precision_halves,
                     "heating_power_multiplier": self._heating_power_multiplier,
-                    "power_on_temperature_refresh": self._power_on_temperature_refresh,
                 },
             )
 

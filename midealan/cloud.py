@@ -430,9 +430,15 @@ class MideaCloud:
         self._login_valid = False
         self._login_failures = 0
         self._login_retry_at = 0.0
+        self._last_api_code: int | None = None
 
     def _make_general_data(self) -> dict[Any, Any]:
         return {}
+
+    @property
+    def last_api_code(self) -> int | None:
+        """Return the business code from the most recent API response."""
+        return self._last_api_code
 
     async def _api_request(
         self,
@@ -440,6 +446,7 @@ class MideaCloud:
         data: dict[str, Any],
         header: dict[str, Any] | None = None,
     ) -> dict | None:
+        self._last_api_code = None
         header = header or {}
         if not data.get("reqId"):
             data.update({"reqId": token_hex(16)})
@@ -502,6 +509,7 @@ class MideaCloud:
                 endpoint,
             )
             return None
+        self._last_api_code = code
 
         payload = response.get("data")
         if code == 0 and not isinstance(payload, dict):

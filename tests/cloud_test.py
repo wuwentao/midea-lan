@@ -417,6 +417,25 @@ class CloudTest(IsolatedAsyncioTestCase):
         assert len(logs.output) == 3
         assert session.request.await_count == 3
 
+    async def test_midea_cloud_api_request_records_business_code(self) -> None:
+        """Retain the business result code when a nonzero response has no data."""
+        cloud = TransparentSendTest._cloud()
+        response = Mock()
+        response.read = AsyncMock(return_value=b'{"code": 1306, "msg": "async"}')
+        cloud._session.request = AsyncMock(return_value=response)
+        assert (
+            await cloud._api_request(endpoint=TRANSPARENT_SEND_ALIAS, data={})
+            is None
+        )
+        assert cloud.last_api_code == 1306
+
+        response.read = AsyncMock(return_value=b'{"code": 40002, "msg": "expired"}')
+        assert (
+            await cloud._api_request(endpoint=TRANSPARENT_SEND_ALIAS, data={})
+            is None
+        )
+        assert cloud.last_api_code == 40002
+
     async def test_get_preset_account_cloud(self) -> None:
         """Test get preset cloud account."""
         credentials = get_preset_account_cloud()

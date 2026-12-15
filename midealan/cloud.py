@@ -1,5 +1,6 @@
 """Midea Lan cloud."""
 
+import asyncio
 import base64
 import json
 import logging
@@ -12,8 +13,9 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from http import HTTPStatus
 from pathlib import Path
-from secrets import token_hex
+from secrets import SystemRandom, token_hex
 from typing import Any, cast
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import aiofiles
 from aiohttp import ClientConnectionError, ClientError, ClientSession, ClientTimeout
@@ -30,6 +32,19 @@ from .security import (
 from .tls import CertBundle, build_csr, generate_ec_keypair
 
 SN8_MIN_SERIAL_LENGTH = 17
+
+# Login failures are commonly caused by a temporary cloud or account-side
+# rejection. Retrying immediately can trigger account security controls,
+# especially when several appliances share one account. Keep the retry schedule
+# bounded and add a small jitter so concurrent devices do not synchronize.
+CLOUD_LOGIN_BACKOFF_SECONDS = (30, 60, 120, 300, 900)
+CLOUD_LOGIN_BACKOFF_JITTER = 0.1
+_LOGIN_RANDOM = SystemRandom()
+_LOGIN_BACKOFF_STATE: dict[tuple[str, str], tuple[int, float]] = {}
+_LOGIN_LOCKS: WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    WeakValueDictionary[tuple[str, str], Lock],
+] = WeakKeyDictionary()
 
 
 def _normalize_model_number(value: object) -> int | str:
@@ -417,9 +432,16 @@ class MideaCloud:
         self._access_token: str | None = None
         self._uid: str | None = None
         self._login_id = ""
+        self._login_valid = False
+        self._last_api_code: int | None = None
 
     def _make_general_data(self) -> dict[Any, Any]:
         return {}
+
+    @property
+    def last_api_code(self) -> int | None:
+        """Return the business code from the most recent API response."""
+        return self._last_api_code
 
     async def _api_request(
         self,
@@ -427,6 +449,7 @@ class MideaCloud:
         data: dict[str, Any],
         header: dict[str, Any] | None = None,
     ) -> dict | None:
+        self._last_api_code = None
         header = header or {}
         if not data.get("reqId"):
             data.update({"reqId": token_hex(16)})
@@ -489,6 +512,7 @@ class MideaCloud:
                 endpoint,
             )
             return None
+        self._last_api_code = code
 
         payload = response.get("data")
         if code == 0 and not isinstance(payload, dict):
@@ -523,6 +547,53 @@ class MideaCloud:
     async def login(self) -> bool:
         """Authenticate."""
         raise NotImplementedError
+
+    async def login_with_backoff(self) -> bool:
+        """Authenticate once, with account-safe backoff after failures.
+
+        A cloud sender may ask for authentication from several appliance
+        refresh tasks at once. Serialize those calls and suppress attempts
+        during the capped backoff window so one rejected account cannot cause a
+        tight login loop or a notification storm.
+        """
+        key = (type(self).__name__, self._account)
+        loop_locks = _LOGIN_LOCKS.setdefault(
+            asyncio.get_running_loop(),
+            WeakValueDictionary(),
+        )
+        lock = loop_locks.setdefault(key, Lock())
+        async with lock:
+            if self._login_valid:
+                return True
+            failures, retry_at = _LOGIN_BACKOFF_STATE.get(key, (0, 0.0))
+            remaining = retry_at - time.monotonic()
+            if remaining > 0:
+                _LOGGER.debug(
+                    "Cloud login backoff active for %.1f seconds",
+                    remaining,
+                )
+                return False
+            success = await self.login()
+            if success:
+                self._login_valid = True
+                _LOGIN_BACKOFF_STATE.pop(key, None)
+                return True
+            index = min(
+                failures,
+                len(CLOUD_LOGIN_BACKOFF_SECONDS) - 1,
+            )
+            delay = CLOUD_LOGIN_BACKOFF_SECONDS[index]
+            jitter = _LOGIN_RANDOM.uniform(0.0, delay * CLOUD_LOGIN_BACKOFF_JITTER)
+            retry_at = time.monotonic() + delay + jitter
+            _LOGIN_BACKOFF_STATE[key] = (
+                failures + 1,
+                retry_at,
+            )
+            return False
+
+    def invalidate_login(self) -> None:
+        """Forget a session after the cloud rejects a transparent request."""
+        self._login_valid = False
 
     @staticmethod
     async def get_default_keys() -> dict[int, dict[str, Any]]:

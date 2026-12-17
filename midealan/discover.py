@@ -16,6 +16,7 @@ from defusedxml import ElementTree
 
 from .const import DeviceType, ProtocolVersion
 from .exceptions import ElementMissing, MideaLanError
+from .legacy import build_login
 from .security import LocalSecurity
 
 _LOGGER = logging.getLogger(__name__)
@@ -95,67 +96,6 @@ BROADCAST_MSG = bytearray(
         0x8E,
         0x92,
         0xE5,
-    ],
-)
-
-DEVICE_INFO_MSG = bytearray(
-    [
-        0x5A,
-        0x5A,
-        0x15,
-        0x00,
-        0x00,
-        0x38,
-        0x00,
-        0x04,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x27,
-        0x33,
-        0x05,
-        0x13,
-        0x06,
-        0x14,
-        0x14,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x03,
-        0xE8,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0xCA,
-        0x8D,
-        0x9B,
-        0xF9,
-        0xA0,
-        0x30,
-        0x1A,
-        0xE3,
-        0xB7,
-        0xE4,
-        0x2D,
-        0x53,
-        0x49,
-        0x47,
-        0x62,
-        0xBE,
     ],
 )
 
@@ -527,7 +467,7 @@ def _parse_discover_response(
             m["apc_sn"],
             str(hex(int(m["apc_type"])))[2:],
         )
-        response = get_device_info(ip, int(port))
+        response = get_device_info(ip, int(port), sn)
         device_id = get_id_from_response(response)
         if len(sn) == SERIAL_TYPE1_LENGTH:
             model = sn[9:17]
@@ -730,9 +670,10 @@ def bytes2port(value_bytes: bytes | bytearray | None) -> int:
     return i
 
 
-def get_device_info(device_ip: str, device_port: int) -> bytearray:
-    """Get device info."""
+def get_device_info(device_ip: str, device_port: int, sn: str) -> bytearray:
+    """Log in to an SK-101 (V1) module and return the reply with its XML."""
     response = bytearray(0)
+    login = build_login(sn)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.settimeout(8)
@@ -742,9 +683,9 @@ def get_device_info(device_ip: str, device_port: int) -> bytearray:
                 "Sending to %s:%s %s",
                 device_ip,
                 device_port,
-                DEVICE_INFO_MSG.hex(),
+                login.hex(),
             )
-            sock.sendall(DEVICE_INFO_MSG)
+            sock.sendall(login)
             response = bytearray(sock.recv(512))
     except TimeoutError:
         _LOGGER.warning(

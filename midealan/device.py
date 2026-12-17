@@ -13,6 +13,17 @@ from typing_extensions import deprecated
 
 from .const import DeviceType, ProtocolVersion
 from .exceptions import MessageWrongFormat, MideaLanError, SocketException
+from .legacy import (
+    LEGACY_HEADER_LENGTH,
+    LEGACY_QUERY_TIMEOUT,
+    LegacySession,
+    build_data,
+    build_login,
+    fetch_frames,
+    frame_length,
+    frame_payload,
+    parse_login_reply,
+)
 from .message import (
     TOSHIBA_FRAME_MAGIC,
     MessageApplianceResponse,
@@ -140,6 +151,10 @@ class NoSupportedProtocol(Exception):
 
 class DeviceAttributes(StrEnum):
     """Device attributes."""
+
+
+class _NoApplianceReplyError(TimeoutError):
+    """The Wi-Fi module reports that the appliance did not answer."""
 
 
 class MessageResult(IntEnum):
@@ -303,6 +318,8 @@ class MideaDevice:
         self._cert_bundle: CertBundle | None = None
         self._tls_enabled = False
         self._tls_codec: MSDatagram | None = None
+        # Session of the SK-101 (V1) module after authenticate_legacy().
+        self._legacy_session: LegacySession | None = None
         # Optional cloud control fallback: when the LAN socket is unavailable
         # (e.g. a udp_version>=4 "TLS" device whose data channel never answers),
         # ``device_selector`` can inject a coroutine factory via
@@ -559,6 +576,8 @@ class MideaDevice:
                 await self.authenticate_tls()
             elif self._device_protocol_version == ProtocolVersion.V3:
                 await self.authenticate()
+            elif self._device_protocol_version == ProtocolVersion.V1:
+                await self.authenticate_legacy()
             # 1. midea_ac_lan add device verify token with connect and auth
             # 2. init connection, check_protocol
             if check_protocol:
@@ -662,6 +681,38 @@ class MideaDevice:
             response.hex(),
         )
         _LOGGER.debug("[%s] Authentication success", self._device_id)
+
+    async def authenticate_legacy(self) -> None:
+        """Log in to an SK-101 (V1) module. See midealan.legacy."""
+        writer, reader = self._writer, self._reader
+        if writer is None or reader is None:
+            raise SocketException
+        if self._serial_number is None:
+            _LOGGER.warning(
+                "[%s] V1 login needs the module serial number",
+                self._device_id,
+            )
+            raise AuthException
+        writer.write(build_login(self._serial_number))
+        try:
+            header = await asyncio.wait_for(
+                reader.readexactly(LEGACY_HEADER_LENGTH),
+                timeout=SOCKET_TIMEOUT,
+            )
+            body = await asyncio.wait_for(
+                reader.readexactly(frame_length(header) - LEGACY_HEADER_LENGTH),
+                timeout=SOCKET_TIMEOUT,
+            )
+            session = parse_login_reply(header + body)
+        except (asyncio.IncompleteReadError, ValueError, MideaLanError) as exc:
+            _LOGGER.warning("[%s] V1 login failed: %s", self._device_id, exc)
+            raise AuthException from exc
+        with self._stream_state_lock:
+            if self._writer is not writer:
+                raise SocketException("V1 login belongs to a stale stream")
+            self._legacy_session = session
+        self._query_timeout = LEGACY_QUERY_TIMEOUT
+        _LOGGER.debug("[%s] V1 login success", self._device_id)
 
     async def _recv_8370_auth_frame(
         self,
@@ -1083,7 +1134,12 @@ class MideaDevice:
             else:
                 self.send_message_tls(bytes(data), query=query, on_sent=on_sent)
             return
-        msg = PacketBuilder(self._device_id, data).finalize()
+        session = self._legacy_session
+        msg = (
+            build_data(session, bytes(data))
+            if session is not None
+            else PacketBuilder(self._device_id, data).finalize()
+        )
         if on_sent is None:
             self.send_message(msg, query=query)
         else:
@@ -1222,6 +1278,8 @@ class MideaDevice:
                 raise ConnectionResetError("Connection closed by peer.")
             self._message_received()
             result = self.parse_message(msg)
+            if result == MessageResult.TIMEOUT:
+                raise _NoApplianceReplyError
             if self._query_reply_ready(result):
                 break
             # Prevent infinite loop: keep reading only while frames are still
@@ -1259,8 +1317,12 @@ class MideaDevice:
         while True:
             try:
                 await self._await_query_reply()
-            except TimeoutError:
-                if attempt < max_attempts:
+            except TimeoutError as exc:
+                # A V1 module that reports no appliance reply is final.
+                if attempt < max_attempts and not isinstance(
+                    exc,
+                    _NoApplianceReplyError,
+                ):
                     _LOGGER.debug(
                         "[%s] Probe for %s timed out (%s/%s), retrying",
                         self._device_id,
@@ -1772,10 +1834,76 @@ class MideaDevice:
                 )
         return MessageResult.SUCCESS if dispatched else MessageResult.PADDING
 
+    def _parse_legacy_message(self, msg: bytes) -> MessageResult:
+        """Parse the frames of an SK-101 (V1) session."""
+        frames, self._buffer = fetch_frames(self._buffer + msg)
+        result = MessageResult.PADDING
+        for frame in frames:
+            payload = frame_payload(frame)
+            if payload == b"":
+                # The module gave up on the appliance: the query has no reply.
+                if result == MessageResult.PADDING:
+                    result = MessageResult.TIMEOUT
+                continue
+            # The module also forwards frames such as the 0x0D network status,
+            # which no device message decodes.
+            if (
+                payload is None
+                or len(payload) <= MESSAGE_TYPE_INDEX
+                or payload[MESSAGE_TYPE_INDEX] not in MessageType
+            ):
+                _LOGGER.debug("[%s] Ignored V1 frame %s", self._device_id, frame.hex())
+            else:
+                self._dispatch_appliance_frame(bytearray(payload))
+                result = MessageResult.SUCCESS
+        return result
+
+    def _dispatch_appliance_frame(self, decrypted: bytearray) -> None:
+        """Process one plain appliance frame and publish its status."""
+        try:
+            cont = True
+            if self._appliance_query:
+                cont = self.pre_process_message(decrypted)
+            if cont:
+                _LOGGER.debug(
+                    "[%s] process message %s for device %s,"
+                    "model %s, subtype %s, "
+                    "device protocol %s, message protocol %s",
+                    self._device_id,
+                    decrypted.hex(),
+                    self._device_name,
+                    self._model,
+                    self._subtype,
+                    self._device_protocol_version,
+                    self._message_protocol_version,
+                )
+                status = self.process_message(bytes(decrypted))
+                if len(status) > 0:
+                    self.update_all(status)
+                else:
+                    _LOGGER.debug(
+                        "[%s] Unidentified protocol",
+                        self._device_id,
+                    )
+        except Exception:
+            _LOGGER.exception(
+                "[%s] Error in process message %s, "
+                "model %s, subtype %s, "
+                "device protocol %s, message protocol %s",
+                self._device_id,
+                decrypted.hex(),
+                self._model,
+                self._subtype,
+                self._device_protocol_version,
+                self._message_protocol_version,
+            )
+
     def parse_message(self, msg: bytes) -> MessageResult:
         """Parse message."""
         if self._tls_enabled:
             return self._parse_tls_message(msg)
+        if self._legacy_session is not None:
+            return self._parse_legacy_message(msg)
         if self._device_protocol_version == ProtocolVersion.V3:
             messages, self._buffer = self._security.decode_8370(self._buffer + msg)
         else:
@@ -1792,44 +1920,9 @@ class MideaDevice:
             elif len(message) > MIN_MSG_LENGTH:
                 cryptographic = bytes(message[40:-16])
                 if payload_len % 16 == 0:
-                    decrypted: bytearray = self._security.aes_decrypt(cryptographic)
-                    try:
-                        cont = True
-                        if self._appliance_query:
-                            cont = self.pre_process_message(decrypted)
-                        if cont:
-                            _LOGGER.debug(
-                                "[%s] process message %s for device %s,"
-                                "model %s, subtype %s, "
-                                "device protocol %s, message protocol %s",
-                                self._device_id,
-                                decrypted.hex(),
-                                self._device_name,
-                                self._model,
-                                self._subtype,
-                                self._device_protocol_version,
-                                self._message_protocol_version,
-                            )
-                            status = self.process_message(bytes(decrypted))
-                            if len(status) > 0:
-                                self.update_all(status)
-                            else:
-                                _LOGGER.debug(
-                                    "[%s] Unidentified protocol",
-                                    self._device_id,
-                                )
-                    except Exception:
-                        _LOGGER.exception(
-                            "[%s] Error in process message %s, "
-                            "model %s, subtype %s, "
-                            "device protocol %s, message protocol %s",
-                            self._device_id,
-                            decrypted.hex(),
-                            self._model,
-                            self._subtype,
-                            self._device_protocol_version,
-                            self._message_protocol_version,
-                        )
+                    self._dispatch_appliance_frame(
+                        self._security.aes_decrypt(cryptographic),
+                    )
                 else:
                     _LOGGER.warning(
                         "[%s] Illegal payload, "
@@ -1996,6 +2089,12 @@ class MideaDevice:
             frame = self._tls_codec.encode(b"", MSG_TYPE_HEARTBEAT)
             self.send_message_v2(frame)
             return
+        if self._legacy_session is not None:
+            # The NetHome app has no known V1 heartbeat, so a status query keeps
+            # the link open. The periodic refresh does that unless it is off.
+            if self._refresh_interval <= 0:
+                self.queue_refresh()
+            return
         msg = PacketBuilder(self._device_id, bytearray([0x00])).finalize(msg_type=0)
         self.send_message(msg)
 
@@ -2139,6 +2238,7 @@ class MideaDevice:
             self._writer = None
             self._stream_loop = None
             self._tls_codec = None
+            self._legacy_session = None
             # Keep session teardown atomic with endpoint detachment and with
             # authenticate() publishing a newly derived classic-V3 key.
             self._security.reset_8370_session()

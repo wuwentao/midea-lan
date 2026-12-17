@@ -490,7 +490,7 @@ class TestSupportVerdict:
             return_value=_build_id_response(),
         ) as mock_info:
             device_id, device = _parse_discover_response(sock, {})
-        mock_info.assert_called_once_with(DEVICE_IP, DEVICE_PORT)
+        mock_info.assert_called_once_with(DEVICE_IP, DEVICE_PORT, sn)
         assert device_id == 0x78563412
         assert device == {
             "device_id": 0x78563412,
@@ -810,9 +810,12 @@ class TestGetDeviceInfo:
         mock_socket = MagicMock()
         mock_socket.__enter__.return_value = sock
         with patch("midealan.discover.socket.socket", return_value=mock_socket):
-            assert get_device_info(DEVICE_IP, DEVICE_PORT) == bytearray(b"\x12\x34")
+            assert get_device_info(DEVICE_IP, DEVICE_PORT, "SN") == bytearray(
+                b"\x12\x34",
+            )
         sock.connect.assert_called_once_with((DEVICE_IP, DEVICE_PORT))
-        sock.sendall.assert_called_once()
+        # The login frame (type 0x0004) carries the MD5 proof of the serial.
+        assert sock.sendall.call_args.args[0][6:8] == b"\x00\x04"
 
     @pytest.mark.parametrize("exception", [TimeoutError, OSError])
     def test_get_device_info_errors(self, exception: type[Exception]) -> None:
@@ -822,7 +825,7 @@ class TestGetDeviceInfo:
         mock_socket = MagicMock()
         mock_socket.__enter__.return_value = sock
         with patch("midealan.discover.socket.socket", return_value=mock_socket):
-            assert get_device_info(DEVICE_IP, DEVICE_PORT) == bytearray(0)
+            assert get_device_info(DEVICE_IP, DEVICE_PORT, "SN") == bytearray(0)
 
 
 def _mock_ip(

@@ -4562,22 +4562,36 @@ class TestMideaDeviceLegacy:
         assert self.device._legacy_session is None
 
     @pytest.mark.asyncio
-    async def test_authenticate_legacy_rejected(self) -> None:
-        """A rejected login raises AuthException."""
-        self._login_streams(_legacy_reply(0x8004, 11))
-        with pytest.raises(AuthException):
-            await self.device.authenticate_legacy()
+    @pytest.mark.parametrize(
+        "read_result",
+        [
+            # The module rejects the login (result 11).
+            [_legacy_reply(0x8004, 11)[:40], _legacy_reply(0x8004, 11)[40:]],
+            # A V1 module without this login does not answer.
+            TimeoutError,
+        ],
+    )
+    async def test_authenticate_legacy_fallback(self, read_result: object) -> None:
+        """A failed login keeps the plain V1 transport."""
+        reader, _ = self._login_streams(b"")
+        reader.readexactly = AsyncMock(side_effect=read_result)
+        await self.device.authenticate_legacy()
         assert self.device._legacy_session is None
+        with patch.object(self.device, "send_message") as send:
+            self.device.build_send(MessageQueryAppliance(DeviceType.AC))
+        # The plain V1 frame: little-endian 5a5a0111 envelope.
+        assert send.call_args.args[0][:4] == b"\x5a\x5a\x01\x11"
 
     @pytest.mark.asyncio
     async def test_authenticate_legacy_no_socket_or_serial(self) -> None:
-        """No socket raises SocketException; no serial raises AuthException."""
+        """No socket raises SocketException; no serial keeps plain V1."""
         with pytest.raises(SocketException):
             await self.device.authenticate_legacy()
-        self._login_streams(b"")
+        _, writer = self._login_streams(b"")
         self.device._serial_number = None
-        with pytest.raises(AuthException):
-            await self.device.authenticate_legacy()
+        await self.device.authenticate_legacy()
+        assert self.device._legacy_session is None
+        writer.write.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_authenticate_legacy_stale_stream(self) -> None:

@@ -683,16 +683,20 @@ class MideaDevice:
         _LOGGER.debug("[%s] Authentication success", self._device_id)
 
     async def authenticate_legacy(self) -> None:
-        """Log in to an SK-101 (V1) module. See midealan.legacy."""
+        """Log in to an SK-101 (V1) module. See midealan.legacy.
+
+        If the login is not possible, keep the plain V1 transport, so that a
+        V1 module without this login works as before.
+        """
         writer, reader = self._writer, self._reader
         if writer is None or reader is None:
             raise SocketException
         if self._serial_number is None:
             _LOGGER.warning(
-                "[%s] V1 login needs the module serial number",
+                "[%s] No serial number for the V1 login, use the plain V1 transport",
                 self._device_id,
             )
-            raise AuthException
+            return
         writer.write(build_login(self._serial_number))
         try:
             header = await asyncio.wait_for(
@@ -704,9 +708,18 @@ class MideaDevice:
                 timeout=SOCKET_TIMEOUT,
             )
             session = parse_login_reply(header + body)
-        except (asyncio.IncompleteReadError, ValueError, MideaLanError) as exc:
-            _LOGGER.warning("[%s] V1 login failed: %s", self._device_id, exc)
-            raise AuthException from exc
+        except (
+            TimeoutError,
+            asyncio.IncompleteReadError,
+            ValueError,
+            MideaLanError,
+        ) as exc:
+            _LOGGER.warning(
+                "[%s] V1 login failed (%r), use the plain V1 transport",
+                self._device_id,
+                exc,
+            )
+            return
         with self._stream_state_lock:
             if self._writer is not writer:
                 raise SocketException("V1 login belongs to a stale stream")

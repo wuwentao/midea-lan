@@ -1931,7 +1931,10 @@ class PropertiesBody(NewProtocolMessageBody):
         if NEW_PROTOCOL_TEMPERATURE_TAG not in params:
             return
         data = params[NEW_PROTOCOL_TEMPERATURE_TAG]
-        if len(data) > NEW_PROTOCOL_SCREEN_DISPLAY_BYTE:
+        if (
+            not new_protocol_temperature
+            and len(data) > NEW_PROTOCOL_SCREEN_DISPLAY_BYTE
+        ):
             self.screen_display = (
                 data[NEW_PROTOCOL_SCREEN_DISPLAY_BYTE] & SCREEN_DISPLAY_STATUS_MASK
             ) != SCREEN_DISPLAY_OFF_VALUE and (

@@ -833,6 +833,7 @@ class MideaACDevice(MideaDevice):
             message.body_type != ListTypes.A0
             or not self._matches_model_identifier(A0_SCREEN_DISPLAY_BYTE11_MODELS)
             or len(message.body) <= A0_SCREEN_DISPLAY_BYTE11_INDEX
+            or not hasattr(message, DeviceAttributes.power)
         ):
             return
         setattr(

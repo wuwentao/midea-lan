@@ -1295,6 +1295,31 @@ class TestMessageACResponse:
         assert hasattr(response, "screen_display")
         assert response.screen_display is expected
 
+    def test_new_protocol_temperature_does_not_decode_display_from_setpoint(
+        self,
+    ) -> None:
+        """Do not treat model 22013279 setpoint bit 0 as display state."""
+        body = bytearray(62)
+        body[0] = 0xB1
+        body[1] = 0x01
+        body[2] = 0x7E
+        body[3] = 0x00
+        body[4] = 0x00
+        body[5] = 0x38
+        payload = bytearray(56)
+        payload[1] = 0x1D  # Valid setpoint with bit 0 set.
+        payload[11] = 0x00  # A display-on value must not be inferred here.
+        payload[40] = 0x6A
+        payload[41] = 0x08
+        body[6 : 6 + len(payload)] = payload
+
+        response = MessageACResponse(
+            self.header + body,
+            new_protocol_temperature=True,
+        )
+
+        assert not hasattr(response, "screen_display")
+
     def test_b1_degerming_state_off(self) -> None:
         """Test degerming state is read from the 0x7e payload (captured off)."""
         response = MessageACResponse(

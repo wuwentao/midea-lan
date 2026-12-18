@@ -2243,6 +2243,25 @@ class TestMideaACDevice:
         assert off_status[DeviceAttributes.screen_display.value] is False
         assert on_status[DeviceAttributes.screen_display.value] is True
 
+    def test_process_message_ignores_incomplete_lua_a0_display_body(self) -> None:
+        """Do not publish display state when the A0 body was not decoded."""
+        device = self._make_device("22390001", 1)
+        device._attributes[DeviceAttributes.power] = True
+        device._attributes[DeviceAttributes.screen_display] = True
+        incomplete_message = SimpleNamespace(
+            body_type=ListTypes.A0,
+            body=bytearray(12),
+        )
+
+        with patch(
+            "midealan.devices.ac.MessageACResponse",
+            return_value=incomplete_message,
+        ):
+            status = device.process_message(b"")
+
+        assert DeviceAttributes.screen_display.value not in status
+        assert device.attributes[DeviceAttributes.screen_display] is True
+
     @staticmethod
     def _new_protocol_temperature_response() -> bytes:
         """Build a B1 query frame carrying a valid 0x7e temperature payload."""

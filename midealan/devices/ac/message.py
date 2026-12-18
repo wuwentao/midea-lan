@@ -1352,6 +1352,8 @@ class StateSet(MessageACBase):
             body_type=ListTypes.X40,
         )
         self.power = False
+        self.fresh_air_power = False
+        self.fresh_air_fan_speed = 0
         self.prompt_tone = True
         self.mode = 0
         self.target_temperature = 20.0
@@ -1407,6 +1409,8 @@ class StateSet(MessageACBase):
         )
         # Byte 3, fan_speed
         fan_speed = int(self.fan_speed) & 0x7F
+        fresh_air_power = 0x08 if self.fresh_air_power else 0
+        fresh_air_fan_speed = max(0, min(int(self.fresh_air_fan_speed), 103))
         # Byte 7, swing_mode
         swing_mode = (
             0x30
@@ -1457,14 +1461,14 @@ class StateSet(MessageACBase):
                 boost_mode | power_saving | follow_me,
                 smart_eye | dry | aux_heating | eco_mode | anion,
                 temp_fahrenheit | sleep_mode | boost_mode_1,
-                0x00,
+                fresh_air_power,
                 0x00,
                 0x00,
                 0x00,
                 natural_wind,
                 low_target_temperature,
                 0x00,
-                0x00,
+                fresh_air_fan_speed,
                 frost_protect,
                 comfort_mode | independent_ptc,
             ],
@@ -2400,9 +2404,9 @@ class StateBody(XMessageBody):
         if len(body) >= MQXF_STANDARD_STATUS_MIN_LENGTH:
             # MQXF Lua 0x20 status: new-wind enable is byte 4 bit 3;
             # mode and intake speed are bytes 15 and 16.
-            self.mqxf_fresh_air_power = bool(body[4] & 0x08)
-            self.mqxf_fresh_air_mode = body[15]
-            self.mqxf_fresh_air_fan_speed = body[16]
+            self.fresh_air_power = bool(body[4] & 0x08)
+            self.fresh_air_mode = body[15]
+            self.fresh_air_fan_speed = body[16]
         self.swing_vertical = (body[7] & 0x0C) > 0  # swingUDValue
         self.swing_horizontal = (body[7] & 0x03) > 0  # swingLRValue
         # strongWindValue

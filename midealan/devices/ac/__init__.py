@@ -1139,8 +1139,38 @@ class MideaACDevice(MideaDevice):
             new_status.update(
                 {str(key): value for key, value in fresh_air_status.items()},
             )
+        if self._model_capabilities.has_mqxf_fresh_air and hasattr(
+            message,
+            "fresh_air_power",
+        ):
+            response_attributes = vars(message)
+            fresh_air_power = bool(response_attributes["fresh_air_power"])
+            fresh_air_speed = int(response_attributes["fresh_air_fan_speed"])
+            fresh_air_status = {
+                DeviceAttributes.fresh_air_power: fresh_air_power,
+                DeviceAttributes.fresh_air_fan_speed: fresh_air_speed,
+                DeviceAttributes.fresh_air_mode: self._fresh_air_mode(
+                    fresh_air_power,
+                    fresh_air_speed,
+                    MideaACDevice._fresh_air_fan_speeds,
+                ),
+            }
+            self._attributes.update(fresh_air_status)
+            new_status.update(
+                {str(key): value for key, value in fresh_air_status.items()},
+            )
         for attr in self._attributes:
             if hasattr(message, str(attr)):
+                if attr in {
+                    DeviceAttributes.fresh_air_power,
+                    DeviceAttributes.fresh_air_mode,
+                    DeviceAttributes.fresh_air_fan_speed,
+                } and not (
+                    self._model_capabilities.has_mqxf_fresh_air
+                    or self._model_capabilities.has_x12_fresh_air
+                    or self._model_capabilities.has_bb_fresh_air
+                ):
+                    continue
                 if (
                     self._model_capabilities.has_bb_wired_follow_me
                     and attr == DeviceAttributes.follow_me
@@ -2237,6 +2267,25 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.fresh_air_exhaust_mode,
             }:
                 message = self.make_subprotocol_fresh_air_set(attr, value)
+            elif self._model_capabilities.has_mqxf_fresh_air and attr in {
+                DeviceAttributes.fresh_air_power,
+                DeviceAttributes.fresh_air_fan_speed,
+                DeviceAttributes.fresh_air_mode,
+            }:
+                message = self.make_message_set()
+                if attr == DeviceAttributes.fresh_air_power:
+                    message.fresh_air_power = bool(value)
+                elif attr == DeviceAttributes.fresh_air_fan_speed:
+                    message.fresh_air_fan_speed = max(0, min(int(value), 103))
+                    message.fresh_air_power = message.fresh_air_fan_speed > 0
+                else:
+                    speed = self.get_dict_key_by_value(
+                        "_fresh_air_fan_speeds",
+                        str(value),
+                    )
+                    if speed is not None:
+                        message.fresh_air_fan_speed = speed
+                        message.fresh_air_power = speed > 0
             elif attr in [
                 DeviceAttributes.indirect_wind,
                 DeviceAttributes.wind_straight,

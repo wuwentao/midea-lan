@@ -794,9 +794,9 @@ class TestCountdownTimers:
         body[15] = 0x06
         body[16] = 0x4D
         parsed = StateBody(body)
-        assert parsed.mqxf_fresh_air_power is True
-        assert parsed.mqxf_fresh_air_mode == 0x06
-        assert parsed.mqxf_fresh_air_fan_speed == 0x4D
+        assert parsed.fresh_air_power is True
+        assert parsed.fresh_air_mode == 0x06
+        assert parsed.fresh_air_fan_speed == 0x4D
 
     @pytest.mark.parametrize("follow_me", [False, True])
     def test_state_set_preserves_follow_me_flag(self, follow_me: bool) -> None:

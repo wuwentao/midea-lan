@@ -1335,6 +1335,7 @@ class TestMessageC3Response:
         assert response.fg_capacity_need == 9
         assert hasattr(response, "temp_t4")
         assert response.temp_t4 == 30
+        assert response.outdoor_temperature == 30
         assert hasattr(response, "temp_tw_in")
         assert response.temp_tw_in == 40
         assert hasattr(response, "temp_tw_out")
@@ -1610,6 +1611,7 @@ class TestC3UnitParaNotify:
         assert response.unit_mode_run == C3DeviceMode.COOL
         assert response.temp_t3 == 36
         assert response.temp_t4 == 38
+        assert response.outdoor_temperature == 38
         assert response.temp_tp == 77
         assert response.temp_tw_in == 13
         assert response.temp_tw_out == 11

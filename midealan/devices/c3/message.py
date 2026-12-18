@@ -2022,6 +2022,8 @@ class C3UnitParaBody(MessageBody):
         self.fg_capacity_need = body[data_offset + 4]
         self.temp_t3 = _signed_temperature(body[data_offset + 6])
         self.temp_t4 = _signed_temperature(body[data_offset + 7])
+        # Keep the generic outdoor sensor in sync with the legacy T4 field.
+        self.outdoor_temperature = self.temp_t4
         self.temp_tp = body[data_offset + 8]
         self.temp_tw_in = body[data_offset + 9]
         self.temp_tw_out = body[data_offset + 10]
@@ -2219,6 +2221,8 @@ class C3UnitParaUpBody(MessageBody):
         self.fan_speed = body[data_offset + 1] * FAN_SPEED_FACTOR
         self.temp_t3 = _signed_temperature(body[data_offset + 2])
         self.temp_t4 = _signed_temperature(body[data_offset + 3])
+        # UP_UNITPARA carries the same outdoor T4 reading under the legacy name.
+        self.outdoor_temperature = self.temp_t4
         self.temp_tp = body[data_offset + 4]
         self.temp_tw_in = body[data_offset + 5]
         self.temp_tw_out = body[data_offset + 6]

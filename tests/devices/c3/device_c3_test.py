@@ -1194,6 +1194,8 @@ class TestMideaC3Device:
             "fan_speed": 630,
             "fg_capacity_need": 5,
             "temp_t3": 36,
+            "temp_t4": 38,
+            "outdoor_temperature": 38,
             "temp_tp": 80,
             "temp_tw_in": 13,
             "temp_tw_out": 11,

@@ -44,12 +44,14 @@ from midealan.devices.ac.message import (
     PropertiesCapsQuery1,
     PropertiesDefaultQuery,
     PropertiesSet,
+    StateBody,
     StateQuery,
     StateSet,
     SubProtocolBody,
     SubProtocolFreshAirSet,
     SubProtocolQuery10,
     SubProtocolQuery11,
+    SubProtocolQuery12,
     SubProtocolQuery30,
     ToggleDisplay,
     _PropertiesCapsQueryBase,
@@ -784,6 +786,17 @@ class TestCountdownTimers:
         """Test the default StateSet still sends fan 0x66 and timer bytes 00."""
         body = StateSet(protocol_version=ProtocolVersion.V1).body
         assert body[3:7] == bytearray([0x66, 0x00, 0x00, 0x00])
+
+    def test_mqxf_standard_status_fresh_air_fields(self) -> None:
+        """Decode MQXF Lua 0x20 fresh-air enable and intake speed."""
+        body = bytearray(17)
+        body[4] = 0x08
+        body[15] = 0x06
+        body[16] = 0x4D
+        parsed = StateBody(body)
+        assert parsed.fresh_air_power is True
+        assert parsed.fresh_air_mode == 0x06
+        assert parsed.fresh_air_fan_speed == 0x4D
 
     @pytest.mark.parametrize("follow_me", [False, True])
     def test_state_set_preserves_follow_me_flag(self, follow_me: bool) -> None:
@@ -3456,6 +3469,27 @@ class TestMessageACResponse:
         response = MessageACResponse(self.header + body)
         assert hasattr(response, "outdoor_temperature")
         assert response.outdoor_temperature == 258.9
+
+    def test_message_query_bb_0x12_fresh_air(self) -> None:
+        """Parse the central AC X12 fresh-air status fields."""
+        body = bytearray(20)
+        body[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x12])
+        body[6] = 0xBB
+        body[16] = 0x8D
+        body[17] = 0xCF
+        body[18] = 0x7D
+        parsed = SubProtocolBody(body)
+        assert parsed.fresh_air_mode == 0x0D
+        assert parsed.fresh_air_mode_supported is True
+        assert parsed.fresh_air_fan_speed == 0x4F
+        assert parsed.fresh_air_fan_speed_supported is True
+        assert parsed.fresh_air_exhaust_speed == 0x7D
+        assert parsed.fresh_air_exhaust_speed_supported is False
+
+    def test_message_subprotocol_query_12(self) -> None:
+        """Build the X12 fresh-air query."""
+        query = SubProtocolQuery12(ProtocolVersion.V1)
+        assert query._subprotocol_query_type == ListTypes.X12
 
     def test_short_subprotocol_bodies_skip_optional_fields(self) -> None:
         """Short indoor/outdoor and unknown BB groups parse without attributes."""

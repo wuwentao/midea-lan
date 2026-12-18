@@ -53,7 +53,7 @@ class TestMessageSet:
         """Test set body defaults."""
         msg = MessageSet(protocol_version=ProtocolVersion.V1)
         body = msg._body
-        assert len(body) == 39
+        assert len(body) == 48
         assert body[0] == 0x00  # main light off
         assert body[2] == 0x00  # night light off
         assert body[8] == 0x00  # heat off
@@ -62,6 +62,7 @@ class TestMessageSet:
         assert body[17] == 0x00  # ventilation off
         assert body[20] == 0x00  # dry off
         assert body[25] == 0x00  # blow off
+        assert body[39:42] == bytearray([0xFF, 0xFF, 0xFF])
         assert body[11] == 0xFD  # directions default to oscillate
         assert body[16] == 0xFD
         assert body[19] == 0xFD

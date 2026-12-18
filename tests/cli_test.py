@@ -54,6 +54,14 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         )
         self.cli.namespace = self.namespace
 
+    async def asyncTearDown(self) -> None:
+        """Close sessions created by tests that call cloud helpers directly."""
+        session = getattr(self.cli, "session", None)
+        if session is not None and hasattr(session, "close"):
+            result = session.close()
+            if hasattr(result, "__await__"):
+                await result
+
     async def test_get_cloud(self) -> None:
         """Test get cloud."""
         mock_session_instance = AsyncMock()

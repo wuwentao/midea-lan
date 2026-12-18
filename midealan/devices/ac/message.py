@@ -42,6 +42,7 @@ X12_FRESH_AIR_EXHAUST_SPEED_OFFSET = 12
 BB_COMPRESSOR_TARGET_FREQUENCY_INDEX = 10
 BB_COMPRESSOR_FREQUENCY_INDEX = 11
 BB_BASIC_FAN_SPEED_INDEX = 7
+MQXF_STANDARD_STATUS_MIN_LENGTH = 17
 BB_WIRED_FOLLOW_ME_INDEX = 4
 BB_WIRED_FOLLOW_ME_MASK = 0x40
 BB_WIRED_FOLLOW_ME_MIN_PAYLOAD = 16
@@ -1460,8 +1461,6 @@ class StateSet(MessageACBase):
                 0x00,
                 0x00,
                 0x00,
-                0x00,
-                0x00,
                 natural_wind,
                 low_target_temperature,
                 0x00,
@@ -2398,6 +2397,12 @@ class StateBody(XMessageBody):
             )
         self.target_temperature = target_temperature
         self.fan_speed = body[3] & 0x7F  # fanspeedValue
+        if len(body) >= MQXF_STANDARD_STATUS_MIN_LENGTH:
+            # MQXF Lua 0x20 status: new-wind enable is byte 4 bit 3;
+            # mode and intake speed are bytes 15 and 16.
+            self.mqxf_fresh_air_power = bool(body[4] & 0x08)
+            self.mqxf_fresh_air_mode = body[15]
+            self.mqxf_fresh_air_fan_speed = body[16]
         self.swing_vertical = (body[7] & 0x0C) > 0  # swingUDValue
         self.swing_horizontal = (body[7] & 0x03) > 0  # swingLRValue
         # strongWindValue

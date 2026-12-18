@@ -44,6 +44,7 @@ from midealan.devices.ac.message import (
     PropertiesCapsQuery1,
     PropertiesDefaultQuery,
     PropertiesSet,
+    StateBody,
     StateQuery,
     StateSet,
     SubProtocolBody,
@@ -785,6 +786,17 @@ class TestCountdownTimers:
         """Test the default StateSet still sends fan 0x66 and timer bytes 00."""
         body = StateSet(protocol_version=ProtocolVersion.V1).body
         assert body[3:7] == bytearray([0x66, 0x00, 0x00, 0x00])
+
+    def test_mqxf_standard_status_fresh_air_fields(self) -> None:
+        """Decode MQXF Lua 0x20 fresh-air enable and intake speed."""
+        body = bytearray(17)
+        body[4] = 0x08
+        body[15] = 0x06
+        body[16] = 0x4D
+        parsed = StateBody(body)
+        assert parsed.mqxf_fresh_air_power is True
+        assert parsed.mqxf_fresh_air_mode == 0x06
+        assert parsed.mqxf_fresh_air_fan_speed == 0x4D
 
     @pytest.mark.parametrize("follow_me", [False, True])
     def test_state_set_preserves_follow_me_flag(self, follow_me: bool) -> None:

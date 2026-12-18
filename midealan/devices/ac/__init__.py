@@ -224,6 +224,7 @@ class ACModelCapabilities:
     has_bb_fresh_air: bool = False
     has_bb_wired_follow_me: bool = False
     has_x12_fresh_air: bool = False
+    has_mqxf_fresh_air: bool = False
 
 
 DEFAULT_AC_MODEL_CAPABILITIES = ACModelCapabilities()
@@ -231,6 +232,8 @@ DEFAULT_AC_MODEL_CAPABILITIES = ACModelCapabilities()
 # exact model/subtype pairs. Keep unrelated devices hidden from attributes and
 # commands whose bytes may have a different meaning on other firmware.
 AC_MODEL_CAPABILITIES = {
+    ("24296529", 1): ACModelCapabilities(has_mqxf_fresh_air=True),
+    ("24296693", 1): ACModelCapabilities(has_mqxf_fresh_air=True),
     ("22396713", 1): ACModelCapabilities(has_x12_fresh_air=True),
     ("22396717", 1): ACModelCapabilities(has_x12_fresh_air=True),
     ("22396719", 1): ACModelCapabilities(has_x12_fresh_air=True),

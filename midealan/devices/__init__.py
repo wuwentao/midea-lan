@@ -35,6 +35,10 @@ def device_selector(
 ) -> MideaDevice:
     """Select and load device."""
     try:
+        # MQXF units are returned as CE by some cloud records, but their
+        # appliance response and Lua protocol use AC (0xAC) frames.
+        if device_type == DeviceType.CE and model in {"24296529", "24296693"}:
+            device_type = DeviceType.AC
         if device_type < DeviceType.A0:
             device_path = f".{f'x{device_type:02x}'}"
         else:

@@ -15,6 +15,7 @@ from midealan.message import MessageRequest, MessageType, ToshibaFrame
 
 from .message import (
     PROGRAMS,
+    SAFE_START_PROFILES,
     TOSHIBA_PROGRAMS,
     V33_PROFILES,
     V41_PROFILES,
@@ -29,6 +30,7 @@ from .message import (
     V41Attributes,
     decode_v41_consumption,
     decode_v41_status,
+    safe_start_message,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -311,6 +313,11 @@ class MideaDBDevice(MideaDevice):
             for model, subtype in V41_PROFILES
         )
         self._is_v41_profile = is_v41
+        self._safe_start_profile = not self.toshiba_protocol and any(
+            self.subtype == subtype and model in (self.model, self.sn8)
+            for model, subtype in SAFE_START_PROFILES
+        )
+        self._last_status_body: bytearray | None = None
         self._profile_programs = V41_PROGRAMS if is_v41 else {}
         self._profile_temperatures = V41_TEMPERATURES if is_v41 else {}
         if is_v41:
@@ -360,6 +367,8 @@ class MideaDBDevice(MideaDevice):
         message = MessageDBResponse(msg)
         _LOGGER.debug("[%s] Received: %s", self.device_id, message)
         new_status = {}
+        if hasattr(message, "washing_data"):
+            self._last_status_body = bytearray(message.body)
 
         for attr in self._attributes:
             if hasattr(message, str(attr)):
@@ -487,6 +496,18 @@ class MideaDBDevice(MideaDevice):
             message.power = value
             self.build_send(message)
         elif attr == DeviceAttributes.start:
+            if self._safe_start_profile:
+                if self._last_status_body is None:
+                    raise ValueError("[db] Start requires a powered on status report")
+                self.build_send(
+                    safe_start_message(
+                        self._last_status_body,
+                        start=value,
+                        protocol_version=self._message_protocol_version,
+                    ),
+                )
+                self.build_send(MessageQuery(self._message_protocol_version))
+                return
             if self._controls is not None:
                 # Verified v33 profile: preserve the confirmed parameters
                 # instead of replaying a stale start snapshot.

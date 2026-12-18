@@ -43,6 +43,17 @@ PROFILE_SUBTYPE = 13145
 # pairs mirroring V41_PROFILES. Add future verified v33 models here rather than
 # widening the gate; an identity here enables writes, so never auto-detect it.
 V33_PROFILES = frozenset({(PROFILE_MODEL, PROFILE_SUBTYPE)})
+# The front-load washer reported in midea_ac_lan#703 uses the same DB control
+# framing, but its cloud identity is not one of the parameter-control profiles
+# above.  Its status snapshot must not be replayed as a start command either.
+# Keep this allowlist explicit until a model-specific Lua download confirms the
+# complete writable feature set.
+SAFE_START_PROFILES = frozenset(
+    {
+        *V33_PROFILES,
+        ("38124205", 298),
+    },
+)
 PROFILE_V41_MODEL = "38132386"
 PROFILE_V41_SUBTYPE = 0
 # Front-load washer-dryer MF200D80WB/T-A1 (South America). Its cloud plugin
@@ -1019,3 +1030,23 @@ class DBControls:
             CLOUD_PROGRAM_START:CLOUD_PROGRAM_END
         ]
         return body
+
+
+def safe_start_message(
+    body: bytes | bytearray,
+    *,
+    start: bool,
+    protocol_version: int,
+) -> MessageParameters:
+    """Start or pause while preserving every parameter reported by the washer.
+
+    DB Lua profiles use 0xFF as the no-change sentinel. Replaying the 13-byte
+    status slice used by ``MessageStart`` turns status and feature bits into a
+    new parameter command (the failure reported in midea_ac_lan#703).
+    """
+    if len(body) < MINIMUM_STATUS_LENGTH:
+        raise ValueError("Keep the appliance powered on before start")
+    parameters = parameter_body()
+    parameters[STATUS_OFFSET] = START_COMMAND if start else PAUSE_COMMAND
+    parameters[FUNCTION_FLAGS_OFFSET] = body[FUNCTION_FLAGS_OFFSET]
+    return MessageParameters(protocol_version, parameters)

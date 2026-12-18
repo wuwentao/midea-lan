@@ -410,6 +410,23 @@ class TestMideaDBDevice:
             assert message.start is True
             assert message.washing_data == bytearray([])
 
+    def test_issue_703_start_does_not_replay_status_flags(self) -> None:
+        """Use the no-change start frame for the reported DB washer identity."""
+        device = MideaDBDevice(
+            customize="",
+            **device_args("38124205", 298),
+        )
+        device.process_message(frame(DB_BODY))
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.start, True)
+        message = send.call_args_list[0].args[0]
+        assert isinstance(message, MessageParameters)
+        assert message._body[1] == 0x01
+        assert message._body[12] == DB_BODY[13]
+        assert all(
+            byte == 0xFF for i, byte in enumerate(message._body) if i not in (1, 12)
+        )
+
     def test_set_attribute_not_supported(self) -> None:
         """Test set attribute with an unsupported attribute does not send."""
         with patch.object(self.device, "build_send") as mock_build_send:

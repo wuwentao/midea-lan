@@ -471,6 +471,7 @@ class CapabilityTag(IntEnum):
     # AC outdoor silent mode (PortaSplit)
     out_silent = 0x00CD
     ieco = 0x00E3
+    cool_power_saving = 0x0089
     pre_cool_hot = 0x0201
     light_sensitive = 0x0208  # queryType == "light_sensitive"
     pm25_value = 0x020B
@@ -874,6 +875,7 @@ COMMON_TAGS: frozenset[int] = frozenset(
         CapabilityTag.jet_cool,  # 0x0067
         CapabilityTag.out_silent,  # 0x00CD
         CapabilityTag.ieco,  # 0x00E3
+        CapabilityTag.cool_power_saving,  # 0x0089
         CapabilityTag.anion,  # 0x021E
         CapabilityTag.sound,  # 0x022C
     },
@@ -891,6 +893,7 @@ PROPERTIES_TAGS: frozenset[int] = COMMON_TAGS | frozenset(
         CapabilityTag.fresh_air_1,  # 0x0233
         CapabilityTag.degerming,  # 0x005A
         CapabilityTag.light_sensitive,  # 0x0208
+        CapabilityTag.cool_power_saving,  # 0x0089
     },
 )
 
@@ -1489,6 +1492,7 @@ class PropertiesSet(MessageACBase):
         self.degerming: bool | None = None
         self.light_sensitive: bool | None = None
         self.ieco: bool | None = None
+        self.cool_power_saving: bool | None = None
         self.ieco_number: int = 1
         # Countdown timers in minutes (0 = disarm).
         self.power_on_timer: int | None = None
@@ -1664,6 +1668,14 @@ class PropertiesSet(MessageACBase):
                         [0x00, self.ieco_number, 0x01 if self.ieco else 0x00],
                     )
                     + bytearray(IECO_SET_PADDING),
+                ),
+            )
+        if self.cool_power_saving is not None:
+            pack_count += 1
+            payload.extend(
+                NewProtocolMessageBody.pack(
+                    param=CapabilityTag.cool_power_saving,
+                    value=bytearray([int(self.cool_power_saving)]),
                 ),
             )
         if self.power_on_timer is not None:
@@ -1890,7 +1902,7 @@ class PropertiesBody(NewProtocolMessageBody):
             # 0x7e payload byte).
             self.light_sensitive_active = params[CapabilityTag.light_sensitive][0] > 0
 
-    def __init__(
+    def __init__(  # noqa: C901
         self,
         body: bytearray,
         new_protocol_temperature: bool = False,
@@ -1931,6 +1943,8 @@ class PropertiesBody(NewProtocolMessageBody):
             self.out_silent = params[CapabilityTag.out_silent][0] > 0
         if CapabilityTag.sound in params:
             self.sound = params[CapabilityTag.sound][0] > 0
+        if CapabilityTag.cool_power_saving in params and self.body_type != ListTypes.B5:
+            self.cool_power_saving = params[CapabilityTag.cool_power_saving][0] > 0
         if CapabilityTag.error_code in params:
             self.error_code = params[CapabilityTag.error_code][0]
         if CapabilityTag.self_clean in params and self.body_type != ListTypes.B5:

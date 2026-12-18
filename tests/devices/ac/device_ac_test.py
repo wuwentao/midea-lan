@@ -3029,6 +3029,14 @@ class TestMideaACDevice:
         message = mock_build_send.call_args[0][0]
         assert message.ieco is False
 
+    def test_set_cool_power_saving(self) -> None:
+        """Test the vendor 0x0089 cool power saving property set."""
+        with patch.object(self.device, "build_send") as mock_build_send:
+            self.device.set_attribute(DeviceAttributes.cool_power_saving.value, True)
+        message = mock_build_send.call_args[0][0]
+        assert isinstance(message, PropertiesSet)
+        assert message.cool_power_saving is True
+
     def test_process_message_captures_ieco_state_and_number(self) -> None:
         """Test process_message publishes iECO state and records its gear."""
         with patch("midealan.devices.ac.MessageACResponse") as mock_message_response:

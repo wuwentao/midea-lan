@@ -467,6 +467,7 @@ class CapabilityTag(IntEnum):
     arom = 0x0069
     unknown_6d = 0x006D
     control_humidity = 0x007C
+    cool_power_saving = 0x0089
     has_cool_heat_amount = 0x0090
     has_icheck = 0x0091
     emergent_heat_wind = 0x0093
@@ -884,6 +885,7 @@ COMMON_TAGS: frozenset[int] = frozenset(
         CapabilityTag.fresh_air_2,  # 0x004B
         CapabilityTag.wind_around,  # 0x0059
         CapabilityTag.jet_cool,  # 0x0067
+        CapabilityTag.cool_power_saving,  # 0x0089
         CapabilityTag.out_silent,  # 0x00CD
         CapabilityTag.ieco,  # 0x00E3
         CapabilityTag.anion,  # 0x021E
@@ -1517,6 +1519,7 @@ class PropertiesSet(MessageACBase):
         self.degerming: bool | None = None
         self.light_sensitive: bool | None = None
         self.ieco: bool | None = None
+        self.cool_power_saving: bool | None = None
         self.ieco_number: int = 1
         # Countdown timers in minutes (0 = disarm).
         self.power_on_timer: int | None = None
@@ -1692,6 +1695,14 @@ class PropertiesSet(MessageACBase):
                         [0x00, self.ieco_number, 0x01 if self.ieco else 0x00],
                     )
                     + bytearray(IECO_SET_PADDING),
+                ),
+            )
+        if self.cool_power_saving is not None:
+            pack_count += 1
+            payload.extend(
+                NewProtocolMessageBody.pack(
+                    param=CapabilityTag.cool_power_saving,
+                    value=bytearray([int(self.cool_power_saving)]),
                 ),
             )
         if self.power_on_timer is not None:
@@ -1908,7 +1919,7 @@ class PropertiesBody(NewProtocolMessageBody):
             # 0x7e payload byte).
             self.light_sensitive_active = params[CapabilityTag.light_sensitive][0] > 0
 
-    def __init__(
+    def __init__(  # noqa: C901
         self,
         body: bytearray,
         new_protocol_temperature: bool = False,
@@ -1949,6 +1960,8 @@ class PropertiesBody(NewProtocolMessageBody):
             self.out_silent = params[CapabilityTag.out_silent][0] > 0
         if CapabilityTag.sound in params:
             self.sound = params[CapabilityTag.sound][0] > 0
+        if CapabilityTag.cool_power_saving in params and self.body_type != ListTypes.B5:
+            self.cool_power_saving = params[CapabilityTag.cool_power_saving][0] > 0
         if CapabilityTag.error_code in params:
             self.error_code = params[CapabilityTag.error_code][0]
         if CapabilityTag.self_clean in params and self.body_type != ListTypes.B5:

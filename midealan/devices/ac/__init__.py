@@ -239,6 +239,9 @@ LUA_DISPLAY_TOGGLE_C1_MODELS = frozenset(
         "22040055",
         "22270021",
         "22270043",
+        # midea-lua PR #36 uses KEY_BUZZER in the 0x41/0xC1 body.
+        "22390001",
+        "22390003",
     },
 )
 # These Lua models decode A0 screenDisplayNowValue from byte 11 bits 0-2.
@@ -261,6 +264,9 @@ A0_SCREEN_DISPLAY_BYTE11_MODELS = frozenset(
         "22251649",
         "22270021",
         "22270043",
+        # midea-lua PR #36 reads screenDisplayNowValue from A0 byte 11.
+        "22390001",
+        "22390003",
     },
 )
 A0_SCREEN_DISPLAY_BYTE11_INDEX = 11

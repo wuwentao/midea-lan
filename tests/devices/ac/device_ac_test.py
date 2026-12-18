@@ -370,7 +370,14 @@ class TestMideaACDevice:
 
     @pytest.mark.parametrize(
         ("model", "sn8"),
-        [("22040023", None), ("marketing-name", "22040023")],
+        [
+            ("22040023", None),
+            ("marketing-name", "22040023"),
+            ("22390001", None),
+            ("marketing-name", "22390001"),
+            ("22390003", None),
+            ("marketing-name", "22390003"),
+        ],
     )
     def test_set_screen_display_uses_c1_lua_frame(
         self,
@@ -2192,7 +2199,14 @@ class TestMideaACDevice:
 
     @pytest.mark.parametrize(
         ("model", "sn8"),
-        [("22019053", None), ("marketing-name", "22019053")],
+        [
+            ("22019053", None),
+            ("marketing-name", "22019053"),
+            ("22390001", None),
+            ("marketing-name", "22390001"),
+            ("22390003", None),
+            ("marketing-name", "22390003"),
+        ],
     )
     def test_process_message_uses_lua_a0_byte11_display_layout(
         self,

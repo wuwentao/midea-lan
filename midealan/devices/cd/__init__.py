@@ -159,13 +159,14 @@ class MideaCDDevice(MideaDevice):
             "RSJRAC07",
             "RSJRAC08",
             "2530001N",
+            "2530002B",
         },
     )
     _forced_temperature_models: ClassVar[frozenset[str]] = frozenset(
         {"RSJRAC06", "RSJRAC07", "RSJRAC08", "2530001N"},
     )
     _old_current_temperature_models: ClassVar[frozenset[str]] = frozenset(
-        _forced_temperature_models | {"RSJRAC05"},
+        _forced_temperature_models | {"RSJRAC05", "2530002B"},
     )
     _old_outdoor_temperature_models: ClassVar[frozenset[str]] = frozenset(
         {"RSJRAC05"},

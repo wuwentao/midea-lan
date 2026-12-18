@@ -44,6 +44,7 @@ from .message import (
     SubProtocolQuery,
     SubProtocolQuery10,
     SubProtocolQuery11,
+    SubProtocolQuery12,
     SubProtocolQuery30,
     SubProtocolWiredFollowMeSet,
     ToggleDisplay,
@@ -222,6 +223,7 @@ class ACModelCapabilities:
     uses_bb_protocol: bool = False
     has_bb_fresh_air: bool = False
     has_bb_wired_follow_me: bool = False
+    has_x12_fresh_air: bool = False
 
 
 DEFAULT_AC_MODEL_CAPABILITIES = ACModelCapabilities()
@@ -229,6 +231,9 @@ DEFAULT_AC_MODEL_CAPABILITIES = ACModelCapabilities()
 # exact model/subtype pairs. Keep unrelated devices hidden from attributes and
 # commands whose bytes may have a different meaning on other firmware.
 AC_MODEL_CAPABILITIES = {
+    ("22396713", 1): ACModelCapabilities(has_x12_fresh_air=True),
+    ("22396717", 1): ACModelCapabilities(has_x12_fresh_air=True),
+    ("22396719", 1): ACModelCapabilities(has_x12_fresh_air=True),
     ("23096633", 1): ACModelCapabilities(
         attributes=frozenset(
             {
@@ -880,6 +885,11 @@ class MideaACDevice(MideaDevice):
         return [
             SubProtocolQuery10(self._message_protocol_version),
             SubProtocolQuery11(self._message_protocol_version),
+            *(
+                [SubProtocolQuery12(self._message_protocol_version)]
+                if self._model_capabilities.has_x12_fresh_air
+                else []
+            ),
             SubProtocolQuery30(self._message_protocol_version),
         ]
 
@@ -1098,6 +1108,28 @@ class MideaACDevice(MideaDevice):
                     exhaust_power,
                     exhaust_speed,
                     MideaACDevice._bb_fresh_air_exhaust_speeds,
+                ),
+            }
+            self._attributes.update(fresh_air_status)
+            new_status.update(
+                {str(key): value for key, value in fresh_air_status.items()},
+            )
+        if self._model_capabilities.has_x12_fresh_air and hasattr(
+            message,
+            "fresh_air_mode_supported",
+        ):
+            fresh_air_power = bool(
+                vars(message).get("fresh_air_mode_supported", False)
+                and vars(message).get("fresh_air_mode", 0),
+            )
+            fresh_air_speed = int(getattr(message, "fresh_air_fan_speed", 0))
+            fresh_air_status = {
+                DeviceAttributes.fresh_air_power: fresh_air_power,
+                DeviceAttributes.fresh_air_fan_speed: fresh_air_speed,
+                DeviceAttributes.fresh_air_mode: self._fresh_air_mode(
+                    fresh_air_power,
+                    fresh_air_speed,
+                    MideaACDevice._fresh_air_fan_speeds,
                 ),
             }
             self._attributes.update(fresh_air_status)
@@ -2190,7 +2222,10 @@ class MideaACDevice(MideaDevice):
                 ):
                     message = ToggleDisplay(self._message_protocol_version)
                     message.prompt_tone = self._attributes[DeviceAttributes.prompt_tone]
-            elif self._model_capabilities.has_bb_fresh_air and attr in {
+            elif (
+                self._model_capabilities.has_bb_fresh_air
+                or self._model_capabilities.has_x12_fresh_air
+            ) and attr in {
                 DeviceAttributes.fresh_air_power,
                 DeviceAttributes.fresh_air_fan_speed,
                 DeviceAttributes.fresh_air_mode,

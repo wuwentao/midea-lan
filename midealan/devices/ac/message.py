@@ -36,6 +36,9 @@ BB_FRESH_AIR_INTAKE_STATUS_MASK = 0x01
 BB_FRESH_AIR_EXHAUST_STATUS_MASK = 0x02
 BB_FRESH_AIR_INTAKE_SPEED_INDEX = 46
 BB_FRESH_AIR_EXHAUST_SPEED_INDEX = 47
+X12_FRESH_AIR_MODE_OFFSET = 10
+X12_FRESH_AIR_INTAKE_SPEED_OFFSET = 11
+X12_FRESH_AIR_EXHAUST_SPEED_OFFSET = 12
 BB_COMPRESSOR_TARGET_FREQUENCY_INDEX = 10
 BB_COMPRESSOR_FREQUENCY_INDEX = 11
 BB_BASIC_FAN_SPEED_INDEX = 7
@@ -1150,6 +1153,14 @@ class SubProtocolQuery11(SubProtocolQuery):
     def __init__(self, protocol_version: int) -> None:
         """Initialize the basic status query."""
         super().__init__(protocol_version, ListTypes.X11)
+
+
+class SubProtocolQuery12(SubProtocolQuery):
+    """AC sub protocol fresh-air status query."""
+
+    def __init__(self, protocol_version: int) -> None:
+        """Initialize the X12 status query."""
+        super().__init__(protocol_version, ListTypes.X12)
 
 
 class SubProtocolQuery30(SubProtocolQuery):
@@ -2653,7 +2664,7 @@ class GroupBody(MessageBody):
 class SubProtocolBody(MessageBody):
     """AC BB message body."""
 
-    def __init__(self, body: bytearray, *, wired_follow_me: bool = False) -> None:
+    def __init__(self, body: bytearray, *, wired_follow_me: bool = False) -> None:  # noqa: C901
         """Initialize AC BB message body."""
         super().__init__(body)
         subprotocol_head = body[:6]
@@ -2753,7 +2764,22 @@ class SubProtocolBody(MessageBody):
             if subprotocol_body_len > BB_SN8_FLAG_INDEX:
                 self.sn8_flag = subprotocol_body[80] == XBB_SN8_BYTE_FLAG
         elif data_type == ListTypes.X12:
-            pass
+            # Central AC Lua profiles report these fields in the nested BB
+            # record (Lua cursor 5, offsets 10..12 in that record).
+            nested = subprotocol_body.find(bytes((ListTypes.BB,)))
+            if (
+                nested >= 0
+                and subprotocol_body_len > nested + X12_FRESH_AIR_EXHAUST_SPEED_OFFSET
+            ):
+                mode = subprotocol_body[nested + X12_FRESH_AIR_MODE_OFFSET]
+                intake = subprotocol_body[nested + X12_FRESH_AIR_INTAKE_SPEED_OFFSET]
+                exhaust = subprotocol_body[nested + X12_FRESH_AIR_EXHAUST_SPEED_OFFSET]
+                self.fresh_air_mode = mode & 0x1F
+                self.fresh_air_mode_supported = bool(mode & 0x80)
+                self.fresh_air_fan_speed = intake & 0x7F
+                self.fresh_air_fan_speed_supported = bool(intake & 0x80)
+                self.fresh_air_exhaust_speed = exhaust & 0x7F
+                self.fresh_air_exhaust_speed_supported = bool(exhaust & 0x80)
         elif data_type == ListTypes.X30:
             if subprotocol_body_len > BB_OUTDOOR_TEMPERATURE_HIGH_INDEX:
                 if subprotocol_body[6] & 0x80 == SUB_PROTOCOL_BODY_TEMP_CHECK:

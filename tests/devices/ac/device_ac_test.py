@@ -247,16 +247,41 @@ class TestMideaACDevice:
 
         assert device._power_analysis_method == PowerFormats.BCD_ENERGY_BINARY_POWER
 
-    @pytest.mark.parametrize("model", ["00000Q16", "00000Q1B", "00000Q1F"])
-    def test_binary_power_analysis_is_default_for_model_family(
+    @pytest.mark.parametrize(
+        ("model", "subtype"),
+        [
+            ("00000Q16", 16),
+            ("00000Q1B", 16),
+            ("00000Q1F", 16),
+            ("00000Q15", 0),
+            ("00000Q15", 8),
+        ],
+    )
+    def test_binary_power_analysis_is_default_for_model_subtype_pair(
         self,
         model: str,
+        subtype: int,
     ) -> None:
-        """Use binary C1 power and energy decoding for the verified model family."""
-        device = self._make_device(model, 16)
+        """Apply method 12 only to explicitly supported model/subtype pairs."""
+        device = self._make_device(model, subtype)
 
         assert device._default_power_analysis_method == PowerFormats.BINARY1
         assert device._power_analysis_method == PowerFormats.BINARY1
+
+    @pytest.mark.parametrize(
+        ("model", "subtype"),
+        [("00000Q1B", 0), ("00000Q1F", 44204), ("00000Q1B", 44204)],
+    )
+    def test_unverified_power_analysis_pairs_keep_bcd_default(
+        self,
+        model: str,
+        subtype: int,
+    ) -> None:
+        """Keep BCD for variants without binary-format evidence."""
+        device = self._make_device(model, subtype)
+
+        assert device._default_power_analysis_method == PowerFormats.BCD
+        assert device._power_analysis_method == PowerFormats.BCD
 
     def test_power_analysis_customize_overrides_model_default(self) -> None:
         """Keep an explicit power analysis customization over the model default."""
@@ -275,6 +300,24 @@ class TestMideaACDevice:
 
         assert device._default_power_analysis_method == PowerFormats.BINARY1
         assert device._power_analysis_method == PowerFormats.BCD
+
+    def test_power_analysis_customize_can_enable_binary_for_other_subtype(self) -> None:
+        """Allow users to opt into binary decoding for another subtype."""
+        device = MideaACDevice(
+            name="Customized Power Format Device",
+            device_id=1,
+            ip_address="192.168.1.1",
+            port=12345,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V1,
+            model="00000Q1F",
+            subtype=44204,
+            customize='{"power_analysis_method": 12}',
+        )
+
+        assert device._default_power_analysis_method == PowerFormats.BCD
+        assert device._power_analysis_method == PowerFormats.BINARY1
 
     def test_set_attribute(self) -> None:
         """Test set attribute."""

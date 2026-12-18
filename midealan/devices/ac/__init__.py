@@ -386,11 +386,20 @@ STALE_A0_SCREEN_DISPLAY_MODELS = frozenset(
         ("00000Q1F", 44204),
     },
 )
-# These models report C1/0x44 energy counters and realtime power as
-# big-endian binary values. Method 12 decodes energy in 0.01 kWh and power in
-# 0.1 W, matching the verified device protocol for this model family.
-POWER_ANALYSIS_METHOD_12_MODELS = frozenset(
-    {"00000Q16", "00000Q1B", "00000Q1F"},
+# These model/subtype pairs report C1/0x44 energy counters and realtime power
+# as big-endian binary values. Other subtypes can use BCD; users can override
+# the default with customize when their device differs.
+# https://github.com/wuwentao/midea_ac_lan/issues/1294
+# https://github.com/wuwentao/midea-lan/issues/382
+# https://github.com/wuwentao/midea_ac_lan/issues/1324
+POWER_ANALYSIS_METHOD_12_KEYS = frozenset(
+    {
+        ("00000Q16", 16),
+        ("00000Q1B", 16),
+        ("00000Q1F", 16),
+        ("00000Q15", 0),
+        ("00000Q15", 8),
+    },
 )
 TIMER_ATTRIBUTES = (
     DeviceAttributes.power_on_timer,
@@ -620,7 +629,7 @@ class MideaACDevice(MideaDevice):
         self._customize_max_temperature: float | None = None
         self._default_power_analysis_method: int = (
             PowerFormats.BINARY1
-            if str(self.model) in POWER_ANALYSIS_METHOD_12_MODELS
+            if (str(self.model), int(self.subtype)) in POWER_ANALYSIS_METHOD_12_KEYS
             else PowerFormats.BCD
         )
         self._power_analysis_method: int = self._default_power_analysis_method

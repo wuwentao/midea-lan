@@ -24,6 +24,9 @@ from .message import (
     _B1_MAX_CAPABILITY_BATCHES,
     _B1_MAX_PROPERTIES_PER_BATCH,
     BB_AIRFLOW_DIRECTION_CODES,
+    BB_STANDARD_FRESH_AIR_DEFAULT_SPEED,
+    BB_STANDARD_FRESH_AIR_OFF,
+    BB_STANDARD_FRESH_AIR_ON,
     CapabilitiesAdditionalQuery,
     CapabilitiesQuery,
     CapabilityValue,
@@ -63,6 +66,7 @@ CAPABILITY_QUERY_RETRY_INTERVAL = 60.0
 PENDING_MODE_STATE_TIMEOUT = 5.0
 WIRED_FOLLOW_ME_WRITE_GRACE_PERIOD = 5.0
 BB_AIRFLOW_WRITE_GRACE_PERIOD = 5.0
+BB_STANDARD_FRESH_AIR_WRITE_GRACE_PERIOD = 5.0
 
 ACQuery = (
     SubProtocolQuery
@@ -236,6 +240,7 @@ class ACModelCapabilities:
     has_bb_fresh_air: bool = False
     has_bb_wired_follow_me: bool = False
     has_bb_airflow: bool = False
+    has_standard_bb_fresh_air: bool = False
 
 
 DEFAULT_AC_MODEL_CAPABILITIES = ACModelCapabilities()
@@ -251,6 +256,10 @@ AC_MODEL_CAPABILITIES = {
     ("22396559", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
     ("22396563", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
     ("22396569", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
+    ("22396713", 1): ACModelCapabilities(
+        uses_bb_protocol=True,
+        has_standard_bb_fresh_air=True,
+    ),
     ("23096633", 1): ACModelCapabilities(
         attributes=frozenset(
             {
@@ -614,6 +623,8 @@ class MideaACDevice(MideaDevice):
             self._attributes[DeviceAttributes.follow_me] = None
         self._pending_wired_follow_me: tuple[bool, float] | None = None
         self._pending_bb_airflow: dict[DeviceAttributes, tuple[bool, int, float]] = {}
+        self._pending_standard_fresh_air: tuple[bool, int, float] | None = None
+        self._standard_fresh_air_state_known = False
         self._bb_airflow_writer: StreamWriter | None = None
         self._bb_airflow_raw_angles: dict[DeviceAttributes, int] = {}
         self._fresh_air_version: DeviceAttributes | None = None
@@ -1059,11 +1070,13 @@ class MideaACDevice(MideaDevice):
             new_protocol_temperature=self._uses_new_protocol_temperature,
             wired_follow_me=self._model_capabilities.has_bb_wired_follow_me,
             bb_airflow=self._model_capabilities.has_bb_airflow,
+            standard_fresh_air=(self._model_capabilities.has_standard_bb_fresh_air),
         )
         self._fix_c0_temperature(message)
         _LOGGER.debug("[%s] Received: %s", self.device_id, message)
         new_status = {}
         has_fresh_air = False
+        ignore_standard_fresh_air = False
         body_type = getattr(message, "body_type", None)
 
         if getattr(message, "has_new_protocol_temperature", False):
@@ -1129,8 +1142,21 @@ class MideaACDevice(MideaDevice):
             new_status.update(
                 {str(key): value for key, value in fresh_air_status.items()},
             )
+        if self._model_capabilities.has_standard_bb_fresh_air and hasattr(
+            message,
+            "fresh_air_power",
+        ):
+            ignore_standard_fresh_air = self._ignore_stale_standard_fresh_air(
+                bool(message.fresh_air_power),
+                int(message.fresh_air_fan_speed),
+            )
         for attr in self._attributes:
             if hasattr(message, str(attr)):
+                if ignore_standard_fresh_air and attr in {
+                    DeviceAttributes.fresh_air_power,
+                    DeviceAttributes.fresh_air_fan_speed,
+                }:
+                    continue
                 if (
                     self._model_capabilities.has_bb_wired_follow_me
                     and attr == DeviceAttributes.follow_me
@@ -1791,6 +1817,14 @@ class MideaACDevice(MideaDevice):
         message.eco_mode = self._attributes[DeviceAttributes.eco_mode]
         message.sleep_mode = self._attributes[DeviceAttributes.sleep_mode]
         message.bb_airflow = self._model_capabilities.has_bb_airflow
+        if self._model_capabilities.has_standard_bb_fresh_air:
+            fresh_air = self._standard_fresh_air_for_write(time.monotonic())
+            if fresh_air is not None:
+                power, speed = fresh_air
+                message.fresh_air_mode = (
+                    BB_STANDARD_FRESH_AIR_ON if power else BB_STANDARD_FRESH_AIR_OFF
+                )
+                message.fresh_air_fan_speed = speed
         message.sn8_flag = self._bb_sn8_flag
         message.timer = self._bb_timer
         return message
@@ -1801,7 +1835,13 @@ class MideaACDevice(MideaDevice):
         query: bool = False,
         on_sent: Callable[[], None] | None = None,
     ) -> None:
-        """Merge pending axes immediately before serializing a full BB write."""
+        """Merge pending BB state immediately before serializing a full write."""
+        if (
+            isinstance(cmd, MessageSubProtocolSet)
+            and self._model_capabilities.has_standard_bb_fresh_air
+        ):
+            self._send_standard_bb_fresh_air(cmd, query, on_sent)
+            return
         if not isinstance(cmd, MessageSubProtocolSet) or not cmd.bb_airflow:
             super().build_send(cmd, query, on_sent)
             return
@@ -1819,6 +1859,88 @@ class MideaACDevice(MideaDevice):
             )
             return
         self._send_bb_airflow(writer, cmd, query, on_sent)
+
+    def _send_standard_bb_fresh_air(
+        self,
+        cmd: MessageSubProtocolSet,
+        query: bool,
+        on_sent: Callable[[], None] | None,
+    ) -> None:
+        """Preserve confirmed or pending fresh-air state in every full BB write."""
+        with self._pending_mode_state_lock:
+            requested = cmd.standard_fresh_air_control
+            fresh_air = (
+                (
+                    cmd.fresh_air_mode > BB_STANDARD_FRESH_AIR_OFF,
+                    cmd.fresh_air_fan_speed,
+                )
+                if requested
+                else self._standard_fresh_air_for_write(time.monotonic())
+            )
+            if fresh_air is None:
+                raise MideaLanError(
+                    "Fresh-air state is unknown; wait for the initial X11 status",
+                )
+            power, speed = fresh_air
+            cmd.fresh_air_mode = (
+                BB_STANDARD_FRESH_AIR_ON if power else BB_STANDARD_FRESH_AIR_OFF
+            )
+            cmd.fresh_air_fan_speed = speed
+
+            def confirm_write() -> None:
+                with self._pending_mode_state_lock:
+                    self._pending_standard_fresh_air = (
+                        power,
+                        speed,
+                        time.monotonic() + BB_STANDARD_FRESH_AIR_WRITE_GRACE_PERIOD,
+                    )
+                if on_sent is not None:
+                    on_sent()
+
+            super().build_send(cmd, query, confirm_write if requested else on_sent)
+
+    def _standard_fresh_air_for_write(
+        self,
+        now: float,
+    ) -> tuple[bool, int] | None:
+        """Return pending intent, confirmed state, or None while state is unknown."""
+        pending = self._pending_standard_fresh_air
+        if pending is not None and now < pending[2]:
+            return pending[0], pending[1]
+        if not self._standard_fresh_air_state_known:
+            return None
+        return (
+            bool(self._attributes[DeviceAttributes.fresh_air_power]),
+            max(
+                BB_STANDARD_FRESH_AIR_DEFAULT_SPEED,
+                min(
+                    int(
+                        self._attributes[DeviceAttributes.fresh_air_fan_speed]
+                        or BB_STANDARD_FRESH_AIR_DEFAULT_SPEED,
+                    ),
+                    100,
+                ),
+            ),
+        )
+
+    def _ignore_stale_standard_fresh_air(
+        self,
+        power: bool,
+        speed: int,
+    ) -> bool:
+        """Ignore an old report while a successfully sent intent is pending."""
+        with self._pending_mode_state_lock:
+            self._standard_fresh_air_state_known = True
+            pending = self._pending_standard_fresh_air
+            if pending is None:
+                return False
+            expected_power, expected_speed, deadline = pending
+            if (power, speed) == (expected_power, expected_speed) or (
+                time.monotonic() >= deadline
+            ):
+                self._pending_standard_fresh_air = None
+                return False
+            return True
 
     def _send_scheduled_bb_airflow(
         self,
@@ -1982,6 +2104,40 @@ class MideaACDevice(MideaDevice):
             speed,
             exhaust=exhaust,
         )
+
+    def make_standard_bb_fresh_air_set(
+        self,
+        attr: str,
+        value: bool | float | str,
+    ) -> MessageSubProtocolSet:
+        """Build the model-gated full BB fresh-air control frame."""
+        message = self.make_subprotocol_message_set()
+        power = bool(self._attributes[DeviceAttributes.fresh_air_power])
+        current_speed = max(
+            1,
+            int(self._attributes[DeviceAttributes.fresh_air_fan_speed] or 1),
+        )
+        speed = current_speed
+        if attr == DeviceAttributes.fresh_air_power:
+            power = bool(value)
+        elif attr == DeviceAttributes.fresh_air_fan_speed:
+            requested_speed = max(0, min(int(value), 100))
+            power = requested_speed > 0
+            speed = requested_speed or current_speed
+        else:
+            requested_speed = self.get_dict_key_by_value(
+                "_fresh_air_fan_speeds",
+                str(value),
+            )
+            if requested_speed is not None:
+                power = requested_speed > 0
+                speed = requested_speed or current_speed
+        message.fresh_air_mode = (
+            BB_STANDARD_FRESH_AIR_ON if power else BB_STANDARD_FRESH_AIR_OFF
+        )
+        message.fresh_air_fan_speed = speed
+        message.standard_fresh_air_control = True
+        return message
 
     def make_timer_message_set(
         self,
@@ -2357,6 +2513,12 @@ class MideaACDevice(MideaDevice):
                 ):
                     message = ToggleDisplay(self._message_protocol_version)
                     message.prompt_tone = self._attributes[DeviceAttributes.prompt_tone]
+            elif self._model_capabilities.has_standard_bb_fresh_air and attr in {
+                DeviceAttributes.fresh_air_power,
+                DeviceAttributes.fresh_air_fan_speed,
+                DeviceAttributes.fresh_air_mode,
+            }:
+                message = self.make_standard_bb_fresh_air_set(attr, value)
             elif self._model_capabilities.has_bb_fresh_air and attr in {
                 DeviceAttributes.fresh_air_power,
                 DeviceAttributes.fresh_air_fan_speed,

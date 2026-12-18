@@ -45,6 +45,7 @@ from midealan.devices.ac.message import (
     SubProtocolWiredFollowMeSet,
     ToggleDisplay,
 )
+from midealan.exceptions import MideaLanError
 from midealan.message import (
     ListTypes,
     MessageBase,
@@ -1606,6 +1607,47 @@ class TestMideaACDevice:
             "full",
         ]
 
+    def test_standard_bb_fresh_air_model_uses_regular_queries(self) -> None:
+        """Use X11 status for the exact central fresh-air model, not X12."""
+        device = self._make_device("22396713", 1)
+
+        assert [type(query) for query in device.build_query()] == [
+            SubProtocolQuery10,
+            SubProtocolQuery11,
+            SubProtocolQuery30,
+        ]
+
+    @pytest.mark.parametrize(("mode", "speed"), [(0, 20), (1, 80)])
+    def test_process_standard_bb_fresh_air(
+        self,
+        mode: int,
+        speed: int,
+    ) -> None:
+        """Publish the exact Lua's X11 fresh-air mode and speed fields."""
+        device = self._make_device("22396713", 1)
+        body = bytearray(30)
+        body[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[21] = mode
+        body[22] = speed
+
+        status = device.process_message(self._response(body))
+
+        assert status[DeviceAttributes.fresh_air_power] is bool(mode)
+        assert status[DeviceAttributes.fresh_air_fan_speed] == speed
+        assert status[DeviceAttributes.fresh_air_mode] == ("high" if mode else "off")
+
+    def test_standard_bb_fresh_air_is_exact_model_gated(self) -> None:
+        """Do not decode the model-specific X11 offsets for nearby identities."""
+        device = self._make_device("22396717", 1)
+        body = bytearray(30)
+        body[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[21:23] = bytes((1, 80))
+
+        status = device.process_message(self._response(body))
+
+        assert DeviceAttributes.fresh_air_power not in status
+        assert DeviceAttributes.fresh_air_fan_speed not in status
+
     @pytest.mark.parametrize(
         ("model", "subtype"),
         [("unknown", 1), ("23096633", 8), ("22390001", 1)],
@@ -1976,6 +2018,138 @@ class TestMideaACDevice:
             exhaust_off = build_send.call_args.args[0]
             assert exhaust_off.power is False
             assert exhaust_off.exhaust is True
+
+    def test_standard_bb_fresh_air_set_attribute(self) -> None:
+        """Write the exact Lua's full BB mode and speed fields."""
+        device = self._make_device("22396713", 1)
+        with patch.object(device, "build_send") as build_send:
+            device.set_attribute(DeviceAttributes.fresh_air_mode, "high")
+            enabled = build_send.call_args.args[0]
+            assert isinstance(enabled, MessageSubProtocolSet)
+            assert enabled._subprotocol_body[15:17] == bytes((1, 80))
+
+            device.set_attribute(DeviceAttributes.fresh_air_power, False)
+            disabled = build_send.call_args.args[0]
+            assert disabled._subprotocol_body[15:17] == bytes((0, 1))
+
+            device.set_attribute(DeviceAttributes.fresh_air_mode, "off")
+            mode_off = build_send.call_args.args[0]
+            assert mode_off._subprotocol_body[15:17] == bytes((0, 1))
+
+            device.set_attribute(DeviceAttributes.fresh_air_fan_speed, 150)
+            clamped = build_send.call_args.args[0]
+            assert clamped._subprotocol_body[15:17] == bytes((1, 100))
+
+            device.set_attribute(DeviceAttributes.fresh_air_fan_speed, 0)
+            stopped = build_send.call_args.args[0]
+            assert stopped._subprotocol_body[15:17] == bytes((0, 1))
+
+        unknown = device.make_standard_bb_fresh_air_set(
+            DeviceAttributes.fresh_air_mode,
+            "unknown",
+        )
+        assert unknown._subprotocol_body[15:17] == bytes((0, 1))
+
+    def test_standard_bb_fresh_air_requires_initial_status(self) -> None:
+        """Reject unrelated full writes until fresh-air state is known."""
+        device = self._make_device("22396713", 1)
+
+        with pytest.raises(MideaLanError, match="Fresh-air state is unknown"):
+            device.set_target_temperature(23, None)
+
+    def test_standard_bb_fresh_air_pending_intent_is_preserved(self) -> None:
+        """Keep a successful fresh-air intent in subsequent full writes."""
+        device = self._make_device("22396713", 1)
+
+        def confirm_send(
+            _device: MideaDevice,
+            _cmd: object,
+            _query: bool = False,
+            on_sent: Callable[[], None] | None = None,
+        ) -> None:
+            if on_sent is not None:
+                on_sent()
+
+        with patch.object(MideaDevice, "build_send", autospec=True) as base_send:
+            base_send.side_effect = confirm_send
+            device.set_attribute(DeviceAttributes.fresh_air_mode, "high")
+            device.set_target_temperature(23, None)
+
+        follow_up = base_send.call_args.args[1]
+        assert isinstance(follow_up, MessageSubProtocolSet)
+        assert follow_up._subprotocol_body[15:17] == bytes((1, 80))
+
+        stale = bytearray(30)
+        stale[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        stale[21:23] = bytes((0, 20))
+        status = device.process_message(self._response(stale))
+        assert DeviceAttributes.fresh_air_power not in status
+
+        confirmed = bytearray(stale)
+        confirmed[21:23] = bytes((1, 80))
+        status = device.process_message(self._response(confirmed))
+        assert status[DeviceAttributes.fresh_air_power] is True
+        assert device._pending_standard_fresh_air is None
+
+    def test_failed_standard_bb_fresh_air_write_is_not_pending(self) -> None:
+        """Commit pending fresh-air intent only after the transport writes."""
+        device = self._make_device("22396713", 1)
+
+        with (
+            patch.object(
+                MideaDevice,
+                "build_send",
+                side_effect=MideaLanError("send failed"),
+            ),
+            pytest.raises(MideaLanError, match="send failed"),
+        ):
+            device.set_attribute(DeviceAttributes.fresh_air_power, True)
+
+        assert device._pending_standard_fresh_air is None
+
+    def test_confirmed_standard_bb_fresh_air_is_preserved(self) -> None:
+        """Use confirmed state after pending intent expires or is absent."""
+        device = self._make_device("22396713", 1)
+        body = bytearray(30)
+        body[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[21:23] = bytes((1, 80))
+        device.process_message(self._response(body))
+        device._pending_standard_fresh_air = (False, 20, 0)
+
+        with patch.object(MideaDevice, "build_send") as base_send:
+            device.set_target_temperature(23, None)
+
+        message = base_send.call_args.args[0]
+        assert isinstance(message, MessageSubProtocolSet)
+        assert message._subprotocol_body[15:17] == bytes((1, 80))
+
+    def test_standard_bb_fresh_air_forwards_send_callback(self) -> None:
+        """Run a caller callback after recording the successful intent."""
+        device = self._make_device("22396713", 1)
+        message = device.make_standard_bb_fresh_air_set(
+            DeviceAttributes.fresh_air_power,
+            True,
+        )
+        callback = Mock()
+
+        def confirm_send(
+            _device: MideaDevice,
+            _cmd: object,
+            _query: bool = False,
+            on_sent: Callable[[], None] | None = None,
+        ) -> None:
+            assert on_sent is not None
+            on_sent()
+
+        with patch.object(
+            MideaDevice,
+            "build_send",
+            autospec=True,
+            side_effect=confirm_send,
+        ):
+            device.build_send(message, on_sent=callback)
+
+        callback.assert_called_once_with()
 
     def test_bb_fresh_air_exhaust_power_defaults_to_advertised_speed(self) -> None:
         """Test exhaust power-on uses a speed exposed by the preset list."""

@@ -169,6 +169,7 @@ class DeviceAttributes(StrEnum):
     power_on_timer = "power_on_timer"
     power_off_timer = "power_off_timer"
     ieco = "ieco"
+    cool_power_saving = "cool_power_saving"
     pmv = "pmv"
     error_code = "error_code"
     # group 1: compressor and refrigerant circuit
@@ -546,6 +547,7 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.power_on_timer: None,
                 DeviceAttributes.power_off_timer: None,
                 DeviceAttributes.ieco: False,
+                DeviceAttributes.cool_power_saving: False,
                 DeviceAttributes.pmv: None,
                 DeviceAttributes.error_code: 0,
                 DeviceAttributes.compressor_frequency: None,
@@ -1715,6 +1717,8 @@ class MideaACDevice(MideaDevice):
         elif attr == DeviceAttributes.ieco:
             message.ieco = bool(value)
             message.ieco_number = self._ieco_number
+        elif attr == DeviceAttributes.cool_power_saving:
+            message.cool_power_saving = bool(value)
         elif attr == DeviceAttributes.out_silent:
             message.out_silent = bool(value)
             capability_value = self.capabilities.get(DeviceAttributes.out_silent.value)
@@ -2215,6 +2219,7 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.sound,
                 DeviceAttributes.self_clean,
                 DeviceAttributes.ieco,
+                DeviceAttributes.cool_power_saving,
                 DeviceAttributes.degerming,
                 DeviceAttributes.light_sensitive,
             ]:

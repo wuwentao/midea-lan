@@ -17,25 +17,16 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     exit 1
 }
 
-# Create the virtual environment (uv downloads Python 3.12 if needed).
-Write-Host "Creating virtual environment (.venv) with Python 3.12..."
-uv venv --python 3.12
+Write-Host "Installing project and development dependencies (.venv, Python 3.12)..."
+uv sync --python 3.12
 
-# Activate it so the tools below resolve to this project's .venv. (This repo has no
-# pyproject.toml, so `uv run` cannot auto-discover the environment.)
+# Activate it so the tools below resolve to this project's .venv.
 & .venv\Scripts\Activate.ps1
-
-# Install runtime + dev + type-stub dependencies, plus prek.
-Write-Host "Installing dependencies from requirements-all.txt..."
-uv pip install -r requirements-all.txt prek
 
 # Install the git hooks (commit + commit-msg stages).
 Write-Host "Installing prek hooks..."
 prek install
 prek install --hook-type commit-msg
-
-# Shim so muscle-memory `pre-commit` invocations still work, backed by prek.
-Set-Content -Path ".venv\Scripts\pre-commit.cmd" -Value "@echo off`r`nprek %*"
 
 # commitlint (a commit-msg hook) needs its shared config; install it if npm exists.
 if (Get-Command npm -ErrorAction SilentlyContinue) {

@@ -214,6 +214,8 @@ class Midea26Device(MideaDevice):
                     attr,
                 )
             self.build_send(message)
+            if attr in (DeviceAttributes.main_light, DeviceAttributes.night_light):
+                self._attributes[attr] = bool(value)
         else:
             _LOGGER.warning("[%s] Unsupported attribute: %s", self.device_id, attr)
 

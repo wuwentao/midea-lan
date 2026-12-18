@@ -324,6 +324,17 @@ class TestMidea26Device:
             assert message._body[1] == 60
             assert message._body[3] == 20
 
+    def test_brightness_preserves_pending_light_state(self) -> None:
+        """Test brightness writes keep a preceding requested light state."""
+        self.device._attributes[DeviceAttributes.mode] = "off"
+        self.device._attributes[DeviceAttributes.direction] = "oscillate"
+        with patch.object(self.device, "build_send") as mock_build_send:
+            self.device.set_attribute(DeviceAttributes.main_light.value, True)
+            self.device.set_attribute(DeviceAttributes.main_light_brightness.value, 60)
+            brightness_message = mock_build_send.call_args_list[1][0][0]
+            assert isinstance(brightness_message, MessageSet)
+            assert brightness_message.main_light is True
+
     def test_set_attribute_not_settable(self) -> None:
         """Test set attribute with a read-only attribute does not send."""
         with patch.object(self.device, "build_send") as mock_build_send:

@@ -2,7 +2,7 @@
 
 The SK-101 module answers XML discovery on UDP 20086 and accepts control on
 TCP 20088. It does not use the little-endian ``5a5a0111`` envelope of the
-current modules. The old NetHome app (``com.a.b.a.b``) uses this protocol:
+current modules. The module uses this protocol:
 
 1. A 40-byte header with big-endian fields.
 2. A login (type 0x0004). The user is the module serial number and the
@@ -16,7 +16,7 @@ current modules. The old NetHome app (``com.a.b.a.b``) uses this protocol:
    ``MD5(reply without signature + session key)``.
 
 The replies have the version byte 0x01, not 0x15, so the parsers do not check
-the version byte. The NetHome app does not check it either.
+the version byte.
 """
 
 from dataclasses import dataclass

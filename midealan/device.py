@@ -2153,7 +2153,7 @@ class MideaDevice:
             self.send_message_v2(frame)
             return
         if self._legacy_session is not None:
-            # The NetHome app has no V1 heartbeat. A status query keeps the
+            # The module has no known V1 heartbeat. A status query keeps the
             # connection open, and a periodic refresh also counts as one.
             now = time.time()
             if now - self._previous_refresh >= LEGACY_KEEPALIVE_INTERVAL:

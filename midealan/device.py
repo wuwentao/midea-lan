@@ -16,12 +16,14 @@ from .exceptions import MessageWrongFormat, MideaLanError, SocketException
 from .legacy import (
     LEGACY_HEADER_LENGTH,
     LEGACY_QUERY_TIMEOUT,
+    LEGACY_RESULT_OK,
     LegacySession,
     build_data,
     build_login,
     fetch_frames,
     frame_length,
     frame_payload,
+    frame_result,
     parse_login_reply,
 )
 from .message import (
@@ -86,6 +88,9 @@ TLS_DATA_TRANSMIT_TYPES = frozenset(
 # carries the module certificate chain.
 TLS_RECV_BUFFER = 4096
 RESPONSE_TIMEOUT = 12  # main loop socket recv timeout, 12 * 10s = 120s
+# A V1 (SK-101) session gets a status query at least this often, well before
+# the RESPONSE_TIMEOUT read limit closes the connection.
+LEGACY_KEEPALIVE_INTERVAL = 60
 SOCKET_TIMEOUT = 10  # socket connection default timeout
 # fix https://github.com/wuwentao/midea_ac_lan/issues/658#issuecomment-4555804288
 QUERY_TIMEOUT = (
@@ -685,8 +690,11 @@ class MideaDevice:
     async def authenticate_legacy(self) -> None:
         """Log in to an SK-101 (V1) module. See midealan.legacy.
 
-        If the login is not possible, keep the plain V1 transport, so that a
-        V1 module without this login works as before.
+        If there is no serial number, or the module reads the whole login and
+        rejects it, keep the plain V1 transport, so that a V1 module without
+        this login works as before. Any other failure can leave part of the
+        reply in the stream, so it raises AuthException and connect() closes
+        the stream.
         """
         writer, reader = self._writer, self._reader
         if writer is None or reader is None:
@@ -697,7 +705,8 @@ class MideaDevice:
                 self._device_id,
             )
             return
-        writer.write(build_login(self._serial_number))
+        login = build_login(self._serial_number)
+        writer.write(login)
         try:
             header = await asyncio.wait_for(
                 reader.readexactly(LEGACY_HEADER_LENGTH),
@@ -707,19 +716,23 @@ class MideaDevice:
                 reader.readexactly(frame_length(header) - LEGACY_HEADER_LENGTH),
                 timeout=SOCKET_TIMEOUT,
             )
-            session = parse_login_reply(header + body)
+            reply = header + body
+            result = frame_result(reply)
+            if result != LEGACY_RESULT_OK:
+                _LOGGER.warning(
+                    "[%s] V1 login rejected (result %s), use the plain V1 transport",
+                    self._device_id,
+                    result,
+                )
+                return
+            session = parse_login_reply(reply, login)
         except (
             TimeoutError,
             asyncio.IncompleteReadError,
             ValueError,
             MideaLanError,
         ) as exc:
-            _LOGGER.warning(
-                "[%s] V1 login failed (%r), use the plain V1 transport",
-                self._device_id,
-                exc,
-            )
-            return
+            raise AuthException("V1 login failed") from exc
         with self._stream_state_lock:
             if self._writer is not writer:
                 raise SocketException("V1 login belongs to a stale stream")
@@ -973,6 +986,38 @@ class MideaDevice:
         if on_sent is not None:
             on_sent()
 
+    def send_message_legacy(
+        self,
+        data: bytes,
+        on_sent: Callable[[], None] | None = None,
+    ) -> None:
+        """Sign one appliance frame for the SK-101 (V1) session and send it."""
+        # Read the session, writer and loop under one lock, as the TLS send
+        # does. A reconnect then cannot send a frame of the old session on the
+        # new stream: the scheduled send drops it when the writer changed.
+        with self._stream_state_lock:
+            session = self._legacy_session
+            writer = self._writer
+            loop = self._stream_loop
+        if session is None or writer is None or loop is None:
+            _LOGGER.debug(
+                "[%s] send failure, V1 session is closed, data: %s",
+                self._device_id,
+                data.hex(),
+            )
+            raise SocketException
+        if _running_loop() is not loop:
+            loop.call_soon_threadsafe(
+                self._run_scheduled_send,
+                writer,
+                lambda: build_data(session, data),
+                on_sent,
+            )
+            return
+        writer.write(build_data(session, data))
+        if on_sent is not None:
+            on_sent()
+
     def send_message_v3(
         self,
         data: bytes,
@@ -1147,12 +1192,10 @@ class MideaDevice:
             else:
                 self.send_message_tls(bytes(data), query=query, on_sent=on_sent)
             return
-        session = self._legacy_session
-        msg = (
-            build_data(session, bytes(data))
-            if session is not None
-            else PacketBuilder(self._device_id, data).finalize()
-        )
+        if self._legacy_session is not None:
+            self.send_message_legacy(bytes(data), on_sent=on_sent)
+            return
+        msg = PacketBuilder(self._device_id, data).finalize()
         if on_sent is None:
             self.send_message(msg, query=query)
         else:
@@ -1847,12 +1890,16 @@ class MideaDevice:
                 )
         return MessageResult.SUCCESS if dispatched else MessageResult.PADDING
 
-    def _parse_legacy_message(self, msg: bytes) -> MessageResult:
+    def _parse_legacy_message(
+        self,
+        msg: bytes,
+        session: LegacySession,
+    ) -> MessageResult:
         """Parse the frames of an SK-101 (V1) session."""
         frames, self._buffer = fetch_frames(self._buffer + msg)
         result = MessageResult.PADDING
         for frame in frames:
-            payload = frame_payload(frame)
+            payload = frame_payload(frame, session)
             if payload == b"":
                 # The module gave up on the appliance: the query has no reply.
                 if result == MessageResult.PADDING:
@@ -1915,8 +1962,9 @@ class MideaDevice:
         """Parse message."""
         if self._tls_enabled:
             return self._parse_tls_message(msg)
-        if self._legacy_session is not None:
-            return self._parse_legacy_message(msg)
+        session = self._legacy_session
+        if session is not None:
+            return self._parse_legacy_message(msg, session)
         if self._device_protocol_version == ProtocolVersion.V3:
             messages, self._buffer = self._security.decode_8370(self._buffer + msg)
         else:
@@ -2104,8 +2152,11 @@ class MideaDevice:
             return
         if self._legacy_session is not None:
             # The NetHome app has no known V1 heartbeat, so a status query keeps
-            # the link open. The periodic refresh does that unless it is off.
-            if self._refresh_interval <= 0:
+            # the link open. A periodic refresh shorter than the keepalive
+            # interval already does that; else queue one here.
+            now = time.time()
+            if now - self._previous_refresh >= LEGACY_KEEPALIVE_INTERVAL:
+                self._previous_refresh = now
                 self.queue_refresh()
             return
         msg = PacketBuilder(self._device_id, bytearray([0x00])).finalize(msg_type=0)

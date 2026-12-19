@@ -8,10 +8,15 @@ current modules. The old NetHome app (``com.a.b.a.b``) uses this protocol:
 2. A login (type 0x0004). The user is the module serial number and the
    password is the terminal password. The proof is
    ``MD5(header + user + password)``. The reply gives a result code, a
-   session ID, a 16-byte session key and an XML description.
+   session ID, a 16-byte session key and an XML description. Its last 16
+   bytes repeat the proof of the request.
 3. Data frames (type 0x0020) carry the plain appliance frame. The signature is
-   ``MD5(header + data + session key)``. The reply carries the appliance frame
-   after the result code.
+   ``MD5(header + data + session key)``. The reply carries the session ID, the
+   result code and the appliance frame. Its signature is
+   ``MD5(reply without signature + session key)``.
+
+The replies have the version byte 0x01, not 0x15, so the parsers do not check
+the version byte. The NetHome app does not check it either.
 """
 
 from dataclasses import dataclass
@@ -39,6 +44,8 @@ LEGACY_DATA_MARK = 0xC0
 LEGACY_LOGIN_TYPE = 0x0004
 LEGACY_DATA_TYPE = 0x0020
 LEGACY_REPLY_BIT = 0x8000
+LEGACY_LOGIN_REPLY_TYPE = LEGACY_LOGIN_TYPE | LEGACY_REPLY_BIT
+LEGACY_DATA_REPLY_TYPE = LEGACY_DATA_TYPE | LEGACY_REPLY_BIT
 LEGACY_RESULT_OK = 0
 LEGACY_LOGIN_TIMEOUT_MS = 1000
 LEGACY_DATA_TIMEOUT_MS = 3000
@@ -150,12 +157,33 @@ def frame_result(frame: bytes) -> int:
     return int.from_bytes(frame[_RESULT_SLICE], "big")
 
 
-def parse_login_reply(frame: bytes) -> LegacySession:
-    """Return the session of a successful login reply.
+def _frame_type(frame: bytes) -> int:
+    """Return the message type of a frame."""
+    return int.from_bytes(frame[_TYPE_SLICE], "big")
 
-    Raises MessageWrongFormat if the frame is short or the login failed.
+
+def _check_reply(frame: bytes, msg_type: int, min_length: int) -> None:
+    """Raise MessageWrongFormat if a reply frame has a wrong structure."""
+    if (
+        len(frame) < min_length
+        or frame[: len(LEGACY_MAGIC)] != LEGACY_MAGIC
+        or frame_length(frame) != len(frame)
+        or _frame_type(frame) != msg_type
+    ):
+        msg = f"malformed legacy reply to type {msg_type:#06x}"
+        raise MessageWrongFormat(msg)
+
+
+def parse_login_reply(frame: bytes, request: bytes) -> LegacySession:
+    """Return the session of a successful login reply to the login request.
+
+    Raises MessageWrongFormat if the frame has a wrong structure, if it does
+    not repeat the proof of the request, or if the login failed.
     """
-    result = frame_result(frame) if len(frame) >= _PAYLOAD_START else None
+    _check_reply(frame, LEGACY_LOGIN_REPLY_TYPE, LEGACY_MIN_FRAME_LENGTH)
+    if frame[-LEGACY_SIGNATURE_LENGTH:] != request[-LEGACY_SIGNATURE_LENGTH:]:
+        raise MessageWrongFormat("legacy login reply to another request")
+    result = frame_result(frame)
     if (
         result != LEGACY_RESULT_OK
         or len(frame) < _LOGIN_XML_START + LEGACY_SIGNATURE_LENGTH
@@ -185,16 +213,24 @@ def fetch_frames(buffer: bytes) -> tuple[list[bytes], bytes]:
     return frames, bytes(buffer)
 
 
-def frame_payload(frame: bytes) -> bytes | None:
-    """Return the appliance frame of a successful data reply, else None.
+def frame_payload(frame: bytes, session: LegacySession) -> bytes | None:
+    """Return the appliance frame of a successful data reply.
 
-    An empty result means that the appliance did not answer the query. The
-    module then sends an error result (seen: 6044) and no payload.
+    Return None for a frame of another type. Return an empty result if the
+    appliance did not answer the query. The module then sends an error result
+    (seen: 6044) and no payload. Raises MessageWrongFormat if a data reply has
+    a wrong structure, another session ID or a wrong signature.
     """
-    msg_type = int.from_bytes(frame[_TYPE_SLICE], "big")
-    if msg_type != LEGACY_DATA_TYPE | LEGACY_REPLY_BIT:
+    if _frame_type(frame) != LEGACY_DATA_REPLY_TYPE:
         return None
+    _check_reply(frame, LEGACY_DATA_REPLY_TYPE, LEGACY_MIN_FRAME_LENGTH)
+    if frame[_MESSAGE_ID_SLICE] != session.session_id:
+        raise MessageWrongFormat("legacy reply of another session")
     if frame_result(frame) != LEGACY_RESULT_OK:
+        # shortcut: no capture shows the signature of an error reply, so only
+        # the session ID is checked; check it too when a capture shows it.
         return b""
-    payload = frame[_PAYLOAD_START:-LEGACY_SIGNATURE_LENGTH]
-    return bytes(payload)
+    body = frame[:-LEGACY_SIGNATURE_LENGTH]
+    if _digest(body, session.key) != frame[-LEGACY_SIGNATURE_LENGTH:]:
+        raise MessageWrongFormat("legacy reply with a wrong signature")
+    return bytes(body[_PAYLOAD_START:])

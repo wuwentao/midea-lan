@@ -24,20 +24,46 @@ _SN = "K00DLFF2BV01500000000000"
 _SESSION = LegacySession(session_id=b"\x00\x04\x11\xcc", key=bytes(range(16)))
 
 
-def _reply(msg_type: int, result: int, payload: bytes = b"") -> bytes:
-    """Build a module reply frame: header, result, payload, signature."""
+_LOGIN = build_login(_SN, now=_NOW)
+
+
+def _reply(
+    msg_type: int,
+    result: int,
+    payload: bytes = b"",
+    signature: bytes | None = None,
+) -> bytes:
+    """Build a module reply frame like the module: header, result, payload, signature.
+
+    The module replies with the version byte 0x01. A data reply carries the
+    session ID and the signature MD5(reply + session key).
+    """
     length = 40 + 4 + len(payload) + 16
     header = bytearray(40)
-    header[0:2] = b"\x5a\x5a"
+    header[0:4] = b"\x5a\x5a\x01\x01"
     header[4:6] = length.to_bytes(2, "big")
     header[6:8] = msg_type.to_bytes(2, "big")
-    return bytes(header) + result.to_bytes(4, "big") + payload + bytes(16)
+    if msg_type == LEGACY_DATA_TYPE | LEGACY_REPLY_BIT:
+        header[8:12] = _SESSION.session_id
+    body = bytes(header) + result.to_bytes(4, "big") + payload
+    if signature is None:
+        signature = md5(body + _SESSION.key, usedforsecurity=False).digest()
+    return body + signature
 
 
-def _login_reply(result: int = 0) -> bytes:
-    """Build a login reply frame with a session and an XML description."""
+def _login_reply(result: int = 0, request: bytes = _LOGIN) -> bytes:
+    """Build a login reply frame with a session and an XML description.
+
+    The module repeats the proof of the login request as the last 16 bytes.
+    """
     xml = b'<?xml version="1.0" ?><response><smartDevice devId="7F0104000000"/>'
-    return _reply(0x8004, result, _SESSION.session_id + _SESSION.key + xml)
+    payload = _SESSION.session_id + _SESSION.key + xml
+    return _reply(0x8004, result, payload, request[-16:])
+
+
+def _replace(frame: bytes, offset: int, value: bytes) -> bytes:
+    """Return the frame with the bytes at the offset replaced by the value."""
+    return frame[:offset] + value + frame[offset + len(value) :]
 
 
 class TestLegacy:
@@ -75,16 +101,35 @@ class TestLegacy:
 
     def test_parse_login_reply(self) -> None:
         """A successful login reply gives the session ID and key."""
-        assert parse_login_reply(_login_reply()) == _SESSION
+        assert parse_login_reply(_login_reply(), _LOGIN) == _SESSION
 
     @pytest.mark.parametrize(
-        "frame",
-        [_login_reply(11), _reply(0x8004, 11), _reply(0x8004, 0), b"\x5a\x5a"],
+        ("frame", "message"),
+        [
+            (_login_reply(11), "rejected, result 11"),
+            (_reply(0x8004, 0, signature=_LOGIN[-16:]), "rejected, result 0"),
+            (b"\x5a\x5a", "malformed"),
+            (_login_reply()[:-1], "malformed"),
+            (_replace(_login_reply(), 0, b"\xaa\xaa"), "malformed"),
+            (_replace(_login_reply(), 5, b"\x00"), "malformed"),
+            (_replace(_login_reply(), 6, b"\x80\x20"), "malformed"),
+            (_login_reply(request=build_login("OTHER", now=_NOW)), "another request"),
+        ],
+        ids=[
+            "rejected",
+            "short",
+            "truncated header",
+            "truncated frame",
+            "wrong magic",
+            "wrong length",
+            "wrong type",
+            "wrong proof",
+        ],
     )
-    def test_parse_login_reply_rejects(self, frame: bytes) -> None:
-        """A failed, short, or empty login reply raises MessageWrongFormat."""
-        with pytest.raises(MessageWrongFormat):
-            parse_login_reply(frame)
+    def test_parse_login_reply_rejects(self, frame: bytes, message: str) -> None:
+        """A failed or malformed login reply raises MessageWrongFormat."""
+        with pytest.raises(MessageWrongFormat, match=message):
+            parse_login_reply(frame, _LOGIN)
 
     def test_fetch_frames(self) -> None:
         """Whole frames are split off, and a partial frame stays in the buffer."""
@@ -113,9 +158,27 @@ class TestLegacy:
     def test_frame_payload(self) -> None:
         """Only a successful data reply with a payload gives an appliance frame."""
         reply_type = LEGACY_DATA_TYPE | LEGACY_REPLY_BIT
-        assert frame_payload(_reply(reply_type, 0, b"\xaa\x22")) == b"\xaa\x22"
+        frame = _reply(reply_type, 0, b"\xaa\x22")
+        assert frame_payload(frame, _SESSION) == b"\xaa\x22"
         # An empty payload: the appliance did not answer the query.
-        assert frame_payload(_reply(reply_type, 0)) == b""
-        assert frame_payload(_reply(reply_type, 6044)) == b""
-        assert frame_payload(_reply(0x8004, 0, b"\xaa\x22")) is None
+        assert frame_payload(_reply(reply_type, 0), _SESSION) == b""
+        assert (
+            frame_payload(_reply(reply_type, 6044, signature=bytes(16)), _SESSION)
+            == b""
+        )
+        assert frame_payload(_reply(0x8004, 0, b"\xaa\x22"), _SESSION) is None
         assert frame_result(_reply(reply_type, 11)) == 11
+
+    @pytest.mark.parametrize(
+        ("frame", "message"),
+        [
+            (_reply(0x8020, 0, b"\xaa\x22", bytes(16)), "wrong signature"),
+            (_replace(_reply(0x8020, 0, b"\xaa\x22"), 8, bytes(4)), "another session"),
+            (_reply(0x8020, 0, b"\xaa\x22")[:-1], "malformed"),
+        ],
+        ids=["wrong signature", "other session", "truncated"],
+    )
+    def test_frame_payload_rejects(self, frame: bytes, message: str) -> None:
+        """A data reply with a wrong signature, session or length raises."""
+        with pytest.raises(MessageWrongFormat, match=message):
+            frame_payload(frame, _SESSION)

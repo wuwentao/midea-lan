@@ -77,7 +77,6 @@ class LegacySession:
 
 
 def _time_bytes(now: datetime) -> bytes:
-    """Encode the time like the NetHome app: 0, s, min, h, day, month, cc, yy."""
     return bytes(
         [
             0,
@@ -92,8 +91,12 @@ def _time_bytes(now: datetime) -> bytes:
     )
 
 
-def _header(length: int, msg_type: int, timeout_ms: int, now: datetime) -> bytearray:
-    """Build the 40-byte big-endian header."""
+def _build_header(
+    length: int,
+    msg_type: int,
+    timeout_ms: int,
+    now: datetime,
+) -> bytearray:
     header = bytearray(LEGACY_HEADER_LENGTH)
     header[: len(LEGACY_MAGIC)] = LEGACY_MAGIC
     header[_VERSION_OFFSET] = LEGACY_VERSION
@@ -104,8 +107,7 @@ def _header(length: int, msg_type: int, timeout_ms: int, now: datetime) -> bytea
     return header
 
 
-def _digest(*parts: bytes) -> bytes:
-    """Return the MD5 digest that the module uses as frame signature."""
+def _md5(*parts: bytes) -> bytes:
     digest = md5(usedforsecurity=False)
     for part in parts:
         digest.update(part)
@@ -118,13 +120,13 @@ def build_login(
     now: datetime | None = None,
 ) -> bytes:
     """Build the login frame for one module."""
-    header = _header(
+    header = _build_header(
         LEGACY_HEADER_LENGTH + LEGACY_SIGNATURE_LENGTH,
         LEGACY_LOGIN_TYPE,
         LEGACY_LOGIN_TIMEOUT_MS,
         now or datetime.now(tz=UTC),
     )
-    proof = _digest(bytes(header), (user + password).encode())
+    proof = _md5(bytes(header), (user + password).encode())
     return bytes(header) + proof
 
 
@@ -134,7 +136,7 @@ def build_data(
     now: datetime | None = None,
 ) -> bytes:
     """Wrap one appliance frame in a signed data frame."""
-    header = _header(
+    header = _build_header(
         LEGACY_HEADER_LENGTH + len(data) + LEGACY_SIGNATURE_LENGTH,
         LEGACY_DATA_TYPE,
         LEGACY_DATA_TIMEOUT_MS,
@@ -143,7 +145,7 @@ def build_data(
     header[_FLAG_OFFSET] = LEGACY_DATA_FLAG
     header[_MESSAGE_ID_SLICE] = session.session_id
     header[_MARK_OFFSET] = LEGACY_DATA_MARK
-    signature = _digest(bytes(header), data, session.key)
+    signature = _md5(bytes(header), data, session.key)
     return bytes(header) + data + signature
 
 
@@ -158,12 +160,10 @@ def frame_result(frame: bytes) -> int:
 
 
 def _frame_type(frame: bytes) -> int:
-    """Return the message type of a frame."""
     return int.from_bytes(frame[_TYPE_SLICE], "big")
 
 
-def _check_reply(frame: bytes, msg_type: int) -> None:
-    """Raise MessageWrongFormat if a reply frame has a wrong structure."""
+def _check_reply_structure(frame: bytes, msg_type: int) -> None:
     if (
         len(frame) < LEGACY_MIN_FRAME_LENGTH
         or frame[: len(LEGACY_MAGIC)] != LEGACY_MAGIC
@@ -180,7 +180,7 @@ def parse_login_reply(frame: bytes, request: bytes) -> LegacySession:
     Raises MessageWrongFormat if the frame has a wrong structure, if it does
     not repeat the proof of the request, or if the login failed.
     """
-    _check_reply(frame, LEGACY_LOGIN_REPLY_TYPE)
+    _check_reply_structure(frame, LEGACY_LOGIN_REPLY_TYPE)
     if frame[-LEGACY_SIGNATURE_LENGTH:] != request[-LEGACY_SIGNATURE_LENGTH:]:
         raise MessageWrongFormat("legacy login reply to another request")
     result = frame_result(frame)
@@ -223,7 +223,7 @@ def frame_payload(frame: bytes, session: LegacySession) -> bytes | None:
     """
     if _frame_type(frame) != LEGACY_DATA_REPLY_TYPE:
         return None
-    _check_reply(frame, LEGACY_DATA_REPLY_TYPE)
+    _check_reply_structure(frame, LEGACY_DATA_REPLY_TYPE)
     if frame[_MESSAGE_ID_SLICE] != session.session_id:
         raise MessageWrongFormat("legacy reply of another session")
     if frame_result(frame) != LEGACY_RESULT_OK:
@@ -231,6 +231,6 @@ def frame_payload(frame: bytes, session: LegacySession) -> bytes | None:
         # the session ID is checked; check it too when a capture shows it.
         return b""
     body = frame[:-LEGACY_SIGNATURE_LENGTH]
-    if _digest(body, session.key) != frame[-LEGACY_SIGNATURE_LENGTH:]:
+    if _md5(body, session.key) != frame[-LEGACY_SIGNATURE_LENGTH:]:
         raise MessageWrongFormat("legacy reply with a wrong signature")
     return bytes(body[_PAYLOAD_START:])

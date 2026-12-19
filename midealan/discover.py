@@ -748,13 +748,16 @@ def get_device_info(
     in it, log in with the serial number, as an SK-101 module needs.
     """
     response = _request_device_info(device_ip, device_port, bytes(DEVICE_INFO_MSG))
-    if (
-        sn
-        and len(response) >= LEGACY_HEADER_LENGTH + LEGACY_RESULT_LENGTH
-        and frame_result(bytes(response)) != LEGACY_RESULT_OK
-    ):
+    if sn and _module_rejected_login(response):
         response = _request_device_info(device_ip, device_port, build_login(sn))
     return response
+
+
+def _module_rejected_login(response: bytearray) -> bool:
+    return (
+        len(response) >= LEGACY_HEADER_LENGTH + LEGACY_RESULT_LENGTH
+        and frame_result(bytes(response)) != LEGACY_RESULT_OK
+    )
 
 
 def _request_device_info(
@@ -762,7 +765,6 @@ def _request_device_info(
     device_port: int,
     request: bytes,
 ) -> bytearray:
-    """Send one device info request and return the reply."""
     response = bytearray(0)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:

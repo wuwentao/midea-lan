@@ -33,11 +33,7 @@ def _reply(
     payload: bytes = b"",
     signature: bytes | None = None,
 ) -> bytes:
-    """Build a module reply frame like the module: header, result, payload, signature.
-
-    The module replies with the version byte 0x01. A data reply carries the
-    session ID and the signature MD5(reply + session key).
-    """
+    # A real module replies with the version byte 0x01, not 0x15.
     length = 40 + 4 + len(payload) + 16
     header = bytearray(40)
     header[0:4] = b"\x5a\x5a\x01\x01"
@@ -52,17 +48,13 @@ def _reply(
 
 
 def _login_reply(result: int = 0, request: bytes = _LOGIN) -> bytes:
-    """Build a login reply frame with a session and an XML description.
-
-    The module repeats the proof of the login request as the last 16 bytes.
-    """
     xml = b'<?xml version="1.0" ?><response><smartDevice devId="7F0104000000"/>'
     payload = _SESSION.session_id + _SESSION.key + xml
+    # The module repeats the proof of the login request as the signature.
     return _reply(0x8004, result, payload, request[-16:])
 
 
 def _replace(frame: bytes, offset: int, value: bytes) -> bytes:
-    """Return the frame with the bytes at the offset replaced by the value."""
     return frame[:offset] + value + frame[offset + len(value) :]
 
 

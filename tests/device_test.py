@@ -4533,8 +4533,7 @@ class TestMideaDeviceLegacy:
         with patch("midealan.device.build_login", return_value=_LOGIN):
             yield
 
-    def _login_streams(self, reply: bytes) -> tuple[MagicMock, MagicMock]:
-        """Install a stream pair whose reader returns one login reply."""
+    def _install_login_streams(self, reply: bytes) -> tuple[MagicMock, MagicMock]:
         reader = MagicMock()
         reader.readexactly = AsyncMock(side_effect=[reply[:40], reply[40:]])
         writer = MagicMock()
@@ -4545,7 +4544,7 @@ class TestMideaDeviceLegacy:
     @pytest.mark.asyncio
     async def test_authenticate_legacy(self) -> None:
         """A successful login stores the session."""
-        _, writer = self._login_streams(_login_reply())
+        _, writer = self._install_login_streams(_login_reply())
         await self.device.authenticate_legacy()
         assert self.device._legacy_session == _LEGACY_SESSION
         # The module needs 9.6 s to report that the appliance did not answer.
@@ -4557,7 +4556,7 @@ class TestMideaDeviceLegacy:
     @pytest.mark.asyncio
     async def test_authenticate_legacy_fallback(self) -> None:
         """A whole login reply that rejects the login keeps the plain V1 transport."""
-        self._login_streams(_login_reply(11))
+        self._install_login_streams(_login_reply(11))
         await self.device.authenticate_legacy()
         assert self.device._legacy_session is None
         with patch.object(self.device, "send_message") as send:
@@ -4583,7 +4582,7 @@ class TestMideaDeviceLegacy:
     )
     async def test_authenticate_legacy_fails(self, read_result: object) -> None:
         """A login that can leave bytes in the stream raises AuthException."""
-        reader, _ = self._login_streams(b"")
+        reader, _ = self._install_login_streams(b"")
         reader.readexactly = AsyncMock(side_effect=read_result)
         with pytest.raises(AuthException):
             await self.device.authenticate_legacy()
@@ -4594,7 +4593,7 @@ class TestMideaDeviceLegacy:
         """No socket raises SocketException; no serial keeps plain V1."""
         with pytest.raises(SocketException):
             await self.device.authenticate_legacy()
-        _, writer = self._login_streams(b"")
+        _, writer = self._install_login_streams(b"")
         self.device._serial_number = None
         await self.device.authenticate_legacy()
         assert self.device._legacy_session is None
@@ -4603,7 +4602,7 @@ class TestMideaDeviceLegacy:
     @pytest.mark.asyncio
     async def test_authenticate_legacy_stale_stream(self) -> None:
         """A login reply for a closed stream does not install the session."""
-        reader, _ = self._login_streams(b"")
+        reader, _ = self._install_login_streams(b"")
         reply = _login_reply()
 
         async def read_and_detach(size: int) -> bytes:

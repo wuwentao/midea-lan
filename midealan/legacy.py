@@ -162,10 +162,10 @@ def _frame_type(frame: bytes) -> int:
     return int.from_bytes(frame[_TYPE_SLICE], "big")
 
 
-def _check_reply(frame: bytes, msg_type: int, min_length: int) -> None:
+def _check_reply(frame: bytes, msg_type: int) -> None:
     """Raise MessageWrongFormat if a reply frame has a wrong structure."""
     if (
-        len(frame) < min_length
+        len(frame) < LEGACY_MIN_FRAME_LENGTH
         or frame[: len(LEGACY_MAGIC)] != LEGACY_MAGIC
         or frame_length(frame) != len(frame)
         or _frame_type(frame) != msg_type
@@ -180,7 +180,7 @@ def parse_login_reply(frame: bytes, request: bytes) -> LegacySession:
     Raises MessageWrongFormat if the frame has a wrong structure, if it does
     not repeat the proof of the request, or if the login failed.
     """
-    _check_reply(frame, LEGACY_LOGIN_REPLY_TYPE, LEGACY_MIN_FRAME_LENGTH)
+    _check_reply(frame, LEGACY_LOGIN_REPLY_TYPE)
     if frame[-LEGACY_SIGNATURE_LENGTH:] != request[-LEGACY_SIGNATURE_LENGTH:]:
         raise MessageWrongFormat("legacy login reply to another request")
     result = frame_result(frame)
@@ -223,7 +223,7 @@ def frame_payload(frame: bytes, session: LegacySession) -> bytes | None:
     """
     if _frame_type(frame) != LEGACY_DATA_REPLY_TYPE:
         return None
-    _check_reply(frame, LEGACY_DATA_REPLY_TYPE, LEGACY_MIN_FRAME_LENGTH)
+    _check_reply(frame, LEGACY_DATA_REPLY_TYPE)
     if frame[_MESSAGE_ID_SLICE] != session.session_id:
         raise MessageWrongFormat("legacy reply of another session")
     if frame_result(frame) != LEGACY_RESULT_OK:

@@ -100,11 +100,11 @@ class TestLegacy:
         [
             (_login_reply(11), "rejected, result 11"),
             (_reply(0x8004, 0, signature=_LOGIN[-16:]), "rejected, result 0"),
-            (b"\x5a\x5a", "malformed"),
-            (_login_reply()[:-1], "malformed"),
-            (_replace(_login_reply(), 0, b"\xaa\xaa"), "malformed"),
-            (_replace(_login_reply(), 5, b"\x00"), "malformed"),
-            (_replace(_login_reply(), 6, b"\x80\x20"), "malformed"),
+            (b"\x5a\x5a", "wrong length"),
+            (_login_reply()[:-1], "wrong length"),
+            (_replace(_login_reply(), 0, b"\xaa\xaa"), "not a legacy reply"),
+            (_replace(_login_reply(), 5, b"\x00"), "wrong length"),
+            (_replace(_login_reply(), 6, b"\x80\x20"), "not a legacy reply"),
             (_login_reply(request=build_login("OTHER", now=_NOW)), "another request"),
         ],
         ids=[
@@ -166,7 +166,7 @@ class TestLegacy:
         [
             (_reply(0x8020, 0, b"\xaa\x22", bytes(16)), "wrong signature"),
             (_replace(_reply(0x8020, 0, b"\xaa\x22"), 8, bytes(4)), "another session"),
-            (_reply(0x8020, 0, b"\xaa\x22")[:-1], "malformed"),
+            (_reply(0x8020, 0, b"\xaa\x22")[:-1], "wrong length"),
         ],
         ids=["wrong signature", "other session", "truncated"],
     )

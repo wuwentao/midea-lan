@@ -164,13 +164,11 @@ def _frame_type(frame: bytes) -> int:
 
 
 def _check_reply_structure(frame: bytes, msg_type: int) -> None:
-    if (
-        len(frame) < LEGACY_MIN_FRAME_LENGTH
-        or frame[: len(LEGACY_MAGIC)] != LEGACY_MAGIC
-        or frame_length(frame) != len(frame)
-        or _frame_type(frame) != msg_type
-    ):
-        msg = f"malformed legacy reply to type {msg_type:#06x}"
+    if len(frame) < LEGACY_MIN_FRAME_LENGTH or frame_length(frame) != len(frame):
+        msg = f"legacy reply of {len(frame)} bytes has a wrong length"
+        raise MessageWrongFormat(msg)
+    if frame[: len(LEGACY_MAGIC)] != LEGACY_MAGIC or _frame_type(frame) != msg_type:
+        msg = f"frame is not a legacy reply of type {msg_type:#06x}"
         raise MessageWrongFormat(msg)
 
 

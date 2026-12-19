@@ -719,6 +719,21 @@ class MideaDevice:
             return
         login = build_login(self._serial_number)
         writer.write(login)
+        session = await self._read_legacy_session(reader, login)
+        if session is None:
+            return
+        with self._stream_state_lock:
+            if self._writer is not writer:
+                raise SocketException("V1 login belongs to a stale stream")
+            self._legacy_session = session
+        self._query_timeout = LEGACY_QUERY_TIMEOUT
+        _LOGGER.debug("[%s] V1 login success", self._device_id)
+
+    async def _read_legacy_session(
+        self,
+        reader: asyncio.StreamReader,
+        login: bytes,
+    ) -> LegacySession | None:
         try:
             reply = await _read_legacy_frame(reader)
             result = frame_result(reply)
@@ -728,8 +743,8 @@ class MideaDevice:
                     self._device_id,
                     result,
                 )
-                return
-            session = parse_login_reply(reply, login)
+                return None
+            return parse_login_reply(reply, login)
         except (
             TimeoutError,
             asyncio.IncompleteReadError,
@@ -738,12 +753,6 @@ class MideaDevice:
         ) as exc:
             # A part of the reply can stay in the stream, so connect() closes it.
             raise AuthException("V1 login failed") from exc
-        with self._stream_state_lock:
-            if self._writer is not writer:
-                raise SocketException("V1 login belongs to a stale stream")
-            self._legacy_session = session
-        self._query_timeout = LEGACY_QUERY_TIMEOUT
-        _LOGGER.debug("[%s] V1 login success", self._device_id)
 
     async def _recv_8370_auth_frame(
         self,
@@ -1004,12 +1013,7 @@ class MideaDevice:
             writer = self._writer
             loop = self._stream_loop
         if session is None or writer is None or loop is None:
-            _LOGGER.debug(
-                "[%s] send failure, V1 session is closed, data: %s",
-                self._device_id,
-                data.hex(),
-            )
-            raise SocketException
+            raise SocketException("the V1 session is closed")
         if _running_loop() is not loop:
             loop.call_soon_threadsafe(
                 self._run_scheduled_send,

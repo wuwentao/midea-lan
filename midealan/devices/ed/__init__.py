@@ -35,6 +35,10 @@ TEA_BAR_MIN_KEEP_WARM_HOURS = 1.0
 TEA_BAR_MAX_KEEP_WARM_HOURS = 12.0
 TEA_BAR_DEFAULT_KEEP_WARM_HOURS = 12.0
 TEA_BAR_MODEL = "63000622"
+# The official Lua's control.out_water command is enabled only for this
+# model/subtype, matching the device reported in midea_ac_lan issue #792.
+WATER_OUTPUT_CONTROL_MODEL = "632009GC"
+WATER_OUTPUT_CONTROL_SUBTYPE = 0
 
 # cur_quantify faucet gear value domain: 0 selects the continuous mode,
 # 21-25 select the preset slots that quantify_21..quantify_25 define.
@@ -110,6 +114,7 @@ class DeviceAttributes(StrEnum):
     wash = "wash"
     standby_status = "standby_status"
     out_water = "out_water"
+    water_output = "water_output"
     out_hot_water = "out_hot_water"
     backflow = "backflow"
     sleep_status = "sleep_status"
@@ -254,6 +259,8 @@ class MideaEDDevice(MideaDevice):
                     DeviceAttributes.fault: False,
                 },
             )
+        if self._supports_water_output_control():
+            self._attributes[DeviceAttributes.water_output] = False
         self._device_class = ListTypes.X00
 
     def _use_new_set(self) -> bool:
@@ -263,6 +270,13 @@ class MideaEDDevice(MideaDevice):
     def _is_tea_bar(self) -> bool:
         """Return whether this device matches the verified tea-bar model."""
         return self.subtype == TEA_BAR_SUBTYPE and self.model == TEA_BAR_MODEL
+
+    def _supports_water_output_control(self) -> bool:
+        """Return whether this model supports the verified faucet output command."""
+        return (
+            self.subtype == WATER_OUTPUT_CONTROL_SUBTYPE
+            and self.model == WATER_OUTPUT_CONTROL_MODEL
+        )
 
     def build_query(
         self,
@@ -324,6 +338,15 @@ class MideaEDDevice(MideaDevice):
             if hasattr(message, str(status)):
                 new_status[str(status)] = getattr(message, str(status))
                 self._attributes[status] = getattr(message, str(status))
+        if (
+            self._supports_water_output_control()
+            and DeviceAttributes.out_water.value in new_status
+        ):
+            # The Lua reports control.out_water as the same running state used
+            # by the dedicated water_output switch for model 632009GC.
+            water_output = new_status[DeviceAttributes.out_water.value]
+            new_status[DeviceAttributes.water_output.value] = water_output
+            self._attributes[DeviceAttributes.water_output] = water_output
         if self._is_tea_bar():
             if DeviceAttributes.target_temperature in new_status:
                 target_temperature = new_status[DeviceAttributes.target_temperature]
@@ -509,10 +532,21 @@ class MideaEDDevice(MideaDevice):
         """Midea ED device set attribute."""
         if self._set_tea_bar_attribute(attr, value):
             return
+        if (
+            attr == DeviceAttributes.water_output
+            and not self._supports_water_output_control()
+        ):
+            msg = (
+                "water_output control is only supported for model "
+                f"{WATER_OUTPUT_CONTROL_MODEL} subtype "
+                f"{WATER_OUTPUT_CONTROL_SUBTYPE}"
+            )
+            raise ValueError(msg)
         if attr in [
             DeviceAttributes.wash,
             DeviceAttributes.antifreeze,
             DeviceAttributes.heat,
+            DeviceAttributes.water_output,
         ] and not isinstance(value, bool):
             raise ValueWrongType("[ed] Expected bool")
         if attr == DeviceAttributes.cur_quantify:
@@ -533,6 +567,7 @@ class MideaEDDevice(MideaDevice):
                 DeviceAttributes.wash,
                 DeviceAttributes.antifreeze,
                 DeviceAttributes.heat,
+                DeviceAttributes.water_output,
                 DeviceAttributes.cur_quantify,
                 DeviceAttributes.soften,
                 DeviceAttributes.cl_sterilization,

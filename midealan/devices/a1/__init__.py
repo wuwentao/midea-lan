@@ -287,14 +287,14 @@ class MideaA1Device(MideaDevice):
 
     def _normalize_target_humidity(self, value: float) -> int:
         """Round a numeric target humidity to the configured whole-percent step."""
-        humidity = int((float(value) / self._humidity_step) + 0.5) * int(
-            self._humidity_step,
-        )
-        if self._humidity_step > DEFAULT_HUMIDITY_STEP:
-            humidity = max(
-                int(MIN_TARGET_HUMIDITY),
-                min(int(MAX_TARGET_HUMIDITY), humidity),
-            )
+        step = int(self._humidity_step)
+        humidity = int((float(value) / step) + 0.5) * step
+        if step > DEFAULT_HUMIDITY_STEP:
+            minimum = int(MIN_TARGET_HUMIDITY)
+            maximum = int(MAX_TARGET_HUMIDITY)
+            first_valid_step = ((minimum + step - 1) // step) * step
+            last_valid_step = (maximum // step) * step
+            humidity = max(first_valid_step, min(last_valid_step, humidity))
         return humidity
 
     def reset_filter(self) -> None:
@@ -345,6 +345,7 @@ class MideaA1Device(MideaDevice):
                             and not isinstance(step, bool)
                             and float(step).is_integer()
                             and float(step) >= DEFAULT_HUMIDITY_STEP
+                            and float(step) <= MAX_TARGET_HUMIDITY
                         ):
                             self._humidity_step = float(step)
                             to_update["humidity_step"] = self._humidity_step

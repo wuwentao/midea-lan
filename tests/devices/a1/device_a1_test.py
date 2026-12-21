@@ -368,6 +368,13 @@ class TestMideaA1Device:
 
         assert self.device.make_message_set().target_humidity == 55
 
+    def test_make_message_set_does_not_normalize_boolean_humidity(self) -> None:
+        """Keep bool out of numeric humidity normalization."""
+        self.device.set_customize('{"humidity_step": 5}')
+        self.device._attributes[DeviceAttributes.target_humidity] = True
+
+        assert self.device.make_message_set().target_humidity is True
+
     def test_set_attribute_uses_highest_valid_custom_humidity_step(self) -> None:
         """Keep a rounded custom step within the A1 range and step size."""
         self.device.set_customize('{"humidity_step": 10}')

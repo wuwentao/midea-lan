@@ -496,23 +496,23 @@ class MideaDBDevice(MideaDevice):
             message.power = value
             self.build_send(message)
         elif attr == DeviceAttributes.start:
-            if self._safe_start_profile:
-                if self._last_status_body is None:
-                    raise ValueError("[db] Start requires a powered on status report")
+            if self._controls is not None:
+                # Every explicitly verified v33 identity uses the no-change
+                # encoder in DBControls.start_message.
                 self.build_send(
-                    safe_start_message(
-                        self._last_status_body,
+                    self._controls.start_message(
                         start=value,
                         protocol_version=self._message_protocol_version,
                     ),
                 )
                 self.build_send(MessageQuery(self._message_protocol_version))
                 return
-            if self._controls is not None:
-                # Verified v33 profile: preserve the confirmed parameters
-                # instead of replaying a stale start snapshot.
+            if self._safe_start_profile:
+                if self._last_status_body is None:
+                    raise ValueError("[db] Start requires a powered on status report")
                 self.build_send(
-                    self._controls.start_message(
+                    safe_start_message(
+                        self._last_status_body,
                         start=value,
                         protocol_version=self._message_protocol_version,
                     ),

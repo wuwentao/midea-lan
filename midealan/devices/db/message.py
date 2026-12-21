@@ -890,12 +890,11 @@ class DBControls:
         sets the start/pause status and carries the current function flags
         (byte 13) back unchanged, so the appliance keeps its current state.
         """
-        if not self.body:
-            raise ValueError("Keep the appliance powered on before start")
-        body = parameter_body()
-        body[STATUS_OFFSET] = START_COMMAND if start else PAUSE_COMMAND
-        body[FUNCTION_FLAGS_OFFSET] = self.body[FUNCTION_FLAGS_OFFSET]
-        return MessageParameters(protocol_version, body)
+        return safe_start_message(
+            self.body,
+            start=start,
+            protocol_version=protocol_version,
+        )
 
     def _encode(self, attr: ControlAttributes, value: bool | float | str) -> bytearray:
         """Encode a verified select option, preserving all other fields."""

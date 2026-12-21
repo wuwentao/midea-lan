@@ -427,6 +427,19 @@ class TestMideaDBDevice:
             byte == 0xFF for i, byte in enumerate(message._body) if i not in (1, 12)
         )
 
+    def test_issue_703_start_requires_status_report(self) -> None:
+        """Do not send a safe-start frame without a confirmed status body."""
+        device = MideaDBDevice(
+            customize="",
+            **device_args("38124205", 298),
+        )
+        with (
+            patch.object(device, "build_send") as send,
+            pytest.raises(ValueError, match="status report"),
+        ):
+            device.set_attribute(DeviceAttributes.start, True)
+        send.assert_not_called()
+
     def test_set_attribute_not_supported(self) -> None:
         """Test set attribute with an unsupported attribute does not send."""
         with patch.object(self.device, "build_send") as mock_build_send:

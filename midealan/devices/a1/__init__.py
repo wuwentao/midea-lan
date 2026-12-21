@@ -8,12 +8,19 @@ from typing import Any, ClassVar, Unpack
 from midealan.const import DeviceType
 from midealan.device import MideaDevice, MideaDeviceInitKwargs
 
-from .message import GroupOneQuery, MessageA1Response, MessageQuery, MessageSet
+from .message import (
+    MIN_TARGET_HUMIDITY,
+    GroupOneQuery,
+    MessageA1Response,
+    MessageQuery,
+    MessageSet,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 INITIAL_FAN_SPEED = 60
 DEFAULT_HUMIDITY_STEP = 1.0
+MAX_TARGET_HUMIDITY = 85.0
 GROUP_ONE_PROFILE_MODEL = "00000Q1A"
 GROUP_ONE_PROFILE_SUBTYPE = 41377
 
@@ -280,9 +287,15 @@ class MideaA1Device(MideaDevice):
 
     def _normalize_target_humidity(self, value: float) -> int:
         """Round a numeric target humidity to the configured whole-percent step."""
-        return int((float(value) / self._humidity_step) + 0.5) * int(
+        humidity = int((float(value) / self._humidity_step) + 0.5) * int(
             self._humidity_step,
         )
+        if self._humidity_step > DEFAULT_HUMIDITY_STEP:
+            humidity = max(
+                int(MIN_TARGET_HUMIDITY),
+                min(int(MAX_TARGET_HUMIDITY), humidity),
+            )
+        return humidity
 
     def reset_filter(self) -> None:
         """Send the one-shot filter cleaning reminder reset command.

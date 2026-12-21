@@ -368,6 +368,15 @@ class TestMideaA1Device:
 
         assert self.device.make_message_set().target_humidity == 55
 
+    def test_set_attribute_clamps_custom_humidity_step_to_maximum(self) -> None:
+        """Keep a large custom step from sending above the A1 maximum."""
+        self.device.set_customize('{"humidity_step": 10}')
+
+        with patch.object(self.device, "build_send") as mock_build_send:
+            self.device.set_attribute(DeviceAttributes.target_humidity, 85)
+
+        assert mock_build_send.call_args.args[0].target_humidity == 85
+
     def test_set_customize(self) -> None:
         """Test set customize with valid speeds and modes."""
         with patch.object(self.device, "update_all") as mock_update_all:

@@ -585,9 +585,12 @@ class MideaEDDevice(MideaDevice):
         else:
             message = MessageOldSet(self._message_protocol_version)
         if message is not None:
-            # A requested faucet gear is not necessarily accepted by the device.
-            # Keep its last reported value until process_message receives a status.
-            if attr != DeviceAttributes.cur_quantify:
+            # Faucet gear and output requests are confirmed by status reports.
+            # Preserve their last reported values until process_message updates them.
+            if attr not in {
+                DeviceAttributes.cur_quantify,
+                DeviceAttributes.water_output,
+            }:
                 self._attributes[attr] = value
             setattr(message, str(attr), value)
             if (

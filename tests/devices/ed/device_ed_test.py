@@ -335,6 +335,42 @@ class TestMideaEDDevice:
             device.set_attribute(DeviceAttributes.water_output, "on")
         mock_build_send.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "exception_type",
+        [SocketException, TimeoutError, ConnectionResetError, OSError],
+    )
+    def test_set_attribute_water_output_send_failure_preserves_reported_state(
+        self,
+        exception_type: type[Exception],
+    ) -> None:
+        """A failed request must not replace the last reported faucet state."""
+        device = MideaEDDevice(
+            name="Test Water Purifier",
+            device_id=2,
+            ip_address="192.168.1.101",
+            port=6444,
+            token=TEST_AUTH_VALUE,
+            key="BB",
+            device_protocol=ProtocolVersion.V3,
+            model="632009GC",
+            subtype=0,
+            customize="test_customize",
+        )
+        device._attributes[DeviceAttributes.water_output] = True
+
+        with (
+            patch.object(
+                device,
+                "build_send",
+                side_effect=exception_type,
+            ) as mock_build_send,
+            pytest.raises(exception_type),
+        ):
+            device.set_attribute(DeviceAttributes.water_output, False)
+
+        mock_build_send.assert_called_once()
+        assert device.attributes[DeviceAttributes.water_output] is True
+
     @pytest.mark.parametrize("out_water", [False, True])
     def test_process_message_water_output_follows_reported_state(
         self,

@@ -15,7 +15,7 @@ from midealan.message import MessageRequest, MessageType, ToshibaFrame
 
 from .message import (
     PROGRAMS,
-    SAFE_START_PROFILES,
+    SAFE_START_ONLY_PROFILES,
     TOSHIBA_PROGRAMS,
     V33_PROFILES,
     V41_PROFILES,
@@ -313,11 +313,10 @@ class MideaDBDevice(MideaDevice):
             for model, subtype in V41_PROFILES
         )
         self._is_v41_profile = is_v41
-        self._safe_start_profile = not self.toshiba_protocol and any(
+        self._safe_start_only_profile = not self.toshiba_protocol and any(
             self.subtype == subtype and model in (self.model, self.sn8)
-            for model, subtype in SAFE_START_PROFILES
+            for model, subtype in SAFE_START_ONLY_PROFILES
         )
-        self._last_status_body: bytearray | None = None
         self._profile_programs = V41_PROGRAMS if is_v41 else {}
         self._profile_temperatures = V41_TEMPERATURES if is_v41 else {}
         if is_v41:
@@ -367,9 +366,6 @@ class MideaDBDevice(MideaDevice):
         message = MessageDBResponse(msg)
         _LOGGER.debug("[%s] Received: %s", self.device_id, message)
         new_status = {}
-        if hasattr(message, "washing_data"):
-            self._last_status_body = bytearray(message.body)
-
         for attr in self._attributes:
             if hasattr(message, str(attr)):
                 value = getattr(message, str(attr))
@@ -507,12 +503,12 @@ class MideaDBDevice(MideaDevice):
                 )
                 self.build_send(MessageQuery(self._message_protocol_version))
                 return
-            if self._safe_start_profile:
-                if self._last_status_body is None:
-                    raise ValueError("[db] Start requires a powered on status report")
+            if self._safe_start_only_profile:
+                # This identity is verified only for the Start/Pause workaround;
+                # leave every reported parameter at the protocol's no-change
+                # sentinel rather than replaying a possibly stale status byte.
                 self.build_send(
                     safe_start_message(
-                        self._last_status_body,
                         start=value,
                         protocol_version=self._message_protocol_version,
                     ),

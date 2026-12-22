@@ -147,6 +147,14 @@ class TestMessageMainLightBody:
         assert parsed.fan_power is None
 
     @pytest.mark.parametrize(("power_byte", "expected"), [(1, True), (0, False)])
+    def test_79010863_layout(self, power_byte: int, expected: bool) -> None:
+        """Test the 79010863 Lua layout reads LEDPOWER from byte 6."""
+        body = _build_status_body(fan_light=False)
+        body[6] = power_byte
+        parsed = MessageMainLightBody(body, light_power_byte=6)
+        assert parsed.power is expected
+
+    @pytest.mark.parametrize(("power_byte", "expected"), [(1, True), (0, False)])
     def test_fan_light_layout(self, power_byte: int, expected: bool) -> None:
         """Test the fan-light layout reads power, speed and fan state."""
         body = _build_status_body(fan_light=True)

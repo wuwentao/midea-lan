@@ -10,6 +10,7 @@ from midealan.device import MideaDevice, MideaDeviceInitKwargs
 from midealan.exceptions import ValueOutOfRange, ValueWrongType
 
 from .message import (
+    LIGHT_POWER_BYTE_79010863,
     MAX_FAN_SPEED,
     MIN_FAN_SPEED,
     Message13Response,
@@ -23,6 +24,10 @@ _LOGGER = logging.getLogger(__name__)
 #: Verified on a Light M0200008, subtype 0; other subtypes keep the legacy
 #: layout (light power in byte 8, four-byte set payload, no fan state).
 FAN_LIGHT_MODELS = frozenset({"M0200008"})
+# The 79010863/subtype 0 Lua uses a distinct A4 status layout: LEDPOWER is
+# body byte 6 rather than the legacy byte 8. Keep this identity-specific until
+# another protocol variant is confirmed.
+LED_POWER_BYTE_MODELS = frozenset({("79010863", 0)})
 
 
 class DeviceAttributes(StrEnum):
@@ -64,6 +69,11 @@ class Midea13Device(MideaDevice):
     ) -> None:
         """Initialize Midea x13 Device."""
         self._fan_light = kwargs["model"] in FAN_LIGHT_MODELS and kwargs["subtype"] == 0
+        self._light_power_byte = (
+            LIGHT_POWER_BYTE_79010863
+            if (kwargs["model"], kwargs["subtype"]) in LED_POWER_BYTE_MODELS
+            else None
+        )
         attributes: dict[DeviceAttributes, bool | int | str | None] = {
             DeviceAttributes.brightness: None,
             DeviceAttributes.color_temperature: None,
@@ -114,7 +124,11 @@ class Midea13Device(MideaDevice):
 
     def process_message(self, msg: bytes) -> dict[str, Any]:
         """Midea x13 Device process message."""
-        message = Message13Response(msg, self._fan_light)
+        message = Message13Response(
+            msg,
+            self._fan_light,
+            self._light_power_byte,
+        )
         _LOGGER.debug("[%s] Received: %s", self.device_id, message)
         new_status: dict[str, Any] = {}
         if hasattr(message, "control_success"):

@@ -53,16 +53,14 @@ BB_OUTDOOR_TEMPERATURE_HIGH_INDEX = 6
 
 A0_A1_C0_MIN_BODY_LENGTH = 18
 # The notify1/A5 layout was captured from 00000Q1A subtype 0 in issue #318.
-# It is decoded for every AC identity after the framing checks below: byte 1 is
-# the compressor frequency (byte 3 echoes it), bytes 8-9 little-endian are the
-# whole outdoor-unit input power in W, bytes 23-24 are the coil temperatures
-# T2/T3 as (byte - 50) / 2 and byte 25 is the discharge-pipe temperature. The
-# power field holds a ~470 W offset when the compressor is off, so it is
-# reported as 0 W when the frequency is 0. Add an identity restriction only if
-# a future device report demonstrates an incompatible A5 layout.
+# It is decoded for every AC identity after the minimum-length check below:
+# bytes 1 and 3 are the target and actual compressor frequencies; bytes 8-9
+# are interpreted as power only as a fallback when C1 group 0x44 is zero. On
+# Q1B they are voltage/current, so non-zero C1 power takes precedence (issue
+# #405). Bytes 23-24 are T2/T3 as (byte - 50) / 2; byte 25 is discharge pipe.
 A5_MIN_BODY_LENGTH = 27
-A5_FREQUENCY_OFFSET = 1
-A5_FREQUENCY_ECHO_OFFSET = 3
+A5_TARGET_FREQUENCY_OFFSET = 1
+A5_FREQUENCY_OFFSET = 3
 A5_POWER_OFFSET = 8
 A5_POWER_END = 10
 A5_INDOOR_COIL_OFFSET = 23
@@ -1758,15 +1756,11 @@ class A5Body(MessageBody):
         super().__init__(body)
         if len(body) < A5_MIN_BODY_LENGTH:
             return
-        # The A5 frame repeats the compressor frequency at byte 3. Require the
-        # echo so an unrelated A5 body on another model is not misdecoded.
-        if body[A5_FREQUENCY_OFFSET] != body[A5_FREQUENCY_ECHO_OFFSET]:
-            return
+        self.target_compressor_frequency = body[A5_TARGET_FREQUENCY_OFFSET]
         frequency = body[A5_FREQUENCY_OFFSET]
         self.compressor_frequency = frequency
-        # A5 carries the whole outdoor-unit input power. The field keeps a
-        # ~470 W offset when the compressor is off, so expose 0 W when the
-        # frequency is 0 instead of a phantom standby load.
+        # Q1A reports a small standby offset in this field with the compressor
+        # off; preserve the established 0 W behavior from issue #318.
         self.realtime_power = (
             int.from_bytes(body[A5_POWER_OFFSET:A5_POWER_END], "little")
             if frequency > 0
@@ -2787,7 +2781,8 @@ class MessageACResponse(MessageResponse):
     self_clean_active: bool
     # Populated by A5Body for a validated notify1/A5 payload.
     compressor_frequency: int
-    realtime_power: int
+    target_compressor_frequency: int
+    realtime_power: float
     indoor_coil_temperature: float
     outdoor_coil_temperature: float
     discharge_pipe_temperature: int

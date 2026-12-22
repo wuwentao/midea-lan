@@ -3174,57 +3174,82 @@ class TestMideaACDevice:
         # Other valid capabilities should still be set
         assert self.device._customize_capabilities.get("other_capability") is True
 
-    def test_a5_power_is_not_limited_by_model_or_subtype(self) -> None:
-        """Test a validated A5 payload is accepted for every AC identity."""
+    def test_a5_waits_for_zero_c1_before_publishing_fallback_power(self) -> None:
+        """Test A5 fallback waits until C1 group 0x44 reports zero."""
         device = self._make_device("00000Q11", 3)
         a5 = bytearray.fromhex(
-            "a539003900000000da07000000000000030050004b000075231900000000006692",
+            "a50f000e00000000f002000000000000030050004b000075231900000000006692",
         )
         status = device.process_message(self._response(a5, message_type=4))
-        assert status[DeviceAttributes.realtime_power] == 2010
-        assert device._a5_power_seen
+        assert status[DeviceAttributes.target_compressor_frequency] == 15
+        assert status[DeviceAttributes.compressor_frequency] == 14
+        assert DeviceAttributes.realtime_power not in status
+        assert device.attributes[DeviceAttributes.realtime_power] is None
 
         group44 = bytearray.fromhex(
             "c1210144005eb8004b6200000000000000000000017a",
         )
-        device.process_message(self._response(group44))
-        assert device.attributes[DeviceAttributes.realtime_power] == 2010
+        status = device.process_message(self._response(group44))
+        assert status[DeviceAttributes.realtime_power] == 752
+        assert device.attributes[DeviceAttributes.realtime_power] == 752
 
-    def test_a5_power_survives_c1_group44_and_resets(self) -> None:
-        """Test A5 power precedence is activated by a valid A5 body."""
+    def test_c1_group44_nonzero_precedes_a5_and_zero_uses_fallback(self) -> None:
+        """Test non-zero C1 power wins and zero C1 power uses cached A5."""
         device = self._make_device("00000Q1A", 0)
-        group44 = bytearray.fromhex(
-            "c1210144005eb8004b6200000000000000000000017a",
-        )
-        device.process_message(self._response(group44))
-        assert device.attributes[DeviceAttributes.realtime_power] == 0
-
         a5 = bytearray.fromhex(
             "a539003900000000da07000000000000030050004b000075231900000000006692",
         )
+        group44 = bytearray.fromhex(
+            "c1210144005eb8004b6200000000000000000000017a",
+        )
+        group44[18] = 0x50
+        status = device.process_message(self._response(group44))
+        assert status[DeviceAttributes.realtime_power] == 5.0
+
         status = device.process_message(self._response(a5, message_type=4))
+        assert DeviceAttributes.realtime_power not in status
+        assert device.attributes[DeviceAttributes.realtime_power] == 5.0
+
+        group44[18] = 0
+        status = device.process_message(self._response(group44))
         assert status[DeviceAttributes.realtime_power] == 2010
+        assert device.attributes[DeviceAttributes.realtime_power] == 2010
 
-        group41_running = bytearray.fromhex(
-            "c121014100000001da055250424109000000000001a6",
+        a5_fallback_update = bytearray.fromhex(
+            "a50f000e00000000f102000000000000030050004b000075231900000000006692",
         )
-        group41_running[4] = 57
-        device.process_message(self._response(group41_running))
-        assert device.attributes[DeviceAttributes.realtime_power] == 2010
-
-        c0_off = bytearray.fromhex(
-            "c00085147f7f003f00000066410900730000000000000030fa",
+        status = device.process_message(
+            self._response(a5_fallback_update, message_type=4),
         )
-        device.process_message(self._response(c0_off))
-        assert device.attributes[DeviceAttributes.realtime_power] == 2010
-
-        device.process_message(self._response(group44))
-        assert device.attributes[DeviceAttributes.realtime_power] == 2010
+        assert status[DeviceAttributes.realtime_power] == 753
+        assert device.attributes[DeviceAttributes.realtime_power] == 753
 
         group41_off = bytearray.fromhex(
             "c121014100000001da055250424109000000000001a6",
         )
-        device.process_message(self._response(group41_off))
+        status = device.process_message(self._response(group41_off))
+        assert status[DeviceAttributes.realtime_power] == 0
+        assert device.attributes[DeviceAttributes.realtime_power] == 0
+
+        group44[18] = 0x50
+        status = device.process_message(self._response(group44))
+        assert status[DeviceAttributes.realtime_power] == 5.0
+        assert device.attributes[DeviceAttributes.realtime_power] == 5.0
+
+        a5_off = bytearray.fromhex(
+            "a500000000000000da01000000000000030000004b0000824029000000000052bc",
+        )
+        status = device.process_message(self._response(a5_off, message_type=4))
+        assert DeviceAttributes.realtime_power not in status
+        assert device.attributes[DeviceAttributes.realtime_power] == 5.0
+
+        status = device.process_message(self._response(group41_off))
+        assert DeviceAttributes.realtime_power not in status
+        assert device.attributes[DeviceAttributes.realtime_power] == 5.0
+
+        group44[18] = 0
+        status = device.process_message(self._response(group44))
+        assert status[DeviceAttributes.realtime_power] == 0
         assert device.attributes[DeviceAttributes.realtime_power] == 0
 
 

@@ -592,7 +592,8 @@ class MideaACDevice(MideaDevice):
             self._attributes[DeviceAttributes.follow_me] = None
         self._pending_wired_follow_me: tuple[bool, float] | None = None
         self._fresh_air_version: DeviceAttributes | None = None
-        self._a5_power_seen = False
+        self._a5_realtime_power: float | None = None
+        self._c1_realtime_power: float | None = None
         self._pending_self_clean: tuple[bool, float] | None = None
         self._pending_mode_state: dict[DeviceAttributes, tuple[bool | int, float]] = {}
         self._pending_mode_state_lock = RLock()
@@ -1037,18 +1038,26 @@ class MideaACDevice(MideaDevice):
         body_type = getattr(message, "body_type", None)
 
         if body_type == ListTypes.A5 and hasattr(message, "realtime_power"):
-            # Reuse validated notify1/A5 telemetry for every AC identity.
-            self._a5_power_seen = True
-        elif self._a5_power_seen and body_type == ListTypes.C1:
-            # Keep A5 outdoor-unit power when C1 group 0x44 reports zero. The
-            # original Q1A capture in issue #318 showed that group returning
-            # zero on every integration poll. Group 0x41 frequency zero still
-            # marks the shared outdoor compressor as stopped; a C0 indoor-unit
-            # power-off must not clear it while another split may still run.
-            if getattr(message, "compressor_frequency", None) == 0:
-                message.realtime_power = 0
-            elif hasattr(message, "realtime_power"):
+            # Cache A5 as a fallback. Some models report voltage/current in its
+            # bytes 8-9, so a non-zero C1 group 0x44 reading always wins.
+            self._a5_realtime_power = message.realtime_power
+            if self._c1_realtime_power != 0:
                 del message.realtime_power
+        elif body_type == ListTypes.C1:
+            if hasattr(message, "realtime_power"):
+                self._c1_realtime_power = message.realtime_power
+                if self._c1_realtime_power == 0 and self._a5_realtime_power is not None:
+                    # A zero from group 0x44 is the known fallback case; keep
+                    # the latest A5 power instead of replacing it with zero.
+                    message.realtime_power = self._a5_realtime_power
+            elif (
+                self._a5_realtime_power is not None
+                and getattr(message, "compressor_frequency", None) == 0
+                and self._c1_realtime_power in (None, 0)
+            ):
+                # Group 0x41 can confirm that the shared compressor stopped.
+                self._a5_realtime_power = 0
+                message.realtime_power = 0
 
         if getattr(message, "has_new_protocol_temperature", False):
             self._prefer_new_protocol_temperature = True

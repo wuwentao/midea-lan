@@ -4068,19 +4068,31 @@ class TestMessageACResponseA5:
         "c00085147f7f003f00000066410900730000000000000030fa",
     )
 
-    def test_a5_power_parsed(self) -> None:
-        """Test A5 power/temperature decoding on a live heating frame."""
+    def test_a5_telemetry_parsed_with_fallback_power(self) -> None:
+        """Test A5 frequency, fallback power and temperature decoding."""
         response = MessageACResponse(self.a5_header + self.a5_heat)
         assert response.compressor_frequency == 57
+        assert response.target_compressor_frequency == 57
         assert response.realtime_power == 2010
         assert response.indoor_coil_temperature == 33.5
         assert response.outdoor_coil_temperature == -7.5
         assert response.discharge_pipe_temperature == 25
 
-    def test_a5_power_off_is_zero(self) -> None:
-        """Test A5 reports 0 W while the compressor is off."""
+    def test_a5_frequency_fields_can_differ(self) -> None:
+        """Test differing target and actual frequencies remain valid telemetry."""
+        body = bytearray(self.a5_heat)
+        body[1] = 15
+        body[3] = 14
+        response = MessageACResponse(self.a5_header + body)
+        assert response.target_compressor_frequency == 15
+        assert response.compressor_frequency == 14
+        assert response.realtime_power == 2010
+
+    def test_a5_compressor_off_sets_fallback_power_to_zero(self) -> None:
+        """Test A5 compressor-off telemetry sets fallback power to zero."""
         response = MessageACResponse(self.a5_header + self.a5_off)
         assert response.compressor_frequency == 0
+        assert response.target_compressor_frequency == 0
         assert response.realtime_power == 0
 
     def test_a5_is_only_parsed_from_notify1(self) -> None:
@@ -4107,8 +4119,8 @@ class TestMessageACResponseA5:
         assert response.compressor_frequency == 0
         assert not hasattr(response, "realtime_power")
 
-    def test_c0_power_off_does_not_reset_a5_power(self) -> None:
-        """Test C0 indoor-unit power-off leaves the shared A5 power alone."""
+    def test_c0_power_off_does_not_report_realtime_power(self) -> None:
+        """Test C0 power-off does not synthesize realtime power."""
         response = MessageACResponse(self.query_header + self.c0_off)
         assert not hasattr(response, "realtime_power")
 
@@ -4130,18 +4142,7 @@ class TestMessageACResponseA5:
         a5 = A5Body(body)
         assert not hasattr(a5, "realtime_power")
         assert not hasattr(a5, "compressor_frequency")
+        assert not hasattr(a5, "target_compressor_frequency")
         assert not hasattr(a5, "indoor_coil_temperature")
         assert not hasattr(a5, "outdoor_coil_temperature")
         assert not hasattr(a5, "discharge_pipe_temperature")
-
-    def test_a5_frequency_echo_mismatch_rejected(self) -> None:
-        """Test A5Body rejects a frame whose frequency echo differs."""
-        body = bytearray(self.a5_heat)
-        body[1] = 57
-        body[3] = 58
-        response = MessageACResponse(self.a5_header + body)
-        assert not hasattr(response, "realtime_power")
-        assert not hasattr(response, "compressor_frequency")
-        assert not hasattr(response, "indoor_coil_temperature")
-        assert not hasattr(response, "outdoor_coil_temperature")
-        assert not hasattr(response, "discharge_pipe_temperature")

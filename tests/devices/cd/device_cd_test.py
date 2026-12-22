@@ -797,6 +797,26 @@ class TestMideaCDDevice:
         assert message.body[4] == 51
         assert message.body[23] == 65
 
+    @pytest.mark.parametrize("customize", ["", '{"lua_protocol":"new"}'])
+    def test_2530002b_current_temperature_uses_old_encoding(
+        self,
+        customize: str,
+    ) -> None:
+        """Decode issue #384's mixed current-temperature encoding only."""
+        device = _make_device(model="2530002B", customize=customize)
+        frame = bytes.fromhex(
+            "aa53cd00000000000803010103327c2e2c04260541262a1e2a1e2a1e2a1e00f4"
+            "000000000000070800000000047800007f3f3f3f3f3f3f0217000000000f0000"
+            "0101004641463c46000000001c0400000000ff02",
+        )
+
+        status = device.process_message(frame)
+
+        assert status[DeviceAttributes.target_temperature.value] == 50.0
+        assert status[DeviceAttributes.current_temperature.value] == 47.0
+        assert status[DeviceAttributes.max_temperature.value] == 65.0
+        assert status[DeviceAttributes.min_temperature.value] == 38.0
+
     def test_process_message_rsjrac08_real_status_frame(self) -> None:
         """Decode a real RSJRAC08 status frame (Midea MCHW-50VN3A).
 

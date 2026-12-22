@@ -1053,11 +1053,13 @@ class MideaACDevice(MideaDevice):
             elif (
                 self._a5_realtime_power is not None
                 and getattr(message, "compressor_frequency", None) == 0
-                and self._c1_realtime_power in (None, 0)
             ):
                 # Group 0x41 can confirm that the shared compressor stopped.
+                # Retire stale A5 fallback even while non-zero C1 power remains
+                # authoritative; otherwise a later zero C1 report revives it.
                 self._a5_realtime_power = 0
-                message.realtime_power = 0
+                if self._c1_realtime_power in (None, 0):
+                    message.realtime_power = 0
 
         if getattr(message, "has_new_protocol_temperature", False):
             self._prefer_new_protocol_temperature = True

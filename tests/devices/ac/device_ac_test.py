@@ -3231,6 +3231,37 @@ class TestMideaACDevice:
         assert status[DeviceAttributes.realtime_power] == 0
         assert device.attributes[DeviceAttributes.realtime_power] == 0
 
+    def test_c1_nonzero_stop_invalidates_stale_a5_fallback(self) -> None:
+        """Test a stopped compressor cannot revive old A5 power after C1 zero."""
+        device = self._make_device("00000Q1A", 0)
+        group44 = bytearray.fromhex(
+            "c1210144005eb8004b6200000000000000000000017a",
+        )
+        group44[18] = 0x50
+        status = device.process_message(self._response(group44))
+        assert status[DeviceAttributes.realtime_power] == 5.0
+
+        a5_running = bytearray.fromhex(
+            "a539003900000000da07000000000000030050004b000075231900000000006692",
+        )
+        status = device.process_message(
+            self._response(a5_running, message_type=4),
+        )
+        assert DeviceAttributes.realtime_power not in status
+        assert device.attributes[DeviceAttributes.realtime_power] == 5.0
+
+        group41_off = bytearray.fromhex(
+            "c121014100000001da055250424109000000000001a6",
+        )
+        status = device.process_message(self._response(group41_off))
+        assert DeviceAttributes.realtime_power not in status
+        assert device.attributes[DeviceAttributes.realtime_power] == 5.0
+
+        group44[18] = 0
+        status = device.process_message(self._response(group44))
+        assert status[DeviceAttributes.realtime_power] == 0
+        assert device.attributes[DeviceAttributes.realtime_power] == 0
+
         group44[18] = 0x50
         status = device.process_message(self._response(group44))
         assert status[DeviceAttributes.realtime_power] == 5.0

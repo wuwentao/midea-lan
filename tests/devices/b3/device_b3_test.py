@@ -145,6 +145,16 @@ class TestMideaB3Device:
         assert message.body[1 + TOP_STATUS_BYTE] == CONTROL_UNSET
         assert message.body[1 + TOP_MODE_BYTE] == CONTROL_UNSET
 
+    def test_set_attribute_mode_by_code(self) -> None:
+        """Test integer mode codes from HA select dict keys work."""
+        message = self._captured_set(
+            DeviceAttributes.top_compartment_mode.value,
+            0x1A,
+        )
+        assert message.body[1 + TOP_STATUS_BYTE] == 0x02
+        assert message.body[1 + TOP_MODE_BYTE] == 0x1A
+        assert message.body[1 + BOTTOM_STATUS_BYTE] == CONTROL_UNSET
+
     def test_set_attribute_cancel_mode(self) -> None:
         """Test cancelling a program returns compartment to standby, mode 0."""
         message = self._captured_set(

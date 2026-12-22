@@ -175,10 +175,19 @@ class MideaB3Device(MideaDevice):
                 msg = f"[b3] unsupported attribute: {attr}"
                 raise ValueWrongType(msg)
             status_byte, mode_byte = self._MODE_STATUS_BYTES[status_attr]
-            if not isinstance(value, str) or value not in MODE_CODES:
+            if isinstance(value, bool):
                 msg = f"[b3] unsupported mode: {value}"
                 raise ValueWrongType(msg)
-            code = MODE_CODES[value]
+            if isinstance(value, (int, float)):
+                code = int(value)
+                if code not in MODE_NAMES:
+                    msg = f"[b3] unsupported mode code: {value}"
+                    raise ValueWrongType(msg)
+            elif isinstance(value, str) and value in MODE_CODES:
+                code = MODE_CODES[value]
+            else:
+                msg = f"[b3] unsupported mode: {value}"
+                raise ValueWrongType(msg)
             if code == 0x00:
                 # Cancel a running program: return to standby with no mode.
                 values[status_byte] = STATUS_CODES["standby"]

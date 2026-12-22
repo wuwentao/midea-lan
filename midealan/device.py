@@ -715,6 +715,9 @@ class MideaDevice:
         # including when the new module explicitly rejects legacy login.
         with self._stream_state_lock:
             self._legacy_session = None
+            self._query_timeout = (
+                CLOUD_QUERY_TIMEOUT if self._cloud_only else QUERY_TIMEOUT
+            )
         if self._serial_number is None:
             _LOGGER.warning(
                 "[%s] No serial number for the V1 login, use the plain V1 transport",

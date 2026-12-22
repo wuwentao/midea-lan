@@ -4575,6 +4575,22 @@ class TestMideaDeviceLegacy:
         assert self.device._legacy_session is None
 
     @pytest.mark.asyncio
+    async def test_authenticate_legacy_rejects_incomplete_success(self) -> None:
+        """A successful result without session fields cannot fall back to plain V1."""
+        self._install_login_streams(_login_reply(0, request=_LOGIN)[:60])
+        with pytest.raises(AuthException):
+            await self.device.authenticate_legacy()
+        assert self.device._legacy_session is None
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_resets_query_timeout_on_fallback(self) -> None:
+        """Plain fallback restores the normal V1 query timeout."""
+        self.device._query_timeout = LEGACY_QUERY_TIMEOUT
+        self._install_login_streams(_login_reply(11))
+        await self.device.authenticate_legacy()
+        assert self.device._query_timeout == QUERY_TIMEOUT
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "read_result",
         [

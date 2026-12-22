@@ -186,12 +186,11 @@ def parse_login_reply(frame: bytes, request: bytes) -> LegacySession:
     if frame[-LEGACY_SIGNATURE_LENGTH:] != request[-LEGACY_SIGNATURE_LENGTH:]:
         raise MessageWrongFormat("legacy login reply to another request")
     result = frame_result(frame)
-    if (
-        result != LEGACY_RESULT_OK
-        or len(frame) < _LOGIN_XML_START + LEGACY_SIGNATURE_LENGTH
-    ):
+    if result != LEGACY_RESULT_OK:
         msg = f"legacy login rejected, result {result}"
         raise LegacyLoginRejected(msg)
+    if len(frame) < _LOGIN_XML_START + LEGACY_SIGNATURE_LENGTH:
+        raise MessageWrongFormat("legacy login reply has no session fields")
     return LegacySession(
         session_id=bytes(frame[_PAYLOAD_START:_SESSION_KEY_START]),
         key=bytes(frame[_SESSION_KEY_START:_LOGIN_XML_START]),

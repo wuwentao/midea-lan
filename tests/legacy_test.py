@@ -99,7 +99,7 @@ class TestLegacy:
         ("frame", "message"),
         [
             (_login_reply(11), "rejected, result 11"),
-            (_reply(0x8004, 0, signature=_LOGIN[-16:]), "rejected, result 0"),
+            (_reply(0x8004, 0, signature=_LOGIN[-16:]), "no session fields"),
             (b"\x5a\x5a", "wrong length"),
             (_login_reply()[:-1], "wrong length"),
             (_replace(_login_reply(), 0, b"\xaa\xaa"), "not a legacy reply"),

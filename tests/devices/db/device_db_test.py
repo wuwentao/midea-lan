@@ -410,6 +410,43 @@ class TestMideaDBDevice:
             assert message.start is True
             assert message.washing_data == bytearray([])
 
+    @pytest.mark.parametrize("start", [True, False])
+    @pytest.mark.parametrize(
+        ("model", "sn8"),
+        [("38124206", None), ("marketing name", "38124206")],
+    )
+    def test_issue_402_v41_status_and_safe_start(
+        self,
+        start: bool,
+        model: str,
+        sn8: str | None,
+    ) -> None:
+        """Decode MF200DWB v41 fields and keep Start/Pause settings-neutral."""
+        device = MideaDBDevice(
+            customize="",
+            **device_args(model, 0, sn8=sn8),
+        )
+        device.process_message(frame(DB_BODY))
+        assert device.get_attribute(DeviceAttributes.program) == "water_mixed_wash"
+        assert device.get_attribute(DeviceAttributes.dryer) == 0
+        assert DeviceAttributes.parameter_control_supported not in device.attributes
+
+        with (
+            patch.object(device, "build_send") as send,
+            pytest.raises(ValueWrongType, match="read-only"),
+        ):
+            device.set_attribute(DeviceAttributes.power, True)
+        send.assert_not_called()
+
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.start, start)
+        assert len(send.call_args_list) == 2
+        message = send.call_args_list[0].args[0]
+        assert isinstance(message, MessageParameters)
+        assert message._body[1] == int(start)
+        assert all(byte == 0xFF for i, byte in enumerate(message._body) if i != 1)
+        assert isinstance(send.call_args_list[1].args[0], MessageQuery)
+
     def test_set_attribute_not_supported(self) -> None:
         """Test set attribute with an unsupported attribute does not send."""
         with patch.object(self.device, "build_send") as mock_build_send:

@@ -333,7 +333,11 @@ class MideaDBDevice(MideaDevice):
         if self._controls is not None:
             self._attributes.update(self._controls.attributes)
         if is_v41:
-            profile = DBProfile.v41_readonly
+            profile = (
+                DBProfile.v41_basic
+                if self._safe_start_only_profile
+                else DBProfile.v41_readonly
+            )
         elif is_v33_write:
             profile = DBProfile.v33_write
         else:
@@ -469,9 +473,10 @@ class MideaDBDevice(MideaDevice):
 
     def set_attribute(self, attr: str, value: bool | float | str) -> None:
         """Midea DB device set attribute."""
-        if self._is_v41_profile and attr in (
-            DeviceAttributes.power,
-            DeviceAttributes.start,
+        if (
+            self._is_v41_profile
+            and not self._safe_start_only_profile
+            and attr in (DeviceAttributes.power, DeviceAttributes.start)
         ):
             raise ValueWrongType("[db] v41 profile is read-only")
         self.reject_toshiba_write()

@@ -16,7 +16,7 @@ from .exceptions import MessageWrongFormat, MideaLanError, SocketException
 from .legacy import (
     LEGACY_HEADER_LENGTH,
     LEGACY_QUERY_TIMEOUT,
-    LEGACY_RESULT_OK,
+    LegacyLoginRejected,
     LegacySession,
     build_data,
     build_login,
@@ -711,6 +711,10 @@ class MideaDevice:
         writer, reader = self._writer, self._reader
         if writer is None or reader is None:
             raise SocketException
+        # A reconnect must never retain the session from the previous stream,
+        # including when the new module explicitly rejects legacy login.
+        with self._stream_state_lock:
+            self._legacy_session = None
         if self._serial_number is None:
             _LOGGER.warning(
                 "[%s] No serial number for the V1 login, use the plain V1 transport",
@@ -736,15 +740,15 @@ class MideaDevice:
     ) -> LegacySession | None:
         try:
             reply = await _read_legacy_frame(reader)
-            result = frame_result(reply)
-            if result != LEGACY_RESULT_OK:
+            try:
+                return parse_login_reply(reply, login)
+            except LegacyLoginRejected:
                 _LOGGER.warning(
                     "[%s] V1 login rejected (result %s), use the plain V1 transport",
                     self._device_id,
-                    result,
+                    frame_result(reply),
                 )
                 return None
-            return parse_login_reply(reply, login)
         except (
             TimeoutError,
             asyncio.IncompleteReadError,

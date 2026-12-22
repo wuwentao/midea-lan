@@ -4565,6 +4565,16 @@ class TestMideaDeviceLegacy:
         assert send.call_args.args[0][:4] == b"\x5a\x5a\x01\x11"
 
     @pytest.mark.asyncio
+    async def test_authenticate_legacy_rejects_malformed_rejection(self) -> None:
+        """A malformed rejection cannot fall back on the partially read stream."""
+        reply = bytearray(_login_reply(11))
+        reply[:2] = b"\xaa\xaa"
+        self._install_login_streams(bytes(reply))
+        with pytest.raises(AuthException):
+            await self.device.authenticate_legacy()
+        assert self.device._legacy_session is None
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "read_result",
         [

@@ -76,6 +76,10 @@ class LegacySession:
     key: bytes
 
 
+class LegacyLoginRejected(MessageWrongFormat):
+    """A structurally valid login reply explicitly rejected the login."""
+
+
 def _time_bytes(now: datetime) -> bytes:
     return bytes(
         [
@@ -187,7 +191,7 @@ def parse_login_reply(frame: bytes, request: bytes) -> LegacySession:
         or len(frame) < _LOGIN_XML_START + LEGACY_SIGNATURE_LENGTH
     ):
         msg = f"legacy login rejected, result {result}"
-        raise MessageWrongFormat(msg)
+        raise LegacyLoginRejected(msg)
     return LegacySession(
         session_id=bytes(frame[_PAYLOAD_START:_SESSION_KEY_START]),
         key=bytes(frame[_SESSION_KEY_START:_LOGIN_XML_START]),

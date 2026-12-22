@@ -166,9 +166,9 @@ class MideaB3Device(MideaDevice):
                 raise ValueWrongType(msg)
             values[LOCK_BYTE] = LOCK_ON if value else LOCK_OFF
         elif attr in self._MODE_STATUS_BYTES:
-            status_byte, mode_byte = self._MODE_STATUS_BYTES[attr]
-            if not isinstance(value, str) or value not in ("off", "standby"):
-                msg = "[b3] compartment status expects 'off' or 'standby'"
+            status_byte, _mode_byte = self._MODE_STATUS_BYTES[attr]
+            if not isinstance(value, str) or value not in STATUS_CODES:
+                msg = "[b3] compartment status expects 'off', 'standby' or 'working'"
                 raise ValueWrongType(msg)
             values[status_byte] = STATUS_CODES[value]
         elif attr.endswith("_mode"):

@@ -1,11 +1,23 @@
 """Test B3 Device."""
 
+from unittest.mock import patch
+
 import pytest
 
 from midealan.const import ProtocolVersion
 from midealan.devices.b3 import DeviceAttributes, MideaB3Device
-from midealan.devices.b3.message import MessageQuery
-from midealan.message import MessageType
+from midealan.devices.b3.message import (
+    BOTTOM_MODE_BYTE,
+    BOTTOM_STATUS_BYTE,
+    CONTROL_UNSET,
+    LOCK_BYTE,
+    TOP_MODE_BYTE,
+    TOP_STATUS_BYTE,
+    MessageQuery,
+    MessageSet,
+)
+from midealan.exceptions import ValueWrongType
+from midealan.message import ListTypes, MessageType
 
 
 class TestMideaB3Device:
@@ -92,10 +104,84 @@ class TestMideaB3Device:
         assert len(queries) == 1
         assert isinstance(queries[0], MessageQuery)
 
-    def test_set_attribute(self) -> None:
-        """Test set attribute is a no-op."""
-        self.device.set_attribute(DeviceAttributes.lock.value, True)
-        assert self.device.attributes[DeviceAttributes.lock] is False
+    def _captured_set(self, attr: str, value: bool | float | str) -> MessageSet:
+        """Capture the MessageSet emitted by set_attribute."""
+        with patch.object(self.device, "build_send") as mock_send:
+            self.device.set_attribute(attr, value)
+        mock_send.assert_called_once()
+        message = mock_send.call_args.args[0]
+        assert isinstance(message, MessageSet)
+        assert message.message_type == MessageType.set
+        assert message.body_type == ListTypes.X21
+        return message
+
+    def test_set_attribute_lock(self) -> None:
+        """Test lock control writes only the lock byte."""
+        message = self._captured_set(DeviceAttributes.lock.value, True)
+        assert message.body[1 + LOCK_BYTE] == 0x01
+        assert message.body[1 + TOP_STATUS_BYTE] == CONTROL_UNSET
+        assert message.body[1 + BOTTOM_STATUS_BYTE] == CONTROL_UNSET
+
+    def test_set_attribute_top_program(self) -> None:
+        """Test starting a top program writes only top status + mode."""
+        message = self._captured_set(
+            DeviceAttributes.top_compartment_mode.value,
+            "clean",
+        )
+        assert message.body[1 + TOP_STATUS_BYTE] == 0x02
+        assert message.body[1 + TOP_MODE_BYTE] == 0x17
+        assert message.body[1 + BOTTOM_STATUS_BYTE] == CONTROL_UNSET
+        assert message.body[1 + BOTTOM_MODE_BYTE] == CONTROL_UNSET
+        assert message.body[1 + LOCK_BYTE] == CONTROL_UNSET
+
+    def test_set_attribute_bottom_program(self) -> None:
+        """Test starting a bottom program writes only bottom status + mode."""
+        message = self._captured_set(
+            DeviceAttributes.bottom_compartment_mode.value,
+            "high_temp_disinfect",
+        )
+        assert message.body[1 + BOTTOM_STATUS_BYTE] == 0x02
+        assert message.body[1 + BOTTOM_MODE_BYTE] == 0x03
+        assert message.body[1 + TOP_STATUS_BYTE] == CONTROL_UNSET
+        assert message.body[1 + TOP_MODE_BYTE] == CONTROL_UNSET
+
+    def test_set_attribute_cancel_mode(self) -> None:
+        """Test cancelling a program returns compartment to standby, mode 0."""
+        message = self._captured_set(
+            DeviceAttributes.top_compartment_mode.value,
+            "off",
+        )
+        assert message.body[1 + TOP_STATUS_BYTE] == 0x01
+        assert message.body[1 + TOP_MODE_BYTE] == 0x00
+        assert message.body[1 + BOTTOM_STATUS_BYTE] == CONTROL_UNSET
+
+    def test_set_attribute_status(self) -> None:
+        """Test compartment power off/standby writes only the status byte."""
+        message = self._captured_set(
+            DeviceAttributes.bottom_compartment_status.value,
+            "off",
+        )
+        assert message.body[1 + BOTTOM_STATUS_BYTE] == 0x00
+        assert message.body[1 + BOTTOM_MODE_BYTE] == CONTROL_UNSET
+        assert message.body[1 + TOP_STATUS_BYTE] == CONTROL_UNSET
+
+    @pytest.mark.parametrize(
+        ("attr", "value"),
+        [
+            (DeviceAttributes.lock.value, "yes"),
+            (DeviceAttributes.top_compartment_status.value, "working"),
+            (DeviceAttributes.top_compartment_mode.value, "bake"),
+            (DeviceAttributes.top_compartment_temperature.value, 50),
+        ],
+    )
+    def test_set_attribute_invalid(self, attr: str, value: object) -> None:
+        """Test invalid control values are rejected without sending."""
+        with (
+            patch.object(self.device, "build_send") as mock_send,
+            pytest.raises(ValueWrongType),
+        ):
+            self.device.set_attribute(attr, value)  # type: ignore[arg-type]
+        mock_send.assert_not_called()
 
     def test_query_x31_response(self) -> None:
         """Test query response with body type 0x31 and hour remaining bytes."""

@@ -21,6 +21,7 @@ X31_TOP_COMPARTMENT_REMAINING_BYTE = 23
 # Verified against lua/0xB3/T_0000_B3_0090Q15S_2022012701.lua
 # (assembleByteFromControlJson) and live V3 frames from model 0090Q15S.
 CONTROL_UNSET = 0xFF  # 0xFF means "leave this byte unchanged" on the appliance
+CONTROL_BODY_LENGTH = 19  # msgBytes[12..30] of the Lua control frame
 TOP_STATUS_BYTE = 0
 TOP_MODE_BYTE = 1
 BOTTOM_STATUS_BYTE = 5
@@ -96,8 +97,6 @@ class MessageSet(MessageB3Base):
     the specific fields supplied in ``values``, keyed by their byte offset.
     """
 
-    BODY_LENGTH = 19
-
     def __init__(
         self,
         protocol_version: int,
@@ -109,9 +108,9 @@ class MessageSet(MessageB3Base):
             message_type=MessageType.set,
             body_type=ListTypes.X21,
         )
-        self._values = bytearray([CONTROL_UNSET] * self.BODY_LENGTH)
+        self._values = bytearray([CONTROL_UNSET] * CONTROL_BODY_LENGTH)
         for offset, value in (values or {}).items():
-            if not 0 <= offset < self.BODY_LENGTH:
+            if not 0 <= offset < CONTROL_BODY_LENGTH:
                 msg = f"[b3] control offset out of range: {offset}"
                 raise ValueError(msg)
             self._values[offset] = value

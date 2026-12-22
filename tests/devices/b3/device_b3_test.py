@@ -155,6 +155,14 @@ class TestMideaB3Device:
         assert message.body[1 + TOP_MODE_BYTE] == 0x1A
         assert message.body[1 + BOTTOM_STATUS_BYTE] == CONTROL_UNSET
 
+    def test_set_attribute_mode_by_integral_float(self) -> None:
+        """Test integral floats like 26.0 are accepted but fractional ones are not."""
+        message = self._captured_set(
+            DeviceAttributes.top_compartment_mode.value,
+            26.0,
+        )
+        assert message.body[1 + TOP_MODE_BYTE] == 0x1A
+
     def test_set_attribute_cancel_mode(self) -> None:
         """Test cancelling a program returns compartment to standby, mode 0."""
         message = self._captured_set(
@@ -182,6 +190,13 @@ class TestMideaB3Device:
             (DeviceAttributes.top_compartment_status.value, "working"),
             (DeviceAttributes.top_compartment_mode.value, "bake"),
             (DeviceAttributes.top_compartment_temperature.value, 50),
+            ("lock_mode", 0x01),
+            (DeviceAttributes.top_compartment_mode.value, True),
+            (DeviceAttributes.top_compartment_mode.value, 0xFF),
+            (DeviceAttributes.top_compartment_mode.value, 26.5),
+            (DeviceAttributes.top_compartment_mode.value, -0.5),
+            (DeviceAttributes.top_compartment_mode.value, float("nan")),
+            (DeviceAttributes.top_compartment_mode.value, float("inf")),
         ],
     )
     def test_set_attribute_invalid(self, attr: str, value: object) -> None:

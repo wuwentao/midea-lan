@@ -26,6 +26,9 @@ from .message import (
 
 _LOGGER = logging.getLogger(__name__)
 
+LOCK_ON = 0x01
+LOCK_OFF = 0x00
+
 
 class DeviceAttributes(StrEnum):
     """Midea lan B3 device attributes."""
@@ -161,7 +164,7 @@ class MideaB3Device(MideaDevice):
             if not isinstance(value, bool):
                 msg = "[b3] lock expects a bool"
                 raise ValueWrongType(msg)
-            values[LOCK_BYTE] = 0x01 if value else 0x00
+            values[LOCK_BYTE] = LOCK_ON if value else LOCK_OFF
         elif attr in self._MODE_STATUS_BYTES:
             status_byte, mode_byte = self._MODE_STATUS_BYTES[attr]
             if not isinstance(value, str) or value not in ("off", "standby"):
@@ -178,20 +181,17 @@ class MideaB3Device(MideaDevice):
             if isinstance(value, bool):
                 msg = f"[b3] unsupported mode: {value}"
                 raise ValueWrongType(msg)
-            if isinstance(value, (int, float)):
+            if isinstance(value, (int, float)) and value in MODE_NAMES:
                 code = int(value)
-                if code not in MODE_NAMES:
-                    msg = f"[b3] unsupported mode code: {value}"
-                    raise ValueWrongType(msg)
             elif isinstance(value, str) and value in MODE_CODES:
                 code = MODE_CODES[value]
             else:
                 msg = f"[b3] unsupported mode: {value}"
                 raise ValueWrongType(msg)
-            if code == 0x00:
+            if code == MODE_CODES["off"]:
                 # Cancel a running program: return to standby with no mode.
                 values[status_byte] = STATUS_CODES["standby"]
-                values[mode_byte] = 0x00
+                values[mode_byte] = MODE_CODES["off"]
             else:
                 # Start the program: status 0x02 (working) + mode byte,
                 # matching assembleByteFromControlJson in the Lua protocol.

@@ -21,9 +21,9 @@ from .message import (
 _LOGGER = logging.getLogger(__name__)
 
 #: X13 models that combine the main light with a fan (fan-light products).
-#: Verified on a Light M0200008, subtype 0; other subtypes keep the legacy
-#: layout (light power in byte 8, four-byte set payload, no fan state).
-FAN_LIGHT_MODELS = frozenset({"M0200008"})
+#: The 79010863 Lua uses the same fan registers as M0200008; both are gated by
+#: subtype 0 so unrelated X13 layouts retain the legacy four-byte behavior.
+FAN_LIGHT_MODELS = frozenset({"M0200008", "79010863"})
 # The 79010863/subtype 0 Lua uses a distinct A4 status layout: LEDPOWER is
 # body byte 5 rather than the legacy byte 8. Keep this identity-specific until
 # another protocol variant is confirmed.

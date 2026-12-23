@@ -332,6 +332,11 @@ class TestMidea13FanLightDevice:
             ListTypes.X34,
         ]
 
+        assert [message._body for message in messages if message.body] == [
+            bytearray([1, 0, 0, 0]),
+            bytearray([41, 0, 0, 0]),
+        ]
+
     def test_effects_follow_lua_protocol(self) -> None:
         """Test the fan-light model exposes its protocol scene names."""
         assert self.device.effects == ["manual", "work", "eating", "night", "film"]

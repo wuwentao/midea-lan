@@ -106,6 +106,40 @@ class TestMidea13Device:
         assert new_status[DeviceAttributes.power.value] is True
         assert DeviceAttributes.rgb_color.value not in new_status
 
+    def test_process_message_79010863_tracks_led_power_transition(self) -> None:
+        """Test the 79010863 Lua layout tracks LEDPOWER turning off."""
+        device = Midea13Device(
+            name="Test Device",
+            device_id=1,
+            ip_address="192.168.1.1",
+            port=12345,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V1,
+            model="79010863",
+            subtype=0,
+            customize="",
+        )
+        header = bytearray(
+            [0xAA] + ([0x0] * 7) + [ProtocolVersion.V1] + [MessageType.query],
+        )
+        body = bytearray(11)
+        body[0] = 0xA4
+        body[1] = 100
+        body[2] = 255
+        body[3] = 1
+        body[6] = 1  # Adjacent nonzero status must not be mistaken for power.
+        body[8] = 1  # Must not use the legacy power offset.
+        body[5] = 1  # LEDPOWER on in the 79010863 Lua layout.
+        new_status = device.process_message(bytes(header + body + bytearray([0x00])))
+        assert device.attributes[DeviceAttributes.power] is True
+        assert new_status[DeviceAttributes.power.value] is True
+
+        body[5] = 0  # LEDPOWER off while adjacent status bytes remain nonzero.
+        new_status = device.process_message(bytes(header + body + bytearray([0x00])))
+        assert device.attributes[DeviceAttributes.power] is False
+        assert new_status[DeviceAttributes.power.value] is False
+
     def test_process_message_control_success(self) -> None:
         """Test process message with a successful set response refreshes."""
         header = bytearray(

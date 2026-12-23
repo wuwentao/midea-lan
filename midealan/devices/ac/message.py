@@ -55,14 +55,11 @@ A0_A1_C0_MIN_BODY_LENGTH = 18
 # The notify1/A5 layout was captured from 00000Q1A subtype 0 in issue #318.
 # It is decoded for every AC identity after the minimum-length check below:
 # bytes 1 and 3 are the target and actual compressor frequencies; bytes 8-9
-# are interpreted as power only as a fallback when C1 group 0x44 is zero. On
-# Q1B they are voltage/current, so non-zero C1 power takes precedence (issue
-# #405). Bytes 23-24 are T2/T3 as (byte - 50) / 2; byte 25 is discharge pipe.
+# are compressor voltage/current, not power (issue #405). Bytes 23-24 are
+# T2/T3 as (byte - 50) / 2; byte 25 is discharge pipe.
 A5_MIN_BODY_LENGTH = 27
 A5_TARGET_FREQUENCY_OFFSET = 1
 A5_FREQUENCY_OFFSET = 3
-A5_POWER_OFFSET = 8
-A5_POWER_END = 10
 A5_INDOOR_COIL_OFFSET = 23
 A5_OUTDOOR_COIL_OFFSET = 24
 A5_DISCHARGE_PIPE_OFFSET = 25
@@ -1757,15 +1754,9 @@ class A5Body(MessageBody):
         if len(body) < A5_MIN_BODY_LENGTH:
             return
         self.target_compressor_frequency = body[A5_TARGET_FREQUENCY_OFFSET]
-        frequency = body[A5_FREQUENCY_OFFSET]
-        self.compressor_frequency = frequency
-        # Q1A reports a small standby offset in this field with the compressor
-        # off; preserve the established 0 W behavior from issue #318.
-        self.realtime_power = (
-            int.from_bytes(body[A5_POWER_OFFSET:A5_POWER_END], "little")
-            if frequency > 0
-            else 0
-        )
+        self.compressor_frequency = body[A5_FREQUENCY_OFFSET]
+        # Bytes 8-9 are compressor voltage/current, not power (issue #405);
+        # realtime_power is reported only by C1 group 0x44.
         self.indoor_coil_temperature = (
             body[A5_INDOOR_COIL_OFFSET] - A5_TEMPERATURE_BASE
         ) / A5_TEMPERATURE_DIVISOR
@@ -2779,7 +2770,8 @@ class MessageACResponse(MessageResponse):
     power_on_timer: int
     power_off_timer: int
     self_clean_active: bool
-    # Populated by A5Body for a validated notify1/A5 payload.
+    # Compressor frequency and coil temperatures populated by A5Body for a
+    # validated notify1/A5 payload; realtime_power comes only from C1 group 0x44.
     compressor_frequency: int
     target_compressor_frequency: int
     realtime_power: float

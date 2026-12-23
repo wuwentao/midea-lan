@@ -4068,12 +4068,12 @@ class TestMessageACResponseA5:
         "c00085147f7f003f00000066410900730000000000000030fa",
     )
 
-    def test_a5_telemetry_parsed_with_fallback_power(self) -> None:
-        """Test A5 frequency, fallback power and temperature decoding."""
+    def test_a5_telemetry_parsed_without_power(self) -> None:
+        """Test A5 frequency/temperature decoding never reports power."""
         response = MessageACResponse(self.a5_header + self.a5_heat)
         assert response.compressor_frequency == 57
         assert response.target_compressor_frequency == 57
-        assert response.realtime_power == 2010
+        assert not hasattr(response, "realtime_power")
         assert response.indoor_coil_temperature == 33.5
         assert response.outdoor_coil_temperature == -7.5
         assert response.discharge_pipe_temperature == 25
@@ -4086,14 +4086,14 @@ class TestMessageACResponseA5:
         response = MessageACResponse(self.a5_header + body)
         assert response.target_compressor_frequency == 15
         assert response.compressor_frequency == 14
-        assert response.realtime_power == 2010
+        assert not hasattr(response, "realtime_power")
 
-    def test_a5_compressor_off_sets_fallback_power_to_zero(self) -> None:
-        """Test A5 compressor-off telemetry sets fallback power to zero."""
+    def test_a5_compressor_off_has_no_power(self) -> None:
+        """Test A5 compressor-off telemetry does not report power."""
         response = MessageACResponse(self.a5_header + self.a5_off)
         assert response.compressor_frequency == 0
         assert response.target_compressor_frequency == 0
-        assert response.realtime_power == 0
+        assert not hasattr(response, "realtime_power")
 
     def test_a5_is_only_parsed_from_notify1(self) -> None:
         """Test A5 payloads on other message types are not interpreted."""

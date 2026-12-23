@@ -148,10 +148,12 @@ class TestMessageMainLightBody:
 
     @pytest.mark.parametrize(("power_byte", "expected"), [(1, True), (0, False)])
     def test_79010863_layout(self, power_byte: int, expected: bool) -> None:
-        """Test the 79010863 Lua layout reads LEDPOWER from byte 6."""
+        """Test the 79010863 Lua layout reads LEDPOWER from byte 5."""
         body = _build_status_body(fan_light=False)
-        body[6] = power_byte
-        parsed = MessageMainLightBody(body, light_power_byte=6)
+        body[5] = power_byte
+        body[6] = 41  # A nonzero adjacent value must not be mistaken for power.
+        body[8] = 1  # Legacy power offset must not be used for this layout.
+        parsed = MessageMainLightBody(body, light_power_byte=5)
         assert parsed.power is expected
 
     @pytest.mark.parametrize(("power_byte", "expected"), [(1, True), (0, False)])

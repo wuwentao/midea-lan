@@ -128,8 +128,9 @@ class TestMidea13Device:
         body[1] = 100
         body[2] = 255
         body[3] = 1
-        body[6] = 0  # LEDPOWER off in the 79010863 Lua layout.
-        body[8] = 1  # Must not be mistaken for LEDPOWER.
+        body[5] = 0  # LEDPOWER off in the 79010863 Lua layout.
+        body[6] = 1  # Adjacent nonzero status must not be mistaken for power.
+        body[8] = 1  # Must not use the legacy power offset.
         device.process_message(bytes(header + body + bytearray([0x00])))
         assert device.attributes[DeviceAttributes.power] is False
 

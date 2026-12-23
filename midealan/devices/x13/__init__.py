@@ -25,7 +25,7 @@ _LOGGER = logging.getLogger(__name__)
 #: layout (light power in byte 8, four-byte set payload, no fan state).
 FAN_LIGHT_MODELS = frozenset({"M0200008"})
 # The 79010863/subtype 0 Lua uses a distinct A4 status layout: LEDPOWER is
-# body byte 6 rather than the legacy byte 8. Keep this identity-specific until
+# body byte 5 rather than the legacy byte 8. Keep this identity-specific until
 # another protocol variant is confirmed.
 LED_POWER_BYTE_MODELS = frozenset({("79010863", 0)})
 

@@ -22,9 +22,9 @@ FAN_LIGHT_PAYLOAD_LENGTH = 6
 # different byte and append the fan state to the same report.
 LIGHT_POWER_BYTE = 8
 LIGHT_POWER_BYTE_FAN_LIGHT = 5
-# The 79010863 fan-light Lua places LEDPOWER at body byte 6. Keep this
-# separate from the M0200008 fan-light layout, whose LEDPOWER is byte 5.
-LIGHT_POWER_BYTE_79010863 = 6
+# The 79010863 Lua confirms LEDPOWER shares byte 5 with the M0200008 layout,
+# although this model does not use the library's fan-light control profile.
+LIGHT_POWER_BYTE_79010863 = LIGHT_POWER_BYTE_FAN_LIGHT
 FAN_SPEED_BYTE = 6
 FAN_POWER_BYTE = 10
 #: Payload written to the fan power register (0x31).

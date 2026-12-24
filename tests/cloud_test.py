@@ -417,6 +417,23 @@ class CloudTest(IsolatedAsyncioTestCase):
         assert len(logs.output) == 3
         assert session.request.await_count == 3
 
+    async def test_midea_cloud_api_request_records_business_code(self) -> None:
+        """Retain the business result code when a nonzero response has no data."""
+        cloud = TransparentSendTest._cloud()
+        response = Mock()
+        response.read = AsyncMock(return_value=b'{"code": 1306, "msg": "async"}')
+        cloud._session.request = AsyncMock(return_value=response)
+        assert (
+            await cloud._api_request(endpoint=TRANSPARENT_SEND_ALIAS, data={}) is None
+        )
+        assert cloud.last_api_code == 1306
+
+        response.read = AsyncMock(return_value=b'{"code": 40002, "msg": "expired"}')
+        assert (
+            await cloud._api_request(endpoint=TRANSPARENT_SEND_ALIAS, data={}) is None
+        )
+        assert cloud.last_api_code == 40002
+
     async def test_get_preset_account_cloud(self) -> None:
         """Test get preset cloud account."""
         credentials = get_preset_account_cloud()
@@ -445,6 +462,80 @@ class CloudTest(IsolatedAsyncioTestCase):
             await cloud.download_lua("path", 10, "0000AC000ABCD1234000")
         with pytest.raises(NotImplementedError):
             await cloud.download_plugin("path", 10, "0000AC000ABCD1234000")
+
+    async def test_cloud_login_backoff_suppresses_repeated_failures(self) -> None:
+        """A rejected login is not retried until its backoff has elapsed."""
+        cloud = get_midea_cloud(
+            "美的美居",
+            session=Mock(),
+            account="account",
+            password="password",
+        )
+        assert cloud is not None
+        login = AsyncMock(side_effect=[False, True])
+        with (
+            patch.object(cloud, "login", login),
+            patch("midealan.cloud._LOGIN_RANDOM.uniform", return_value=0.0),
+            patch("midealan.cloud.time.monotonic", side_effect=[0.0, 0.0, 1.0, 30.0]),
+        ):
+            assert not await cloud.login_with_backoff()
+            assert not await cloud.login_with_backoff()
+            assert await cloud.login_with_backoff()
+            assert await cloud.login_with_backoff()
+            cloud.invalidate_login()
+        assert login.await_count == 2
+
+    async def test_cloud_login_backoff_reset_is_shared(self) -> None:
+        """A successful shared-account login clears another client's retry window."""
+        first = get_midea_cloud(
+            "美的美居",
+            session=Mock(),
+            account="shared-account",
+            password="password",
+        )
+        second = get_midea_cloud(
+            "美的美居",
+            session=Mock(),
+            account="shared-account",
+            password="password",
+        )
+        assert first is not None
+        assert second is not None
+        first_login = AsyncMock(side_effect=[False, False, True])
+        second_login = AsyncMock(return_value=True)
+        with (
+            patch.object(first, "login", first_login),
+            patch.object(second, "login", second_login),
+            patch("midealan.cloud._LOGIN_RANDOM.uniform", return_value=0.0),
+            patch(
+                "midealan.cloud.time.monotonic",
+                side_effect=[0.0, 0.0, 30.0, 31.0, 31.0, 60.0, 61.0],
+            ),
+        ):
+            assert not await first.login_with_backoff()
+            assert await second.login_with_backoff()
+            assert not await first.login_with_backoff()
+            assert not await first.login_with_backoff()
+            assert await first.login_with_backoff()
+        assert first_login.await_count == 3
+        assert second_login.await_count == 1
+
+    async def test_invalidate_login_preserves_replacement_session(self) -> None:
+        """An old request must not invalidate a newer successful login."""
+        cloud = get_midea_cloud(
+            "美的美居",
+            session=Mock(),
+            account="account",
+            password="password",
+        )
+        assert cloud is not None
+        cloud._login_valid = True
+        cloud._session_generation = 2
+        assert cloud.session_generation == 2
+        assert not cloud.invalidate_login(expected_generation=1)
+        assert cloud._login_valid
+        assert cloud.invalidate_login(expected_generation=2)
+        assert not cloud._login_valid
 
     async def test_meijucloud_login_success(self) -> None:
         """Test MeijuCloud login."""

@@ -6,10 +6,28 @@ from typing import Any, ClassVar, Unpack
 
 from midealan.const import DeviceType
 from midealan.device import MideaDevice, MideaDeviceInitKwargs
+from midealan.exceptions import ValueWrongType
 
-from .message import MessageB3Response, MessageQuery
+from .message import (
+    BOTTOM_MODE_BYTE,
+    BOTTOM_STATUS_BYTE,
+    LOCK_BYTE,
+    MIDDLE_MODE_BYTE,
+    MIDDLE_STATUS_BYTE,
+    MODE_CODES,
+    MODE_NAMES,
+    STATUS_CODES,
+    TOP_MODE_BYTE,
+    TOP_STATUS_BYTE,
+    MessageB3Response,
+    MessageQuery,
+    MessageSet,
+)
 
 _LOGGER = logging.getLogger(__name__)
+
+LOCK_ON = 0x01
+LOCK_OFF = 0x00
 
 
 class DeviceAttributes(StrEnum):
@@ -48,6 +66,27 @@ class MideaB3Device(MideaDevice):
         0x02: "working",
         0x03: "delay",
         0x04: "finished",
+    }
+
+    # Calibrated program codes for model 0090Q15S (exposed by midea_ac_lan).
+    MODE_NAMES: ClassVar[dict[int, str]] = MODE_NAMES
+    MODE_CODES: ClassVar[dict[str, int]] = MODE_CODES
+    # Compartment status bytes that may be commanded (off / standby / working).
+    STATUS_CODES: ClassVar[dict[str, int]] = STATUS_CODES
+
+    _MODE_STATUS_BYTES: ClassVar[dict[str, tuple[int, int]]] = {
+        DeviceAttributes.top_compartment_status: (
+            TOP_STATUS_BYTE,
+            TOP_MODE_BYTE,
+        ),
+        DeviceAttributes.middle_compartment_status: (
+            MIDDLE_STATUS_BYTE,
+            MIDDLE_MODE_BYTE,
+        ),
+        DeviceAttributes.bottom_compartment_status: (
+            BOTTOM_STATUS_BYTE,
+            BOTTOM_MODE_BYTE,
+        ),
     }
 
     def __init__(
@@ -113,7 +152,56 @@ class MideaB3Device(MideaDevice):
         return new_status
 
     def set_attribute(self, attr: str, value: bool | float | str) -> None:
-        """Midea lan B3 device set attribute."""
+        """Midea lan B3 device set attribute.
+
+        Only the two bytes for the addressed compartment are written; every
+        other byte stays ``0xFF`` ("unchanged") so a command never disturbs the
+        other compartment or the middle compartment.
+        """
+        values: dict[int, int] = {}
+
+        if attr == DeviceAttributes.lock:
+            if not isinstance(value, bool):
+                msg = "[b3] lock expects a bool"
+                raise ValueWrongType(msg)
+            values[LOCK_BYTE] = LOCK_ON if value else LOCK_OFF
+        elif attr in self._MODE_STATUS_BYTES:
+            status_byte, _mode_byte = self._MODE_STATUS_BYTES[attr]
+            if not isinstance(value, str) or value not in STATUS_CODES:
+                msg = "[b3] compartment status expects 'off', 'standby' or 'working'"
+                raise ValueWrongType(msg)
+            values[status_byte] = STATUS_CODES[value]
+        elif attr.endswith("_mode"):
+            compartment = attr.removesuffix("_mode")
+            status_attr = f"{compartment}_status"
+            if status_attr not in self._MODE_STATUS_BYTES:
+                msg = f"[b3] unsupported attribute: {attr}"
+                raise ValueWrongType(msg)
+            status_byte, mode_byte = self._MODE_STATUS_BYTES[status_attr]
+            if isinstance(value, bool):
+                msg = f"[b3] unsupported mode: {value}"
+                raise ValueWrongType(msg)
+            if isinstance(value, (int, float)) and value in MODE_NAMES:
+                code = int(value)
+            elif isinstance(value, str) and value in MODE_CODES:
+                code = MODE_CODES[value]
+            else:
+                msg = f"[b3] unsupported mode: {value}"
+                raise ValueWrongType(msg)
+            if code == MODE_CODES["off"]:
+                # Cancel a running program: return to standby with no mode.
+                values[status_byte] = STATUS_CODES["standby"]
+                values[mode_byte] = MODE_CODES["off"]
+            else:
+                # Start the program: status 0x02 (working) + mode byte,
+                # matching assembleByteFromControlJson in the Lua protocol.
+                values[status_byte] = STATUS_CODES["working"]
+                values[mode_byte] = code
+        else:
+            msg = f"[b3] unsupported attribute: {attr}"
+            raise ValueWrongType(msg)
+
+        self.build_send(MessageSet(self._message_protocol_version, values))
 
 
 class MideaAppliance(MideaB3Device):

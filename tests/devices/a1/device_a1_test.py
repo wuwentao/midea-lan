@@ -34,6 +34,7 @@ class TestMideaA1Device:
         assert self.device.attributes[DeviceAttributes.prompt_tone]
         assert self.device.attributes[DeviceAttributes.fan_speed] == "medium"
         assert self.device.attributes[DeviceAttributes.target_humidity] == 35
+        assert self.device.humidity_step == 1.0
         assert not self.device.attributes[DeviceAttributes.pump]
 
     def test_modes(self) -> None:
@@ -336,6 +337,53 @@ class TestMideaA1Device:
             assert mock_build_send.call_args_list[1].args[0].fan_speed == 60
             assert mock_build_send.call_args_list[2].args[0].water_level_set == 50
 
+    @pytest.mark.parametrize(
+        ("humidity", "expected"),
+        [(51, 50), (52, 50), (53, 55), (54, 55), (58, 60)],
+    )
+    def test_set_attribute_rounds_custom_humidity_step(
+        self,
+        humidity: int,
+        expected: int,
+    ) -> None:
+        """Round A1 humidity commands to the configured whole-percent step."""
+        self.device.set_customize('{"humidity_step": 5}')
+
+        with patch.object(self.device, "build_send") as mock_build_send:
+            self.device.set_attribute(DeviceAttributes.target_humidity, humidity)
+
+        assert mock_build_send.call_args.args[0].target_humidity == expected
+
+    def test_set_attribute_preserves_default_humidity_precision(self) -> None:
+        """Leave target humidity unchanged when no step customization is set."""
+        with patch.object(self.device, "build_send") as mock_build_send:
+            self.device.set_attribute(DeviceAttributes.target_humidity, 53)
+
+        assert mock_build_send.call_args.args[0].target_humidity == 53
+
+    def test_make_message_set_normalizes_cached_humidity(self) -> None:
+        """Normalize cached humidity when another full-frame command is sent."""
+        self.device.set_customize('{"humidity_step": 5}')
+        self.device._attributes[DeviceAttributes.target_humidity] = 53
+
+        assert self.device.make_message_set().target_humidity == 55
+
+    def test_make_message_set_does_not_normalize_boolean_humidity(self) -> None:
+        """Keep bool out of numeric humidity normalization."""
+        self.device.set_customize('{"humidity_step": 5}')
+        self.device._attributes[DeviceAttributes.target_humidity] = True
+
+        assert self.device.make_message_set().target_humidity is True
+
+    def test_set_attribute_uses_highest_valid_custom_humidity_step(self) -> None:
+        """Keep a rounded custom step within the A1 range and step size."""
+        self.device.set_customize('{"humidity_step": 10}')
+
+        with patch.object(self.device, "build_send") as mock_build_send:
+            self.device.set_attribute(DeviceAttributes.target_humidity, 85)
+
+        assert mock_build_send.call_args.args[0].target_humidity == 80
+
     def test_set_customize(self) -> None:
         """Test set customize with valid speeds and modes."""
         with patch.object(self.device, "update_all") as mock_update_all:
@@ -383,6 +431,36 @@ class TestMideaA1Device:
             assert self.device.attributes[DeviceAttributes.prompt_tone] is True
             assert self.device.make_message_set().prompt_tone is True
             mock_update_all.assert_called_once_with({"prompt_tone": True})
+
+    def test_set_customize_humidity_step(self) -> None:
+        """Apply the target humidity step and notify integration consumers."""
+        with patch.object(self.device, "update_all") as mock_update_all:
+            self.device.set_customize('{"humidity_step": 5}')
+
+        assert self.device.humidity_step == 5.0
+        mock_update_all.assert_called_once_with({"humidity_step": 5.0})
+
+    @pytest.mark.parametrize(
+        "customize",
+        [
+            '{"humidity_step": 0}',
+            '{"humidity_step": -5}',
+            '{"humidity_step": 2.5}',
+            '{"humidity_step": 86}',
+            '{"humidity_step": true}',
+            '{"humidity_step": "5"}',
+        ],
+    )
+    def test_set_customize_ignores_invalid_humidity_step(
+        self,
+        customize: str,
+    ) -> None:
+        """Reject out-of-range, fractional, boolean, and string steps."""
+        with patch.object(self.device, "update_all") as mock_update_all:
+            self.device.set_customize(customize)
+
+        assert self.device.humidity_step == 1.0
+        mock_update_all.assert_not_called()
 
     def test_set_customize_prompt_tone_ignores_non_boolean(self) -> None:
         """Test set customize ignores a non-boolean prompt_tone instead of coercing it.

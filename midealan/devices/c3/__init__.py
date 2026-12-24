@@ -62,6 +62,7 @@ from .message import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+C3_AUTO_MODE = 1
 C3_SHORT_PROTOCOL_MODELS = ("17100003", "171000AU")
 
 
@@ -725,6 +726,13 @@ class MideaC3Device(MideaDevice):
                 self._refresh_quintuple_targets(new_status)
             return new_status
         if "zone_temp_type" in new_status:
+            # X01 runmode_under_auto (byte 5) only applies when byte 4 selects AUTO.
+            mode = self._attributes[DeviceAttributes.mode]
+            actual_mode = (
+                self._attributes[DeviceAttributes.mode_auto]
+                if mode == C3_AUTO_MODE
+                else mode
+            )
             for zone in [0, 1]:
                 if self._attributes[DeviceAttributes.zone_temp_type][
                     zone
@@ -732,10 +740,7 @@ class MideaC3Device(MideaDevice):
                     self._attributes[DeviceAttributes.target_temperature][zone] = (
                         self._attributes[DeviceAttributes.zone_target_temp][zone]
                     )
-                    if (
-                        self._attributes[DeviceAttributes.mode_auto]
-                        == C3DeviceMode.COOL
-                    ):  # cooling mode
+                    if actual_mode == C3DeviceMode.COOL:
                         self._attributes[DeviceAttributes.temperature_max][zone] = (
                             self._attributes[DeviceAttributes.zone_cooling_temp_max][
                                 zone
@@ -746,9 +751,7 @@ class MideaC3Device(MideaDevice):
                                 zone
                             ]
                         )
-                    elif (
-                        self._attributes[DeviceAttributes.mode] == C3DeviceMode.HEAT
-                    ):  # heating mode
+                    elif actual_mode == C3DeviceMode.HEAT:
                         self._attributes[DeviceAttributes.temperature_max][zone] = (
                             self._attributes[DeviceAttributes.zone_heating_temp_max][
                                 zone

@@ -617,8 +617,6 @@ class MideaACDevice(MideaDevice):
         self._bb_airflow_writer: StreamWriter | None = None
         self._bb_airflow_raw_angles: dict[DeviceAttributes, int] = {}
         self._fresh_air_version: DeviceAttributes | None = None
-        self._a5_realtime_power: float | None = None
-        self._c1_realtime_power: float | None = None
         self._pending_self_clean: tuple[bool, float] | None = None
         self._pending_mode_state: dict[DeviceAttributes, tuple[bool | int, float]] = {}
         self._pending_mode_state_lock = RLock()
@@ -1067,30 +1065,6 @@ class MideaACDevice(MideaDevice):
         new_status = {}
         has_fresh_air = False
         body_type = getattr(message, "body_type", None)
-
-        if body_type == ListTypes.A5 and hasattr(message, "realtime_power"):
-            # Cache A5 as a fallback. Some models report voltage/current in its
-            # bytes 8-9, so a non-zero C1 group 0x44 reading always wins.
-            self._a5_realtime_power = message.realtime_power
-            if self._c1_realtime_power != 0:
-                del message.realtime_power
-        elif body_type == ListTypes.C1:
-            if hasattr(message, "realtime_power"):
-                self._c1_realtime_power = message.realtime_power
-                if self._c1_realtime_power == 0 and self._a5_realtime_power is not None:
-                    # A zero from group 0x44 is the known fallback case; keep
-                    # the latest A5 power instead of replacing it with zero.
-                    message.realtime_power = self._a5_realtime_power
-            elif (
-                self._a5_realtime_power is not None
-                and getattr(message, "compressor_frequency", None) == 0
-            ):
-                # Group 0x41 can confirm that the shared compressor stopped.
-                # Retire stale A5 fallback even while non-zero C1 power remains
-                # authoritative; otherwise a later zero C1 report revives it.
-                self._a5_realtime_power = 0
-                if self._c1_realtime_power in (None, 0):
-                    message.realtime_power = 0
 
         if getattr(message, "has_new_protocol_temperature", False):
             self._prefer_new_protocol_temperature = True

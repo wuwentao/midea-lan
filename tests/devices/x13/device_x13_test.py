@@ -292,6 +292,51 @@ class TestMidea13FanLightDevice:
         assert self.device.attributes[DeviceAttributes.fan_power] is False
         assert self.device.attributes[DeviceAttributes.fan_speed] == 0
 
+    def test_79010863_exposes_fan_attributes(self) -> None:
+        """The 79010863 Lua layout exposes the same fan registers."""
+        device = Midea13Device(
+            name="Test Device",
+            device_id=1,
+            ip_address="192.168.1.1",
+            port=12345,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V1,
+            model="79010863",
+            subtype=0,
+            customize="",
+        )
+        assert device.attributes[DeviceAttributes.fan_power] is False
+        assert device.attributes[DeviceAttributes.fan_speed] == 0
+
+    def test_set_fan_controls(self) -> None:
+        """Fan power and speed use the Lua 0x31 and 0x34 commands."""
+        device = Midea13Device(
+            name="Test Device",
+            device_id=1,
+            ip_address="192.168.1.1",
+            port=12345,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V1,
+            model="79010863",
+            subtype=0,
+            customize="",
+        )
+        with patch.object(device, "build_send") as mock_build_send:
+            device.set_attribute(DeviceAttributes.fan_power.value, True)
+            device.set_attribute(DeviceAttributes.fan_speed.value, 41)
+        messages = [call.args[0] for call in mock_build_send.call_args_list]
+        assert [message.body_type for message in messages if message.body] == [
+            ListTypes.X31,
+            ListTypes.X34,
+        ]
+
+        assert [message._body for message in messages if message.body] == [
+            bytearray([1, 0, 0, 0]),
+            bytearray([41, 0, 0, 0]),
+        ]
+
     def test_effects_follow_lua_protocol(self) -> None:
         """Test the fan-light model exposes its protocol scene names."""
         assert self.device.effects == ["manual", "work", "eating", "night", "film"]

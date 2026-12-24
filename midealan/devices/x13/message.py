@@ -77,6 +77,7 @@ class MessageSet(Message13Base):
         self,
         protocol_version: int,
         fan_light: bool = False,
+        fan_light_payload_length: int = FAN_LIGHT_PAYLOAD_LENGTH,
     ) -> None:
         """Initialize X13 message set."""
         super().__init__(
@@ -85,6 +86,7 @@ class MessageSet(Message13Base):
             body_type=ListTypes.X00,
         )
         self.fan_light = fan_light
+        self.fan_light_payload_length = fan_light_payload_length
         self.brightness: int | None = None
         self.color_temperature: int | None = None
         self.effect: int | None = None
@@ -127,7 +129,7 @@ class MessageSet(Message13Base):
             body_byte = self.fan_speed
         body = bytearray([body_byte, 0x00, 0x00, 0x00])
         if self.fan_light:
-            body += bytearray(FAN_LIGHT_PAYLOAD_LENGTH - len(body))
+            body += bytearray(self.fan_light_payload_length - len(body))
         return body
 
 

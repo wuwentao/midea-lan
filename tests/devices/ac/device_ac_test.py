@@ -589,6 +589,39 @@ class TestMideaACDevice:
         assert device._air_records[CapabilityTag.fresh_air_1][1] == 40
         assert device.get_attribute("fresh_air_fan_speed") == 40
 
+    def test_latest_active_air_speed_survives_partial_replies(self) -> None:
+        """A fresh-air update changes the blower even when purify arrived first."""
+        device = self._make_device("22019023", 44204)
+        for body, expected in (
+            ("b5013202090228001e001e001d000100", "low"),
+            ("b50133020a0228000058028a022a020100", "low"),
+            ("b50133020a0250000058028a022a020100", "high"),
+            ("b5013502070128002d2d46390100", "high"),
+            ("b50133020a0150000058028a022a020100", "high"),
+        ):
+            status = device.process_message(self._response(bytearray.fromhex(body), 5))
+            assert status["auxiliary_fan_mode"] == expected
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("humidify", True)
+        assert send.call_args.args[0].air_records[CapabilityTag.humidify][1] == 80
+
+    def test_fresh_air_command_updates_other_active_air_records(self) -> None:
+        """A rapid enable uses the new fresh-air gear before read-back."""
+        device = self._make_device("22019023", 44204)
+        device.process_message(
+            self._response(
+                bytearray.fromhex(
+                    "b5033202090228001e001e001d0033020a0228000058028a022a02"
+                    "3502070128002d2d46390100",
+                ),
+                5,
+            ),
+        )
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("fresh_air_mode", "high")
+            device.set_attribute("humidify", True)
+        assert send.call_args.args[0].air_records[CapabilityTag.humidify][1] == 80
+
     def test_inactive_air_reply_does_not_override_running_speed(self) -> None:
         """An isolated purify reply cannot change the speed of running fresh air."""
         device = self._make_device("22019023", 44204)

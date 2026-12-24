@@ -1350,8 +1350,12 @@ class MideaACDevice(MideaDevice):
         records = getattr(message, "air_records", None)
         if not records:
             return new_status
-        # An isolated reply can contain only an inactive record with an old gear.
         self._air_records.update(records)
+        # Only an active record in this reply can change the shared gear.
+        for record in records.values():
+            if record[0] == AIR_RECORD_POWER_ON:
+                self._sync_active_air_speed(record[AIR_RECORD_SPEED_INDEX])
+                break
         mode = self._auxiliary_fan_speeds.get(self._effective_air_speed(0), "off")
         self._attributes[DeviceAttributes.auxiliary_fan_mode] = mode
         new_status[DeviceAttributes.auxiliary_fan_mode.value] = mode
@@ -2214,6 +2218,12 @@ class MideaACDevice(MideaDevice):
             message.independent_ptc = False
         return True
 
+    def _sync_active_air_speed(self, speed: int) -> None:
+        """Keep the shared speed current across separately queried air records."""
+        for record in self._air_records.values():
+            if record[0] == AIR_RECORD_POWER_ON:
+                record[AIR_RECORD_SPEED_INDEX] = speed
+
     def _effective_air_speed(self, fallback: int) -> int:
         """Return the shared blower speed of whichever air record is on.
 
@@ -2304,6 +2314,8 @@ class MideaACDevice(MideaDevice):
             self._attributes[DeviceAttributes.fresh_air_fan_speed] = speed
             if speed in AIR_RECORD_SPEEDS:
                 cached_fresh_air[AIR_RECORD_SPEED_INDEX] = speed
+                if sent_fresh_air[0]:
+                    self._sync_active_air_speed(speed)
 
     def set_attribute(self, attr: str, value: bool | float | str) -> None:  # noqa: C901
         """Midea AC device set attribute."""

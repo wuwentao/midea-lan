@@ -1354,7 +1354,9 @@ class MideaACDevice(MideaDevice):
         # Only an active record in this reply can change the shared gear.
         for record in records.values():
             if record[0] == AIR_RECORD_POWER_ON:
-                self._sync_active_air_speed(record[AIR_RECORD_SPEED_INDEX])
+                new_status.update(
+                    self._sync_active_air_speed(record[AIR_RECORD_SPEED_INDEX]),
+                )
                 break
         mode = self._auxiliary_fan_speeds.get(self._effective_air_speed(0), "off")
         self._attributes[DeviceAttributes.auxiliary_fan_mode] = mode
@@ -2218,11 +2220,23 @@ class MideaACDevice(MideaDevice):
             message.independent_ptc = False
         return True
 
-    def _sync_active_air_speed(self, speed: int) -> None:
+    def _sync_active_air_speed(self, speed: int) -> dict[str, Any]:
         """Keep the shared speed current across separately queried air records."""
         for record in self._air_records.values():
             if record[0] == AIR_RECORD_POWER_ON:
                 record[AIR_RECORD_SPEED_INDEX] = speed
+        fresh = self._air_records.get(CapabilityTag.fresh_air_1)
+        if fresh is None or fresh[0] != AIR_RECORD_POWER_ON:
+            return {}
+        # Fresh-air power writes reuse the reported speed, even after a
+        # purify-only or humidify-only reply changed the shared blower.
+        mode = self._fresh_air_mode(True, speed, self._fresh_air_fan_speeds)
+        self._attributes[DeviceAttributes.fresh_air_fan_speed] = speed
+        self._attributes[DeviceAttributes.fresh_air_mode] = mode
+        return {
+            DeviceAttributes.fresh_air_fan_speed.value: speed,
+            DeviceAttributes.fresh_air_mode.value: mode,
+        }
 
     def _effective_air_speed(self, fallback: int) -> int:
         """Return the shared blower speed of whichever air record is on.

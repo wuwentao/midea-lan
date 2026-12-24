@@ -622,6 +622,30 @@ class TestMideaACDevice:
             device.set_attribute("humidify", True)
         assert send.call_args.args[0].air_records[CapabilityTag.humidify][1] == 80
 
+    @pytest.mark.parametrize("active", [True, False])
+    def test_purify_reply_updates_running_fresh_air(self, active: bool) -> None:
+        """Only running fresh air follows a purify-only speed report."""
+        device = self._make_device("22019023", 44204)
+        power = "02" if active else "01"
+        device.process_message(
+            self._response(
+                bytearray.fromhex(f"b50133020a{power}28000058028a022a020100"),
+                5,
+            ),
+        )
+        status = device.process_message(
+            self._response(bytearray.fromhex("b5013202090250001e001e001d000100"), 5),
+        )
+        if active:
+            assert status["fresh_air_fan_speed"] == 80
+            assert status["fresh_air_mode"] == "high"
+        else:
+            assert device.get_attribute("fresh_air_mode") == "off"
+            assert device._air_records[CapabilityTag.fresh_air_1][1] == 40
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("fresh_air_power", True)
+        assert send.call_args.args[0].fresh_air_1 == [True, 80 if active else 40]
+
     def test_inactive_air_reply_does_not_override_running_speed(self) -> None:
         """An isolated purify reply cannot change the speed of running fresh air."""
         device = self._make_device("22019023", 44204)

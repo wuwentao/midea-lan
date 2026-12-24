@@ -546,6 +546,81 @@ class TestMideaACDevice:
         assert bytes.fromhex("320209") not in second
         assert bytes.fromhex("3302") in second
 
+    @pytest.mark.parametrize(
+        ("attr", "value", "power", "speed"),
+        [
+            ("fresh_air_power", True, True, 80),
+            ("fresh_air_power", False, False, 80),
+            ("fresh_air_mode", "off", False, 80),
+            ("fresh_air_mode", False, False, 80),
+            ("fresh_air_fan_speed", 0, False, 80),
+            ("fresh_air_mode", "medium", True, 60),
+            ("fresh_air_fan_speed", 40, True, 40),
+        ],
+    )
+    def test_fresh_air_after_shared_speed_change(
+        self,
+        attr: str,
+        value: bool | str | int,
+        power: bool,
+        speed: int,
+    ) -> None:
+        """A second command before read-back must not undo the pending gear."""
+        device = self._make_device("22019023", 44204)
+        device.process_message(
+            self._response(bytearray.fromhex("b50133020a0228000058028a022a020100"), 5),
+        )
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("auxiliary_fan_mode", "high")
+            device.set_attribute(attr, value)
+        assert send.call_args.args[0].fresh_air_1 == [power, speed]
+
+    def test_failed_shared_speed_change_preserves_fresh_air_speed(self) -> None:
+        """A failed send must not update either source of the next command."""
+        device = self._make_device("22019023", 44204)
+        device.process_message(
+            self._response(bytearray.fromhex("b50133020a0228000058028a022a020100"), 5),
+        )
+        with (
+            patch.object(device, "build_send", side_effect=SocketException),
+            pytest.raises(SocketException),
+        ):
+            device.set_attribute("auxiliary_fan_mode", "high")
+        assert device._air_records[CapabilityTag.fresh_air_1][1] == 40
+        assert device.get_attribute("fresh_air_fan_speed") == 40
+
+    def test_inactive_air_reply_does_not_override_running_speed(self) -> None:
+        """An isolated purify reply cannot change the speed of running fresh air."""
+        device = self._make_device("22019023", 44204)
+        device.process_message(
+            self._response(bytearray.fromhex("b50133020a0228000058028a022a020100"), 5),
+        )
+        status = device.process_message(
+            self._response(bytearray.fromhex("b5013202090150001e001e001d000100"), 5),
+        )
+        assert status["auxiliary_fan_mode"] == "low"
+
+    @pytest.mark.parametrize("attr", ["purify", "humidify"])
+    def test_silent_is_not_a_shared_gear(self, attr: str) -> None:
+        """Fresh air accepts 20, but enabling another function needs a valid gear."""
+        device = self._make_device("22019023", 44204)
+        device.process_message(
+            self._response(
+                bytearray.fromhex(
+                    "b5033202090150001e001e001d0033020a0228000058028a022a02"
+                    "3502070150002d2d46390100",
+                ),
+                5,
+            ),
+        )
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("fresh_air_mode", "silent")
+            assert send.call_args.args[0].fresh_air_1 == [True, 20]
+            device.set_attribute("fresh_air_power", True)
+            assert send.call_args.args[0].fresh_air_1 == [True, 20]
+            device.set_attribute(attr, True)
+        assert send.call_args.args[0].air_records[CapabilityTag[attr]][1] == 40
+
     def test_air_cache_unchanged_when_send_fails(self) -> None:
         """A failed air send leaves the record cache untouched (no optimism).
 
@@ -586,9 +661,9 @@ class TestMideaACDevice:
         )
         # Turning fresh air off mirrors the off power byte, so it stops counting
         # as an active shared-blower record.
-        device._attributes[DeviceAttributes.fresh_air_fan_speed] = 80
-        with patch.object(device, "build_send"):
+        with patch.object(device, "build_send") as send:
             device.set_attribute("fresh_air_power", False)
+        assert send.call_args.args[0].fresh_air_1 == [False, 80]
         assert device._air_records[CapabilityTag.fresh_air_1][0] == AIR_RECORD_POWER_OFF
 
     def test_customize_accepts_bcd_energy_binary_power_format(self) -> None:

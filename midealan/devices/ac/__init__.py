@@ -1350,17 +1350,9 @@ class MideaACDevice(MideaDevice):
         records = getattr(message, "air_records", None)
         if not records:
             return new_status
-        # A body carrying air records always also carries the shared blower
-        # speed (both come from the same decode), so no None guard is needed.
+        # An isolated reply can contain only an inactive record with an old gear.
         self._air_records.update(records)
-        any_air_on = any(
-            record[0] == AIR_RECORD_POWER_ON for record in self._air_records.values()
-        )
-        mode = (
-            MideaACDevice._auxiliary_fan_speeds.get(message.auxiliary_fan_speed, "off")
-            if any_air_on
-            else "off"
-        )
+        mode = self._auxiliary_fan_speeds.get(self._effective_air_speed(0), "off")
         self._attributes[DeviceAttributes.auxiliary_fan_mode] = mode
         new_status[DeviceAttributes.auxiliary_fan_mode.value] = mode
         return new_status
@@ -2293,6 +2285,11 @@ class MideaACDevice(MideaDevice):
         # purify/humidify/auxiliary_fan_mode write whole records.
         if message.air_records:
             self._air_records.update(message.air_records)
+            # Fresh-air power/off commands reuse this speed before read-back.
+            if fresh := message.air_records.get(CapabilityTag.fresh_air_1):
+                self._attributes[DeviceAttributes.fresh_air_fan_speed] = fresh[
+                    AIR_RECORD_SPEED_INDEX
+                ]
         # Fresh-air writes the fresh_air_1 [power, speed] field rather than
         # air_records, so fold it into the cached 0x0233 record too; otherwise
         # the shared-blower checks keep seeing stale fresh-air state.
@@ -2302,7 +2299,11 @@ class MideaACDevice(MideaDevice):
             cached_fresh_air[0] = (
                 AIR_RECORD_POWER_ON if sent_fresh_air[0] else AIR_RECORD_POWER_OFF
             )
-            cached_fresh_air[AIR_RECORD_SPEED_INDEX] = sent_fresh_air[1]
+            # Fresh-air-only speeds (e.g. silent) are not shared blower gears.
+            speed = sent_fresh_air[AIR_RECORD_SPEED_INDEX]
+            self._attributes[DeviceAttributes.fresh_air_fan_speed] = speed
+            if speed in AIR_RECORD_SPEEDS:
+                cached_fresh_air[AIR_RECORD_SPEED_INDEX] = speed
 
     def set_attribute(self, attr: str, value: bool | float | str) -> None:  # noqa: C901
         """Midea AC device set attribute."""

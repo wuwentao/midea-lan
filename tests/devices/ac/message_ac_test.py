@@ -4099,6 +4099,11 @@ class TestMessageACResponseA5:
         """Test A5 payloads on other message types are not interpreted."""
         response = MessageACResponse(self.query_header + self.a5_heat)
         assert not hasattr(response, "realtime_power")
+        assert not hasattr(response, "compressor_frequency")
+        assert not hasattr(response, "target_compressor_frequency")
+        assert not hasattr(response, "indoor_coil_temperature")
+        assert not hasattr(response, "outdoor_coil_temperature")
+        assert not hasattr(response, "discharge_pipe_temperature")
 
     def test_c1_group41_running_does_not_set_power(self) -> None:
         """Test C1 0x41 running status does not fabricate realtime power."""

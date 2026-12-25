@@ -111,6 +111,18 @@ ECO_MODE_MIN_SUBPROTOCOL_LENGTH = 27
 FRESH_AIR_LENGTH = 2
 FROST_PROTECT_MIN_LENGTH = 24
 INDIRECT_WIND_VALUE = 0x02
+# Lua fa_no_wind_sense (0x0043) uses 0x01 to write off and also reports 0x00.
+BREEZE_MODE_CODES = {
+    "off": 0x01,
+    "breeze_away": 0x02,
+    "breeze_mild": 0x03,
+    "breezeless": 0x04,
+}
+BREEZE_MODE_BY_CODE = {
+    0x00: "off",
+    **{code: mode for mode, code in BREEZE_MODE_CODES.items()},
+}
+B5_BREEZE_MODE_SUPPORTED = 0x01
 MAX_MSG_SERIAL_NUM = 254
 # Outdoor Silent uses a model-specific activation value and 0x00 to deactivate:
 # - 0x02: https://github.com/wuwentao/midea_ac_lan/issues/1128
@@ -1474,6 +1486,7 @@ class PropertiesSet(MessageACBase):
         self.indirect_wind: bytes | None = None
         self.prompt_tone: bytes | None = None
         self.breezeless: bytes | None = None
+        self.breeze_mode: str | None = None
         self.wind_straight: bool | None = None
         self.wind_avoid: bool | None = None
         self.screen_display_alternate: bytes | None = None
@@ -1498,6 +1511,14 @@ class PropertiesSet(MessageACBase):
     def _body(self) -> bytearray:  # noqa: C901
         pack_count = 0
         payload = bytearray([0x00])
+        if self.breeze_mode is not None:
+            pack_count += 1
+            payload.extend(
+                NewProtocolMessageBody.pack(
+                    param=CapabilityTag.gentle_wind_sense,
+                    value=bytearray([BREEZE_MODE_CODES[self.breeze_mode]]),
+                ),
+            )
         if self.wind_straight is not None:
             pack_count += 1
             payload.extend(
@@ -1876,16 +1897,24 @@ class PropertiesBody(NewProtocolMessageBody):
         state, so it is filtered out here; the 0x7e payload carries the same
         states for every body type (parsed in __init__ below).
         """
-        if CapabilityTag.wind_straight in params and self.body_type != ListTypes.B5:
+        if self.body_type == ListTypes.B5:
+            return
+        breeze = params.get(CapabilityTag.gentle_wind_sense, b"")
+        if (
+            len(breeze) == 1
+            and (mode := BREEZE_MODE_BY_CODE.get(breeze[0])) is not None
+        ):
+            self.breeze_mode = mode
+        if CapabilityTag.wind_straight in params:
             self.wind_straight = (
                 params[CapabilityTag.wind_straight][0] == WIND_STRAIGHT_ON_VALUE
             )
-        if CapabilityTag.wind_avoid in params and self.body_type != ListTypes.B5:
+        if CapabilityTag.wind_avoid in params:
             self.wind_avoid = params[CapabilityTag.wind_avoid][0] > 0
-        if CapabilityTag.degerming in params and self.body_type != ListTypes.B5:
+        if CapabilityTag.degerming in params:
             # Queried degerming state (0x00 off / 0x01 on).
             self.degerming_active = params[CapabilityTag.degerming][0] > 0
-        if CapabilityTag.light_sensitive in params and self.body_type != ListTypes.B5:
+        if CapabilityTag.light_sensitive in params:
             # Queried light sensitivity level (0 = off, 1-3 = on, matching the
             # 0x7e payload byte).
             self.light_sensitive_active = params[CapabilityTag.light_sensitive][0] > 0

@@ -230,6 +230,129 @@ class TestMideaACDevice:
         frame.append(MessageBase.checksum(frame[1:]))
         return bytes(frame)
 
+    @pytest.mark.parametrize("model", ["00000Q1B", "20601026", "UNKNOWN"])
+    @pytest.mark.parametrize(
+        ("raw", "mode", "command"),
+        [
+            (0, "off", 1),
+            (1, "off", 1),
+            (2, "breeze_away", 2),
+            (3, "breeze_mild", 3),
+            (4, "breezeless", 4),
+        ],
+    )
+    def test_combined_breeze_modes(
+        self,
+        model: str,
+        raw: int,
+        mode: str,
+        command: int,
+    ) -> None:
+        """Negotiate Breeze from capabilities and convert its state and controls."""
+        device = self._make_device(model, 8)
+        capability = bytearray([ListTypes.B5, 1, 0x43, 0, 1, 1])
+        device.process_message(self._response(capability))
+        assert device.get_attribute(DeviceAttributes.breeze_mode) is None
+        assert any(
+            CapabilityTag.gentle_wind_sense in query.properties
+            for query in device.build_query()
+            if isinstance(query, PropertiesCapsQuery | PropertiesCapsQuery1)
+        )
+
+        body = bytearray([ListTypes.B1, 1, 0x43, 0, 0, 1, raw])
+        status = device.process_message(self._response(body))
+        assert status[DeviceAttributes.breeze_mode] == mode
+        assert status[DeviceAttributes.indirect_wind] is (raw == 2)
+        assert status[DeviceAttributes.breezeless] is (raw == 4)
+
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.breeze_mode, mode)
+        sent = send.call_args.args[0]
+        assert isinstance(sent, PropertiesSet)
+        assert bytes([0x43, 0, 1, command]) in sent._body
+        assert bytes([0x18, 0, 1]) not in sent._body
+        assert bytes([0x42, 0, 1]) not in sent._body
+
+    @pytest.mark.parametrize("flag", [None, 0, 2])
+    def test_combined_breeze_requires_capability(self, flag: int | None) -> None:
+        """The live tag alone does not advertise all four modes."""
+        if flag is not None:
+            body = bytearray([ListTypes.B5, 1, 0x43, 0, 1, flag])
+            self.device.process_message(self._response(body))
+        body = bytearray([ListTypes.B1, 1, 0x43, 0, 0, 1, 3])
+        self.device.process_message(self._response(body))
+        assert self.device.get_attribute(DeviceAttributes.breeze_mode) is None
+        with patch.object(self.device, "build_send") as send:
+            with pytest.raises(ValueError, match="Breeze mode is unavailable"):
+                self.device.set_attribute(DeviceAttributes.breeze_mode, "breeze_mild")
+            self.device.set_attribute(DeviceAttributes.breezeless, True)
+        send.assert_called_once()
+        assert bytes([0x18, 0, 1, 1]) in send.call_args.args[0]._body
+
+    def test_combined_breeze_preserves_legacy_state_and_control(self) -> None:
+        """Old properties cannot overwrite an established combined mode."""
+        device = self.device
+        capability = bytearray([ListTypes.B5, 1, 0x43, 0, 1, 1])
+        device.process_message(self._response(capability))
+        body = bytearray([ListTypes.B0, 1, 0x43, 0, 0, 1, 4])
+        device.process_message(self._response(body, MessageType.set))
+        old = bytearray([ListTypes.B1, 2, 0x18, 0, 0, 1, 0, 0x42, 0, 0, 1, 2])
+        device.process_message(self._response(old))
+        assert device.get_attribute(DeviceAttributes.breeze_mode) == "breezeless"
+        assert device.get_attribute(DeviceAttributes.breezeless) is True
+        assert device.get_attribute(DeviceAttributes.indirect_wind) is False
+
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.indirect_wind, False)
+            send.assert_not_called()
+            device.set_attribute(DeviceAttributes.breezeless, False)
+            assert bytes([0x43, 0, 1, 1]) in send.call_args.args[0]._body
+            device.set_attribute(DeviceAttributes.indirect_wind, True)
+            assert bytes([0x43, 0, 1, 2]) in send.call_args.args[0]._body
+            with pytest.raises(ValueError, match="Unknown breeze mode"):
+                device.set_attribute(DeviceAttributes.breeze_mode, "invalid")
+        assert device.get_attribute(DeviceAttributes.breeze_mode) == "breezeless"
+
+        disabled = bytearray([ListTypes.B5, 1, 0x43, 0, 1, 0])
+        status = device.process_message(self._response(disabled))
+        assert status[DeviceAttributes.breeze_mode] is None
+
+    @pytest.mark.parametrize("value", [[], [5], [3, 4]])
+    def test_combined_breeze_ignores_invalid_status(self, value: list[int]) -> None:
+        """Absent and invalid TLVs must not reset the last confirmed mode."""
+        device = self.device
+        capability = bytearray([ListTypes.B5, 1, 0x43, 0, 1, 1])
+        device.process_message(self._response(capability))
+        body = bytearray([ListTypes.B1, 1, 0x43, 0, 0, 1, 3])
+        device.process_message(self._response(body))
+        malformed = bytearray([ListTypes.B1, 1, 0x43, 0, 0, len(value), *value])
+        device.process_message(self._response(malformed))
+        assert device.get_attribute(DeviceAttributes.breeze_mode) == "breeze_mild"
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_air_magic_uses_legacy_anion_control(self, enabled: bool) -> None:
+        """Air Magic round-trips through C0 and survives an unrelated write."""
+        device = self._make_device("00000Q18", 8)
+        capability = bytearray([ListTypes.B5, 1, 0x1E, 2, 1, 1])
+        device.process_message(self._response(capability))
+        assert device.capabilities["anion"] is True
+        assert device.get_attribute(DeviceAttributes.anion) is False
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.anion, enabled)
+            sent = send.call_args.args[0]
+            assert isinstance(sent, StateSet)
+            assert bool(sent._body[8] & 0x20) is enabled
+
+            # Public C0 capture from midea_ac_lan issue 728.
+            body = bytearray.fromhex(
+                "c00146667f7f00000020005d6e0a000500000000000000045802000088f0",
+            )
+            body[9] = 0x20 if enabled else 0
+            status = device.process_message(self._response(body))
+            assert status[DeviceAttributes.anion] is enabled
+            device.set_target_temperature(23.0, None)
+            assert bool(send.call_args.args[0]._body[8] & 0x20) is enabled
+
     def test_customize_accepts_bcd_energy_binary_power_format(self) -> None:
         """Test customize can select BCD energy with binary realtime power."""
         device = MideaACDevice(

@@ -222,6 +222,7 @@ class ACModelCapabilities:
     uses_bb_protocol: bool = False
     has_bb_fresh_air: bool = False
     has_bb_wired_follow_me: bool = False
+    has_bb_airflow: bool = False
 
 
 DEFAULT_AC_MODEL_CAPABILITIES = ACModelCapabilities()
@@ -229,6 +230,10 @@ DEFAULT_AC_MODEL_CAPABILITIES = ACModelCapabilities()
 # exact model/subtype pairs. Keep unrelated devices hidden from attributes and
 # commands whose bytes may have a different meaning on other firmware.
 AC_MODEL_CAPABILITIES = {
+    ("22396569", 1): ACModelCapabilities(
+        uses_bb_protocol=True,
+        has_bb_airflow=True,
+    ),
     ("23096633", 1): ACModelCapabilities(
         attributes=frozenset(
             {
@@ -1029,6 +1034,7 @@ class MideaACDevice(MideaDevice):
             power_analysis_method=self._power_analysis_method,
             new_protocol_temperature=self._uses_new_protocol_temperature,
             wired_follow_me=self._model_capabilities.has_bb_wired_follow_me,
+            bb_airflow=self._model_capabilities.has_bb_airflow,
         )
         self._fix_c0_temperature(message)
         _LOGGER.debug("[%s] Received: %s", self.device_id, message)
@@ -1119,6 +1125,18 @@ class MideaACDevice(MideaDevice):
                     self._model_capabilities.has_bb_wired_follow_me
                     and attr == DeviceAttributes.follow_me
                     and body_type != ListTypes.BB
+                ):
+                    continue
+                if (
+                    self._model_capabilities.has_bb_airflow
+                    and body_type != ListTypes.BB
+                    and attr
+                    in {
+                        DeviceAttributes.swing_vertical,
+                        DeviceAttributes.swing_horizontal,
+                        DeviceAttributes.wind_ud_angle,
+                        DeviceAttributes.wind_lr_angle,
+                    }
                 ):
                     continue
                 if is_stale_c0_temperature and attr in STALE_C0_TEMPERATURE_ATTRIBUTES:
@@ -1760,6 +1778,26 @@ class MideaACDevice(MideaDevice):
         message.dry = self._attributes[DeviceAttributes.dry]
         message.eco_mode = self._attributes[DeviceAttributes.eco_mode]
         message.sleep_mode = self._attributes[DeviceAttributes.sleep_mode]
+        if self._model_capabilities.has_bb_airflow:
+            message.bb_airflow = True
+            message.swing_vertical = self._attributes[DeviceAttributes.swing_vertical]
+            message.swing_horizontal = self._attributes[
+                DeviceAttributes.swing_horizontal
+            ]
+            message.wind_ud_angle = (
+                self.get_dict_key_by_value(
+                    "_wind_ud_angles",
+                    self._attributes[DeviceAttributes.wind_ud_angle],
+                )
+                or 0
+            )
+            message.wind_lr_angle = (
+                self.get_dict_key_by_value(
+                    "_wind_lr_angles",
+                    self._attributes[DeviceAttributes.wind_lr_angle],
+                )
+                or 0
+            )
         message.sn8_flag = self._bb_sn8_flag
         message.timer = self._bb_timer
         return message
@@ -2208,6 +2246,20 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.fresh_air_exhaust_mode,
             }:
                 message = self.make_subprotocol_fresh_air_set(attr, value)
+            elif self._model_capabilities.has_bb_airflow and attr in {
+                DeviceAttributes.wind_ud_angle,
+                DeviceAttributes.wind_lr_angle,
+            }:
+                angle = self.get_dict_key_by_value(f"_{attr}s", str(value))
+                if angle is None:
+                    return
+                message = self.make_subprotocol_message_set()
+                if attr == DeviceAttributes.wind_ud_angle:
+                    message.wind_ud_angle = angle
+                    message.swing_vertical = False
+                else:
+                    message.wind_lr_angle = angle
+                    message.swing_horizontal = False
             elif attr in [
                 DeviceAttributes.indirect_wind,
                 DeviceAttributes.wind_straight,
@@ -2330,7 +2382,7 @@ class MideaACDevice(MideaDevice):
         """Midea AC device set swing."""
         self.reject_toshiba_write()
         message: MessageSubProtocolSet | StateSet = self.make_message_uniq_set()
-        if isinstance(message, StateSet):
+        if isinstance(message, StateSet) or self._model_capabilities.has_bb_airflow:
             message.swing_vertical = swing_vertical
             message.swing_horizontal = swing_horizontal
         self.build_send(message)

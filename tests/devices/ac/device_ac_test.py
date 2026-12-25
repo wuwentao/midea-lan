@@ -2894,6 +2894,68 @@ class TestMideaACDevice:
             self.device.set_swing(True, False)
             mock_build_send.assert_called()
 
+    @pytest.mark.parametrize("data_type", [0x11, 0x20, 0xF1])
+    def test_central_airflow_status(self, data_type: int) -> None:
+        """Decode the model's BB swing and fixed directions."""
+        body = bytearray([0xBB, 0x50, 0, 0xFF, 0xFF, data_type]) + bytearray(74)
+        body[7] = 0x81
+        body[35] = 0x73
+        frame = self._response(body)
+        device = self._make_device("22396569", 1)
+        status = device.process_message(frame)
+        assert status["swing_vertical"] is True
+        assert status["swing_horizontal"] is False
+        assert status["wind_ud_angle"] == "up_mid"
+        assert status["wind_lr_angle"] == "right_mid"
+        assert "swing_vertical" not in self._make_device("22396569", 2).process_message(
+            frame,
+        )
+        assert "swing_vertical" not in device.process_message(
+            self._response(body[:36]),
+        )
+        assert "swing_vertical" not in device.process_message(
+            self._response(bytearray([0xC0]) + bytearray(25)),
+        )
+
+    def test_central_airflow_controls(self) -> None:
+        """Use BB SET for climate swing, individual switches and fixed angles."""
+        device = self._make_device("22396569", 1)
+        device._attributes[DeviceAttributes.wind_ud_angle] = "up"
+        device._attributes[DeviceAttributes.wind_lr_angle] = "right"
+        with patch.object(device, "build_send") as send:
+            for vertical, horizontal, mask, direction in (
+                (False, False, 0x00, 0x91),
+                (True, False, 0x03, 0x90),
+                (False, True, 0x0C, 0x01),
+                (True, True, 0x0F, 0x00),
+            ):
+                device.set_swing(vertical, horizontal)
+                frame = send.call_args.args[0].body
+                assert frame[5] == 0x20
+                assert frame[7] & 0x0F == mask
+                assert frame[35] == direction
+
+            device.set_attribute(DeviceAttributes.swing_horizontal, True)
+            frame = send.call_args.args[0].body
+            assert frame[7] & 0x0F == 0x0C
+            assert frame[35] == 0x01
+
+            device._attributes[DeviceAttributes.swing_vertical] = True
+            device._attributes[DeviceAttributes.swing_horizontal] = True
+            device.set_attribute(DeviceAttributes.wind_ud_angle, "middle")
+            frame = send.call_args.args[0].body
+            assert frame[7] & 0x0F == 0x0C
+            assert frame[35] == 0x05
+
+            device.set_attribute(DeviceAttributes.wind_lr_angle, "left_mid")
+            frame = send.call_args.args[0].body
+            assert frame[7] & 0x0F == 0x03
+            assert frame[35] == 0x30
+
+            send.reset_mock()
+            device.set_attribute(DeviceAttributes.wind_lr_angle, "auto")
+            send.assert_not_called()
+
     def test_self_clean_syncs_from_self_clean_active(self) -> None:
         """Test that self_clean attribute tracks self_clean_active status reports."""
         with patch("midealan.devices.ac.MessageACResponse") as mock_message_response:

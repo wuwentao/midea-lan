@@ -29,6 +29,23 @@ class TestDeviceSelector:
         assert isinstance(device, MideaACDevice)
         assert device.protocol_code == 16
 
+    def test_device_selector_mqxf_cloud_ce_identity(self) -> None:
+        """Select AC for MQXF devices reported as CE by the cloud."""
+        device = device_selector(
+            name="MQXF",
+            device_id=1,
+            device_type=DeviceType.CE,
+            ip_address="192.0.2.1",
+            port=6444,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V3,
+            model="24296693",
+            subtype=1,
+            customize="",
+        )
+        assert isinstance(device, MideaACDevice)
+
     def test_device_selector_low_type(self) -> None:
         """Test device_selector with a device type < 0xA0 (x-prefixed module)."""
         device = device_selector(

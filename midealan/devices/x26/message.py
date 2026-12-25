@@ -135,6 +135,15 @@ class MessageSet(Message26Base):
                 self.read_field("ANION_ENABLE"),
                 self.read_field("SMELLY_ENABLE"),
                 self.read_field("SMELLY_THRESHOLD"),
+                0xFF,
+                0xFF,
+                0xFF,
+                self.read_field("AUTO_DEHUMIDIFICATION"),
+                self.read_field("DEHUMIDITY_THRESHOLD"),
+                self.read_field("DEHUMIDITY_TIME"),
+                self.read_field("DEHUMIDITY_INTERVAL_TIME"),
+                self.read_field("DEHUMIDITY_DIRECTION"),
+                self.read_field("LED_ENABLE"),
             ],
         )
 
@@ -165,6 +174,19 @@ class Message26Body(MessageBody):
             self.current_radar = self.read_byte(body, 32)
         if self.read_byte(body, 33) != MAX_BYTE_VALUE:
             self.current_temperature = self.read_byte(body, 33)
+        self.main_light_brightness = self.fields["MAIN_LIGHT_BRIGHTNESS"]
+        self.night_light_brightness = self.fields["NIGHT_LIGHT_BRIGHTNESS"]
+        self.radar_induction_enable = self.fields["RADAR_INDUCTION_ENABLE"]
+        self.radar_induction_closing_time = self.fields["RADAR_INDUCTION_CLOSING_TIME"]
+        self.light_intensity_threshold = self.fields["LIGHT_INTENSITY_THRESHOLD"]
+        self.radar_sensitivity = self.fields["RADAR_SENSITIVITY"]
+        self.delay_enable = self.fields["DELAY_ENABLE"]
+        self.delay_time = self.fields["DELAY_TIME"]
+        self.soft_wind_enable = self.fields["SOFT_WIND_ENABLE"]
+        self.windless_enable = self.fields["WINDLESS_ENABLE"]
+        self.anion_enable = self.fields["ANION_ENABLE"]
+        self.smelly_enable = self.fields["SMELLY_ENABLE"]
+        self.smelly_threshold = self.fields["SMELLY_THRESHOLD"]
         self.mode = 0
         self.direction = 0xFD
         if heat_mode:
@@ -214,6 +236,12 @@ class Message26Body(MessageBody):
         fields["ANION_ENABLE"] = self.read_byte(body, 44)
         fields["SMELLY_ENABLE"] = self.read_byte(body, 45)
         fields["SMELLY_THRESHOLD"] = self.read_byte(body, 46)
+        fields["AUTO_DEHUMIDIFICATION"] = self.read_byte(body, 47)
+        fields["DEHUMIDITY_THRESHOLD"] = self.read_byte(body, 48)
+        fields["DEHUMIDITY_TIME"] = self.read_byte(body, 49)
+        fields["DEHUMIDITY_INTERVAL_TIME"] = self.read_byte(body, 50)
+        fields["DEHUMIDITY_DIRECTION"] = self.read_byte(body, 51)
+        fields["LED_ENABLE"] = self.read_byte(body, 52)
 
         return fields
 

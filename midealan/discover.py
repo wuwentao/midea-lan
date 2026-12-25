@@ -16,6 +16,13 @@ from defusedxml import ElementTree
 
 from .const import DeviceType, ProtocolVersion
 from .exceptions import ElementMissing, MideaLanError
+from .legacy import (
+    LEGACY_HEADER_LENGTH,
+    LEGACY_RESULT_LENGTH,
+    LEGACY_RESULT_OK,
+    build_login,
+    frame_result,
+)
 from .security import LocalSecurity
 
 _LOGGER = logging.getLogger(__name__)
@@ -527,7 +534,7 @@ def _parse_discover_response(
             m["apc_sn"],
             str(hex(int(m["apc_type"])))[2:],
         )
-        response = get_device_info(ip, int(port))
+        response = get_device_info(ip, int(port), sn)
         device_id = get_id_from_response(response)
         if len(sn) == SERIAL_TYPE1_LENGTH:
             model = sn[9:17]
@@ -730,8 +737,34 @@ def bytes2port(value_bytes: bytes | bytearray | None) -> int:
     return i
 
 
-def get_device_info(device_ip: str, device_port: int) -> bytearray:
-    """Get device info."""
+def get_device_info(
+    device_ip: str,
+    device_port: int,
+    sn: str | None = None,
+) -> bytearray:
+    """Get device info.
+
+    Send DEVICE_INFO_MSG first. If the module reads it and rejects the login
+    in it, log in with the serial number, as an SK-101 module needs.
+    """
+    response = _request_device_info(device_ip, device_port, bytes(DEVICE_INFO_MSG))
+    if sn and _module_rejected_login(response):
+        response = _request_device_info(device_ip, device_port, build_login(sn))
+    return response
+
+
+def _module_rejected_login(response: bytearray) -> bool:
+    return (
+        len(response) >= LEGACY_HEADER_LENGTH + LEGACY_RESULT_LENGTH
+        and frame_result(bytes(response)) != LEGACY_RESULT_OK
+    )
+
+
+def _request_device_info(
+    device_ip: str,
+    device_port: int,
+    request: bytes,
+) -> bytearray:
     response = bytearray(0)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -742,9 +775,9 @@ def get_device_info(device_ip: str, device_port: int) -> bytearray:
                 "Sending to %s:%s %s",
                 device_ip,
                 device_port,
-                DEVICE_INFO_MSG.hex(),
+                request.hex(),
             )
-            sock.sendall(DEVICE_INFO_MSG)
+            sock.sendall(request)
             response = bytearray(sock.recv(512))
     except TimeoutError:
         _LOGGER.warning(

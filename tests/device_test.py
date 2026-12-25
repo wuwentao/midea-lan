@@ -5,6 +5,8 @@ import contextlib
 import logging
 import re
 import threading
+import time
+from collections.abc import Iterator
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -25,6 +27,7 @@ from midealan.device import (
     NoSupportedProtocol,
 )
 from midealan.exceptions import MessageWrongFormat, SocketException
+from midealan.legacy import LEGACY_QUERY_TIMEOUT
 from midealan.message import (
     MessageQueryAppliance,
     MessageRequest,
@@ -42,6 +45,9 @@ from midealan.tls import (
     CertBundle,
     MSDatagram,
 )
+from tests.legacy_test import _LOGIN, _login_reply
+from tests.legacy_test import _SESSION as _LEGACY_SESSION
+from tests.legacy_test import _reply as _legacy_reply
 from tests.tls_test import _DEVICE_ID, _make_bundle, _SimulatedDevice
 
 # A valid 72-byte V3 (8370) type-0x1 handshake reply. Its 64 bytes at [8:72]
@@ -4499,3 +4505,263 @@ class TestMideaDeviceTLS:
         self._install_codec(device, bundle)
         device.close_socket()
         assert device._tls_codec is None
+
+
+class TestMideaDeviceLegacy:
+    """SK-101 (V1) login, send, and receive."""
+
+    device: MideaDevice
+
+    @pytest.fixture(autouse=True)
+    def _setup_device(self) -> Iterator[None]:
+        """Midea V1 (SK-101) device setup."""
+        self.device = MideaDevice(
+            name="Legacy",
+            device_id=1,
+            device_type=DeviceType.AC,
+            ip_address="192.168.1.100",
+            port=20088,
+            token="",
+            key="",
+            device_protocol=ProtocolVersion.V1,
+            model="DLFF2BV0",
+            subtype=0,
+            attributes={},
+            serial_number="K00DLFF2BV01500000000000",
+        )
+        # The login reply repeats the proof, so the login must be known.
+        with patch("midealan.device.build_login", return_value=_LOGIN):
+            yield
+
+    def _install_login_streams(self, reply: bytes) -> tuple[MagicMock, MagicMock]:
+        reader = MagicMock()
+        reader.readexactly = AsyncMock(side_effect=[reply[:40], reply[40:]])
+        writer = MagicMock()
+        self.device._reader = reader
+        self.device._writer = writer
+        return reader, writer
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy(self) -> None:
+        """A successful login stores the session."""
+        _, writer = self._install_login_streams(_login_reply())
+        await self.device.authenticate_legacy()
+        assert self.device._legacy_session == _LEGACY_SESSION
+        # The module needs 9.6 s to report that the appliance did not answer.
+        assert self.device._query_timeout == LEGACY_QUERY_TIMEOUT
+        writer.write.assert_called_once_with(_LOGIN)
+        self.device.close_socket()
+        assert self.device._legacy_session is None
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_fallback(self) -> None:
+        """A whole login reply that rejects the login keeps the plain V1 transport."""
+        self._install_login_streams(_login_reply(11))
+        await self.device.authenticate_legacy()
+        assert self.device._legacy_session is None
+        with patch.object(self.device, "send_message") as send:
+            self.device.build_send(MessageQueryAppliance(DeviceType.AC))
+        # The plain V1 frame: little-endian 5a5a0111 envelope.
+        assert send.call_args.args[0][:4] == b"\x5a\x5a\x01\x11"
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_rejects_malformed_rejection(self) -> None:
+        """A malformed rejection cannot fall back on the partially read stream."""
+        reply = bytearray(_login_reply(11))
+        reply[:2] = b"\xaa\xaa"
+        self._install_login_streams(bytes(reply))
+        with pytest.raises(AuthException):
+            await self.device.authenticate_legacy()
+        assert self.device._legacy_session is None
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_rejects_incomplete_success(self) -> None:
+        """A successful result without session fields cannot fall back to plain V1."""
+        self._install_login_streams(_legacy_reply(0x8004, 0, signature=_LOGIN[-16:]))
+        with pytest.raises(AuthException):
+            await self.device.authenticate_legacy()
+        assert self.device._legacy_session is None
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_resets_query_timeout_on_fallback(self) -> None:
+        """Plain fallback restores the normal V1 query timeout."""
+        self.device._query_timeout = LEGACY_QUERY_TIMEOUT
+        self._install_login_streams(_login_reply(11))
+        await self.device.authenticate_legacy()
+        assert self.device._query_timeout == QUERY_TIMEOUT
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "read_result",
+        [
+            TimeoutError,
+            asyncio.IncompleteReadError(b"", 40),
+            # A header that declares less than a header: readexactly(-40).
+            [bytes(40), ValueError],
+            # A reply to another login request.
+            [
+                _legacy_reply(0x8004, 0, bytes(30))[:40],
+                _legacy_reply(0x8004, 0, bytes(30))[40:],
+            ],
+        ],
+        ids=["timeout", "closed", "short length", "wrong proof"],
+    )
+    async def test_authenticate_legacy_fails(self, read_result: object) -> None:
+        """A login that can leave bytes in the stream raises AuthException."""
+        reader, _ = self._install_login_streams(b"")
+        reader.readexactly = AsyncMock(side_effect=read_result)
+        with pytest.raises(AuthException):
+            await self.device.authenticate_legacy()
+        assert self.device._legacy_session is None
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_no_socket_or_serial(self) -> None:
+        """No socket raises SocketException; no serial keeps plain V1."""
+        with pytest.raises(SocketException):
+            await self.device.authenticate_legacy()
+        _, writer = self._install_login_streams(b"")
+        self.device._serial_number = None
+        await self.device.authenticate_legacy()
+        assert self.device._legacy_session is None
+        writer.write.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_stale_stream(self) -> None:
+        """A login reply for a closed stream does not install the session."""
+        reader, _ = self._install_login_streams(b"")
+        reply = _login_reply()
+
+        async def read_and_detach(size: int) -> bytes:
+            if size == 40:
+                return reply[:40]
+            self.device._writer = MagicMock()
+            return reply[40:]
+
+        reader.readexactly = AsyncMock(side_effect=read_and_detach)
+        with pytest.raises(SocketException):
+            await self.device.authenticate_legacy()
+        assert self.device._legacy_session is None
+
+    @pytest.mark.asyncio
+    async def test_connect_logs_in(self) -> None:
+        """connect() runs the legacy login for a V1 device."""
+        reader, writer = MagicMock(), MagicMock()
+        with (
+            patch(
+                "asyncio.open_connection",
+                AsyncMock(return_value=(reader, writer)),
+            ),
+            patch.object(
+                self.device,
+                "authenticate_legacy",
+                new_callable=AsyncMock,
+            ) as login,
+        ):
+            assert await self.device.connect() is True
+        login.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_build_send_wraps_frame(self) -> None:
+        """With a session, build_send wraps the frame in a signed data frame."""
+        writer = MagicMock()
+        self.device._writer = writer
+        self.device._stream_loop = asyncio.get_running_loop()
+        self.device._legacy_session = _LEGACY_SESSION
+        on_sent = MagicMock()
+        self.device.build_send(MessageQueryAppliance(DeviceType.AC), on_sent=on_sent)
+        frame = writer.write.call_args.args[0]
+        assert frame[6:8] == b"\x00\x20"
+        assert frame[8:12] == _LEGACY_SESSION.session_id
+        on_sent.assert_called_once()
+        self.device.send_message_legacy(b"\xaa")
+        assert writer.write.call_count == 2
+
+    def test_send_legacy_off_loop_drops_stale_session(self) -> None:
+        """A send from another thread never reaches the stream of a new session."""
+        writer, loop = MagicMock(), MagicMock()
+        self.device._writer = writer
+        self.device._stream_loop = loop
+        self.device._legacy_session = _LEGACY_SESSION
+        self.device.send_message_legacy(b"\xaa")
+        callback, expected_writer, build_frame, _ = (
+            loop.call_soon_threadsafe.call_args.args
+        )
+        assert expected_writer is writer
+        assert build_frame()[8:12] == _LEGACY_SESSION.session_id
+        # A reconnect installs a new stream before the loop runs the send.
+        self.device._writer = MagicMock()
+        callback(expected_writer, build_frame, None)
+        writer.write.assert_not_called()
+        self.device._writer.write.assert_not_called()
+
+    def test_send_legacy_without_session(self) -> None:
+        """A send after close_socket raises SocketException."""
+        with pytest.raises(SocketException):
+            self.device.send_message_legacy(b"\xaa")
+
+    def test_parse_legacy_message(self) -> None:
+        """Data replies reach process_message; other frames are ignored."""
+        self.device._legacy_session = _LEGACY_SESSION
+        self.device._appliance_query = False
+        status_frame = bytes.fromhex("aa22ac00000000000303c0")
+        network_frame = bytes.fromhex("aa1eac0000000000030d01")
+        replies = (
+            _legacy_reply(0x8020, 0, status_frame)
+            + _legacy_reply(0x8020, 0, network_frame)
+            + _legacy_reply(0x8020, 0, b"\xaa\x01")
+            + _legacy_reply(0x8020, 0)
+        )
+        with patch.object(
+            self.device,
+            "process_message",
+            return_value={"power": True},
+        ) as process:
+            assert self.device.parse_message(replies[:30]) == MessageResult.PADDING
+            assert self.device.parse_message(replies[30:]) == MessageResult.SUCCESS
+            # An empty reply only means that the appliance did not answer.
+            empty = _legacy_reply(0x8020, 0)
+            assert self.device.parse_message(empty) == MessageResult.TIMEOUT
+        process.assert_called_once_with(status_frame)
+        assert self.device._buffer == b""
+
+    def test_parse_legacy_message_rejects_signature(self) -> None:
+        """A data reply with a wrong signature is not dispatched."""
+        self.device._legacy_session = _LEGACY_SESSION
+        reply = _legacy_reply(0x8020, 0, b"\xaa\x22", bytes(16))
+        with (
+            patch.object(self.device, "process_message") as process,
+            pytest.raises(MessageWrongFormat, match="signature"),
+        ):
+            self.device.parse_message(reply)
+        process.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_probe_empty_reply_is_final(self) -> None:
+        """An empty V1 reply marks the probe unsupported without a retry."""
+        self.device._legacy_session = _LEGACY_SESSION
+        self.device._reader = MagicMock()
+        self.device._reader.read = AsyncMock(return_value=_legacy_reply(0x8020, 0))
+        cmd = MessageQueryAppliance(DeviceType.AC)
+        with patch.object(self.device, "build_send") as send:
+            assert await self.device._probe_query_reply(cmd, []) == (0, True)
+        send.assert_not_called()
+        assert "MessageQueryAppliance" in self.device._unsupported_protocol
+
+    def test_send_heartbeat_legacy(self) -> None:
+        """A V1 session gets a status query if no refresh ran for 60 s."""
+        self.device._legacy_session = _LEGACY_SESSION
+        with (
+            patch.object(self.device, "send_message") as send,
+            patch.object(self.device, "queue_refresh") as refresh,
+        ):
+            self.device._previous_refresh = time.time() - 30
+            self.device.send_heartbeat()
+            refresh.assert_not_called()
+            # A refresh interval above 60 s, or refresh off.
+            self.device._previous_refresh = time.time() - 60
+            self.device.send_heartbeat()
+            refresh.assert_called_once()
+            # The keepalive counts as a refresh.
+            self.device.send_heartbeat()
+            refresh.assert_called_once()
+        send.assert_not_called()

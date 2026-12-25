@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from midealan.discover import (
+    DEVICE_INFO_MSG,
     DISCOVERY_MIN_REPLY_LENGTH,
     SUPPORT_EXPERIMENTAL,
     SUPPORT_SUPPORTED,
@@ -490,7 +491,7 @@ class TestSupportVerdict:
             return_value=_build_id_response(),
         ) as mock_info:
             device_id, device = _parse_discover_response(sock, {})
-        mock_info.assert_called_once_with(DEVICE_IP, DEVICE_PORT)
+        mock_info.assert_called_once_with(DEVICE_IP, DEVICE_PORT, sn)
         assert device_id == 0x78563412
         assert device == {
             "device_id": 0x78563412,
@@ -800,19 +801,56 @@ def test_bytes2port(value_bytes: bytes | bytearray | None, expected: int) -> Non
     assert bytes2port(value_bytes) == expected
 
 
+def _device_info_reply(result: int) -> bytes:
+    return bytes(40) + result.to_bytes(4, "big") + bytes(16)
+
+
 class TestGetDeviceInfo:
     """get_device_info test case."""
 
-    def test_get_device_info(self) -> None:
-        """Test a successful device info exchange."""
+    @staticmethod
+    def _get_device_info(
+        sn: str | None,
+        replies: list[bytes],
+    ) -> tuple[bytearray, MagicMock]:
         sock = MagicMock()
-        sock.recv.return_value = b"\x12\x34"
+        sock.recv.side_effect = replies
         mock_socket = MagicMock()
         mock_socket.__enter__.return_value = sock
         with patch("midealan.discover.socket.socket", return_value=mock_socket):
-            assert get_device_info(DEVICE_IP, DEVICE_PORT) == bytearray(b"\x12\x34")
+            response = get_device_info(DEVICE_IP, DEVICE_PORT, sn)
+        return response, sock
+
+    @pytest.mark.parametrize("sn", [None, "SN"])
+    def test_get_device_info(self, sn: str | None) -> None:
+        """An ordinary V1 module gets only DEVICE_INFO_MSG, as before."""
+        reply = _device_info_reply(0)
+        response, sock = self._get_device_info(sn, [reply])
+        assert response == bytearray(reply)
         sock.connect.assert_called_once_with((DEVICE_IP, DEVICE_PORT))
-        sock.sendall.assert_called_once()
+        sock.sendall.assert_called_once_with(bytes(DEVICE_INFO_MSG))
+
+    def test_get_device_info_sk101(self) -> None:
+        """If the module rejects DEVICE_INFO_MSG, the serial number login follows."""
+        rejected, accepted = _device_info_reply(11), _device_info_reply(0)
+        response, sock = self._get_device_info("SN", [rejected, accepted])
+        assert response == bytearray(accepted)
+        first, second = (call.args[0] for call in sock.sendall.call_args_list)
+        assert first == bytes(DEVICE_INFO_MSG)
+        # The login frame (type 0x0004) carries the MD5 proof of the serial.
+        assert second[6:8] == b"\x00\x04"
+        assert second != first
+
+    @pytest.mark.parametrize(
+        ("sn", "reply"),
+        [(None, _device_info_reply(11)), ("SN", b"\x12\x34")],
+        ids=["no serial number", "no result code"],
+    )
+    def test_get_device_info_no_fallback(self, sn: str | None, reply: bytes) -> None:
+        """Without a serial number or a result code, nothing more is sent."""
+        response, sock = self._get_device_info(sn, [reply])
+        assert response == bytearray(reply)
+        sock.sendall.assert_called_once_with(bytes(DEVICE_INFO_MSG))
 
     @pytest.mark.parametrize("exception", [TimeoutError, OSError])
     def test_get_device_info_errors(self, exception: type[Exception]) -> None:
@@ -822,7 +860,7 @@ class TestGetDeviceInfo:
         mock_socket = MagicMock()
         mock_socket.__enter__.return_value = sock
         with patch("midealan.discover.socket.socket", return_value=mock_socket):
-            assert get_device_info(DEVICE_IP, DEVICE_PORT) == bytearray(0)
+            assert get_device_info(DEVICE_IP, DEVICE_PORT, "SN") == bytearray(0)
 
 
 def _mock_ip(

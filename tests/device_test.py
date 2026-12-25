@@ -4577,7 +4577,7 @@ class TestMideaDeviceLegacy:
     @pytest.mark.asyncio
     async def test_authenticate_legacy_rejects_incomplete_success(self) -> None:
         """A successful result without session fields cannot fall back to plain V1."""
-        self._install_login_streams(_login_reply(0, request=_LOGIN)[:60])
+        self._install_login_streams(_legacy_reply(0x8004, 0, signature=_LOGIN[-16:]))
         with pytest.raises(AuthException):
             await self.device.authenticate_legacy()
         assert self.device._legacy_session is None

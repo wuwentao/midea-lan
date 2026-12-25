@@ -22,6 +22,9 @@ FAN_LIGHT_PAYLOAD_LENGTH = 6
 # different byte and append the fan state to the same report.
 LIGHT_POWER_BYTE = 8
 LIGHT_POWER_BYTE_FAN_LIGHT = 5
+# The 79010863 Lua confirms LEDPOWER shares byte 5 with the M0200008 layout,
+# although this model does not use the library's fan-light control profile.
+LIGHT_POWER_BYTE_79010863 = LIGHT_POWER_BYTE_FAN_LIGHT
 FAN_SPEED_BYTE = 6
 FAN_POWER_BYTE = 10
 #: Payload written to the fan power register (0x31).
@@ -74,6 +77,7 @@ class MessageSet(Message13Base):
         self,
         protocol_version: int,
         fan_light: bool = False,
+        fan_light_payload_length: int = FAN_LIGHT_PAYLOAD_LENGTH,
     ) -> None:
         """Initialize X13 message set."""
         super().__init__(
@@ -82,6 +86,7 @@ class MessageSet(Message13Base):
             body_type=ListTypes.X00,
         )
         self.fan_light = fan_light
+        self.fan_light_payload_length = fan_light_payload_length
         self.brightness: int | None = None
         self.color_temperature: int | None = None
         self.effect: int | None = None
@@ -124,14 +129,19 @@ class MessageSet(Message13Base):
             body_byte = self.fan_speed
         body = bytearray([body_byte, 0x00, 0x00, 0x00])
         if self.fan_light:
-            body += bytearray(FAN_LIGHT_PAYLOAD_LENGTH - len(body))
+            body += bytearray(self.fan_light_payload_length - len(body))
         return body
 
 
 class MessageMainLightBody(MessageBody):
     """X13 message main light body."""
 
-    def __init__(self, body: bytearray, fan_light: bool = False) -> None:
+    def __init__(
+        self,
+        body: bytearray,
+        fan_light: bool = False,
+        light_power_byte: int | None = None,
+    ) -> None:
         """Initialize X13 message main light body."""
         super().__init__(body)
         self.brightness = self.read_byte(body, 1)
@@ -141,7 +151,13 @@ class MessageMainLightBody(MessageBody):
             self.effect = 0
         elif self.effect > MAX_EFFECT:
             self.effect = 1
-        power_byte = LIGHT_POWER_BYTE_FAN_LIGHT if fan_light else LIGHT_POWER_BYTE
+        power_byte = (
+            light_power_byte
+            if light_power_byte is not None
+            else LIGHT_POWER_BYTE_FAN_LIGHT
+            if fan_light
+            else LIGHT_POWER_BYTE
+        )
         self.power = self.read_byte(body, power_byte) > 0
         # Fan-light models append the fan state to the report; other X13
         # lights do not report a fan at all. Guard each field independently:
@@ -167,11 +183,22 @@ class MessageMainLightResponseBody(MessageBody):
 class Message13Response(MessageResponse):
     """X13 message response."""
 
-    def __init__(self, message: bytes, fan_light: bool = False) -> None:
+    def __init__(
+        self,
+        message: bytes,
+        fan_light: bool = False,
+        light_power_byte: int | None = None,
+    ) -> None:
         """Initialize X13 message response."""
         super().__init__(bytearray(message))
         if self.body_type == ListTypes.A4:
-            self.set_body(MessageMainLightBody(super().body, fan_light))
+            self.set_body(
+                MessageMainLightBody(
+                    super().body,
+                    fan_light,
+                    light_power_byte,
+                ),
+            )
         elif self.message_type == MessageType.set and self.body_type > ListTypes.X80:
             self.set_body(MessageMainLightResponseBody(super().body))
         self.control_success: bool

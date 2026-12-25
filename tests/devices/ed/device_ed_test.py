@@ -1,5 +1,6 @@
 """Test ED Device."""
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -85,6 +86,7 @@ class TestMideaEDDevice:
         assert not self.device.attributes[DeviceAttributes.save_mode]
         assert not self.device.attributes[DeviceAttributes.heat]
         assert not self.device.attributes[DeviceAttributes.no_obsolete_water]
+        assert DeviceAttributes.water_output not in self.device.attributes
         assert self.device.attributes[DeviceAttributes.v_version] is None
         assert self.device.attributes[DeviceAttributes.cur_quantify] is None
         assert self.device.attributes[DeviceAttributes.quantify_21] is None
@@ -250,6 +252,175 @@ class TestMideaEDDevice:
             )
 
         assert self.device.attributes[DeviceAttributes.heat] is False
+
+    def test_set_attribute_water_output_uses_official_lua_command(self) -> None:
+        """Test the model-specific faucet output toggle uses the official Lua tag."""
+        device = MideaEDDevice(
+            name="Test Water Purifier",
+            device_id=2,
+            ip_address="192.168.1.101",
+            port=6444,
+            token=TEST_AUTH_VALUE,
+            key="BB",
+            device_protocol=ProtocolVersion.V3,
+            model="632009GC",
+            subtype=0,
+            customize="test_customize",
+        )
+        assert device.attributes[DeviceAttributes.water_output] is False
+        with patch.object(device, "build_send") as mock_build_send:
+            device.set_attribute(DeviceAttributes.water_output, True)
+            message = mock_build_send.call_args.args[0]
+            assert message.body == bytearray(
+                [0x15, 0x01, 0x01, 0x00, 0x02, 0x01, 0x00, 0x00],
+            )
+
+            device.set_attribute(DeviceAttributes.water_output, False)
+            message = mock_build_send.call_args.args[0]
+            assert message.body == bytearray(
+                [0x15, 0x01, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00],
+            )
+
+        assert mock_build_send.call_count == 2
+        assert device.attributes[DeviceAttributes.water_output] is False
+
+    @pytest.mark.parametrize(
+        ("model", "subtype"),
+        [("test_model", 0), ("632009GC", 1)],
+    )
+    def test_set_attribute_water_output_rejects_unsupported_identity(
+        self,
+        model: str,
+        subtype: int,
+    ) -> None:
+        """Never send the faucet output command to an unverified ED identity."""
+        device = MideaEDDevice(
+            name="Test Water Purifier",
+            device_id=2,
+            ip_address="192.168.1.101",
+            port=6444,
+            token=TEST_AUTH_VALUE,
+            key="BB",
+            device_protocol=ProtocolVersion.V3,
+            model=model,
+            subtype=subtype,
+            customize="test_customize",
+        )
+        assert DeviceAttributes.water_output not in device.attributes
+        with (
+            patch.object(device, "build_send") as mock_build_send,
+            pytest.raises(ValueError, match="only supported for model"),
+        ):
+            device.set_attribute(DeviceAttributes.water_output, True)
+        mock_build_send.assert_not_called()
+
+    def test_set_attribute_water_output_requires_bool(self) -> None:
+        """Reject non-boolean values for the faucet output toggle."""
+        device = MideaEDDevice(
+            name="Test Water Purifier",
+            device_id=2,
+            ip_address="192.168.1.101",
+            port=6444,
+            token=TEST_AUTH_VALUE,
+            key="BB",
+            device_protocol=ProtocolVersion.V3,
+            model="632009GC",
+            subtype=0,
+            customize="test_customize",
+        )
+        with (
+            patch.object(device, "build_send") as mock_build_send,
+            pytest.raises(ValueWrongType, match="Expected bool"),
+        ):
+            device.set_attribute(DeviceAttributes.water_output, "on")
+        mock_build_send.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "exception_type",
+        [SocketException, TimeoutError, ConnectionResetError, OSError],
+    )
+    def test_set_attribute_water_output_send_failure_preserves_reported_state(
+        self,
+        exception_type: type[Exception],
+    ) -> None:
+        """A failed request must not replace the last reported faucet state."""
+        device = MideaEDDevice(
+            name="Test Water Purifier",
+            device_id=2,
+            ip_address="192.168.1.101",
+            port=6444,
+            token=TEST_AUTH_VALUE,
+            key="BB",
+            device_protocol=ProtocolVersion.V3,
+            model="632009GC",
+            subtype=0,
+            customize="test_customize",
+        )
+        device._attributes[DeviceAttributes.water_output] = True
+
+        with (
+            patch.object(
+                device,
+                "build_send",
+                side_effect=exception_type,
+            ) as mock_build_send,
+            pytest.raises(exception_type),
+        ):
+            device.set_attribute(DeviceAttributes.water_output, False)
+
+        mock_build_send.assert_called_once()
+        assert device.attributes[DeviceAttributes.water_output] is True
+
+    @pytest.mark.parametrize("out_water", [False, True])
+    def test_process_message_water_output_follows_reported_state(
+        self,
+        out_water: bool,
+    ) -> None:
+        """Mirror the Lua out_water report into the model-specific switch state."""
+        device = MideaEDDevice(
+            name="Test Water Purifier",
+            device_id=2,
+            ip_address="192.168.1.101",
+            port=6444,
+            token=TEST_AUTH_VALUE,
+            key="BB",
+            device_protocol=ProtocolVersion.V3,
+            model="632009GC",
+            subtype=0,
+            customize="test_customize",
+        )
+        with patch(
+            "midealan.devices.ed.MessageEDResponse",
+            return_value=SimpleNamespace(out_water=out_water),
+        ):
+            status = device.process_message(b"")
+
+        assert status[DeviceAttributes.out_water.value] is out_water
+        assert status[DeviceAttributes.water_output.value] is out_water
+        assert device.attributes[DeviceAttributes.water_output] is out_water
+
+    def test_process_message_without_water_output_report_preserves_state(self) -> None:
+        """Do not synthesize a water-output state without a matching status field."""
+        device = MideaEDDevice(
+            name="Test Water Purifier",
+            device_id=2,
+            ip_address="192.168.1.101",
+            port=6444,
+            token=TEST_AUTH_VALUE,
+            key="BB",
+            device_protocol=ProtocolVersion.V3,
+            model="632009GC",
+            subtype=0,
+            customize="test_customize",
+        )
+        with patch(
+            "midealan.devices.ed.MessageEDResponse",
+            return_value=SimpleNamespace(),
+        ):
+            status = device.process_message(b"")
+
+        assert DeviceAttributes.water_output.value not in status
+        assert device.attributes[DeviceAttributes.water_output] is False
 
     def test_cur_quantify_without_report_does_not_send(self) -> None:
         """Do not infer faucet gear capability from initialized attributes."""

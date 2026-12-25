@@ -1,6 +1,6 @@
 [MAIN]
 
-# Minimum supported Python version (matches setup.py python_requires and CI floor).
+# Minimum supported Python version (matches pyproject.toml and CI floor).
 py-version=3.12
 
 # Use multiple processes to speed up Pylint. Specifying 0 will auto-detect the

@@ -1825,8 +1825,8 @@ class MideaACDevice(MideaDevice):
                 requested_swing = getattr(cmd, swing_attr)
                 requested_angle = getattr(cmd, angle_attr)
                 if requested_swing is not None or requested_angle is not None:
-                    if requested_swing is not None:
-                        swing = requested_swing
+                    # A fixed-direction request implicitly stops that axis.
+                    swing = bool(requested_swing)
                     if requested_angle is not None:
                         angle = requested_angle
                     angle = 0 if swing else angle
@@ -2330,10 +2330,8 @@ class MideaACDevice(MideaDevice):
                 message = self.make_subprotocol_message_set()
                 if attr == DeviceAttributes.wind_ud_angle:
                     message.wind_ud_angle = BB_AIRFLOW_DIRECTION_CODES[angle]
-                    message.swing_vertical = False
                 else:
                     message.wind_lr_angle = BB_AIRFLOW_DIRECTION_CODES[angle]
-                    message.swing_horizontal = False
             elif attr in [
                 DeviceAttributes.indirect_wind,
                 DeviceAttributes.wind_straight,

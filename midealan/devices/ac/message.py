@@ -1202,10 +1202,10 @@ class MessageSubProtocolSet(MessageSubProtocol):
         self.follow_me = False
         self.wired_follow_me = False
         self.bb_airflow = False
-        self.swing_vertical = False
-        self.swing_horizontal = False
-        self.wind_ud_angle = 0
-        self.wind_lr_angle = 0
+        self.swing_vertical: bool | None = None
+        self.swing_horizontal: bool | None = None
+        self.wind_ud_angle: int | None = None
+        self.wind_lr_angle: int | None = None
 
     @property
     def _subprotocol_body(self) -> bytearray:
@@ -1268,15 +1268,14 @@ class MessageSubProtocolSet(MessageSubProtocol):
             ],
         )
         if self.bb_airflow:
-            vertical = 0 if self.swing_vertical else self.wind_ud_angle
-            horizontal = 0 if self.swing_horizontal else self.wind_lr_angle
+            vertical = 0 if self.swing_vertical else (self.wind_ud_angle or 0)
+            horizontal = 0 if self.swing_horizontal else (self.wind_lr_angle or 0)
             if self.swing_vertical:
                 body[BB_AIRFLOW_SWING_INDEX] |= BB_AIRFLOW_VERTICAL_MASK
             if self.swing_horizontal:
                 body[BB_AIRFLOW_SWING_INDEX] |= BB_AIRFLOW_HORIZONTAL_MASK
             body[BB_AIRFLOW_DIRECTION_INDEX] = (
-                BB_AIRFLOW_DIRECTION_CODES[horizontal] << BB_AIRFLOW_HORIZONTAL_SHIFT
-                | BB_AIRFLOW_DIRECTION_CODES[vertical]
+                horizontal << BB_AIRFLOW_HORIZONTAL_SHIFT | vertical
             )
         return body
 
@@ -2822,12 +2821,10 @@ class SubProtocolBody(MessageBody):
         self.swing_vertical = bool(swing & BB_AIRFLOW_VERTICAL_STATUS_MASK)
         self.swing_horizontal = bool(swing & BB_AIRFLOW_HORIZONTAL_STATUS_MASK)
         direction = payload[BB_AIRFLOW_DIRECTION_INDEX]
-        self.wind_ud_angle = BB_AIRFLOW_DIRECTION_GRADES.get(
-            direction & BB_AIRFLOW_DIRECTION_NIBBLE_MASK,
-        )
-        self.wind_lr_angle = BB_AIRFLOW_DIRECTION_GRADES.get(
-            direction >> BB_AIRFLOW_HORIZONTAL_SHIFT,
-        )
+        self.bb_wind_ud_angle = direction & BB_AIRFLOW_DIRECTION_NIBBLE_MASK
+        self.bb_wind_lr_angle = direction >> BB_AIRFLOW_HORIZONTAL_SHIFT
+        self.wind_ud_angle = BB_AIRFLOW_DIRECTION_GRADES.get(self.bb_wind_ud_angle)
+        self.wind_lr_angle = BB_AIRFLOW_DIRECTION_GRADES.get(self.bb_wind_lr_angle)
 
 
 class MessageACResponse(MessageResponse):

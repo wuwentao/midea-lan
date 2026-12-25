@@ -9,6 +9,7 @@ import pytest
 
 from midealan.const import DeviceType, ProtocolVersion
 from midealan.crc8 import calculate
+from midealan.device import MideaDevice
 from midealan.devices.ac import (
     CAPABILITY_QUERY_RETRY_INTERVAL,
     DeviceAttributes,
@@ -2917,44 +2918,99 @@ class TestMideaACDevice:
             self._response(bytearray([0xC0]) + bytearray(25)),
         )
 
-    def test_central_airflow_controls(self) -> None:
-        """Use BB SET for climate swing, individual switches and fixed angles."""
+    @pytest.mark.parametrize(
+        ("vertical", "horizontal", "mask", "direction"),
+        [
+            (False, False, 0x00, 0x91),
+            (True, False, 0x03, 0x90),
+            (False, True, 0x0C, 0x01),
+            (True, True, 0x0F, 0x00),
+        ],
+    )
+    def test_central_airflow_swing(
+        self,
+        vertical: bool,
+        horizontal: bool,
+        mask: int,
+        direction: int,
+    ) -> None:
+        """Use BB SET for each climate swing setting."""
         device = self._make_device("22396569", 1)
-        device._attributes[DeviceAttributes.wind_ud_angle] = "up"
-        device._attributes[DeviceAttributes.wind_lr_angle] = "right"
-        with patch.object(device, "build_send") as send:
-            for vertical, horizontal, mask, direction in (
-                (False, False, 0x00, 0x91),
-                (True, False, 0x03, 0x90),
-                (False, True, 0x0C, 0x01),
-                (True, True, 0x0F, 0x00),
-            ):
-                device.set_swing(vertical, horizontal)
-                frame = send.call_args.args[0].body
-                assert frame[5] == 0x20
-                assert frame[7] & 0x0F == mask
-                assert frame[35] == direction
-
-            device.set_attribute(DeviceAttributes.swing_horizontal, True)
+        body = bytearray([0xBB, 0x50, 0, 0xFF, 0xFF, 0x11]) + bytearray(74)
+        body[35] = 0x91
+        device.process_message(self._response(body))
+        with patch.object(MideaDevice, "build_send") as send:
+            device.set_swing(vertical, horizontal)
             frame = send.call_args.args[0].body
-            assert frame[7] & 0x0F == 0x0C
-            assert frame[35] == 0x01
+            assert frame[5] == 0x20
+            assert frame[7] & 0x0F == mask
+            assert frame[35] == direction
 
-            device._attributes[DeviceAttributes.swing_vertical] = True
-            device._attributes[DeviceAttributes.swing_horizontal] = True
+    def test_central_airflow_follow_up_writes(self) -> None:
+        """Carry unconfirmed axes across angle, swing and temperature writes."""
+        device = self._make_device("22396569", 1)
+        with patch.object(MideaDevice, "build_send") as send:
+            device.set_attribute(DeviceAttributes.swing_vertical, True)
+            device.set_attribute(DeviceAttributes.swing_horizontal, True)
+            assert send.call_args.args[0].body[7] & 0x0F == 0x0F
+            assert device.get_attribute(DeviceAttributes.swing_vertical) is False
+
             device.set_attribute(DeviceAttributes.wind_ud_angle, "middle")
             frame = send.call_args.args[0].body
             assert frame[7] & 0x0F == 0x0C
             assert frame[35] == 0x05
 
             device.set_attribute(DeviceAttributes.wind_lr_angle, "left_mid")
+            device.set_target_temperature(22.5, None)
             frame = send.call_args.args[0].body
-            assert frame[7] & 0x0F == 0x03
-            assert frame[35] == 0x30
+            assert frame[7] & 0x0F == 0x00
+            assert frame[35] == 0x35
 
             send.reset_mock()
             device.set_attribute(DeviceAttributes.wind_lr_angle, "auto")
             send.assert_not_called()
+
+    def test_central_airflow_confirmation_timeout_and_failure(self) -> None:
+        """Retire confirmed or expired writes and keep intent when sending fails."""
+        device = self._make_device("22396569", 1)
+        body = bytearray([0xBB, 0x50, 0, 0xFF, 0xFF, 0x11]) + bytearray(74)
+        vertical = DeviceAttributes.swing_vertical
+        horizontal = DeviceAttributes.swing_horizontal
+        with (
+            patch.object(MideaDevice, "build_send") as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100) as clock,
+        ):
+            device.set_swing(True, True)
+            device.process_message(self._response(body))
+            assert set(device._pending_bb_airflow) == {vertical, horizontal}
+            body[7] = 0x03
+            device.process_message(self._response(body))
+            assert set(device._pending_bb_airflow) == {horizontal}
+
+            send.side_effect = ConnectionResetError
+            with pytest.raises(ConnectionResetError):
+                device.set_attribute(horizontal, False)
+            send.side_effect = None
+            device.set_target_temperature(22.5, None)
+            assert send.call_args.args[0].body[7] & 0x0F == 0x0F
+
+            clock.return_value = 110
+            device.set_target_temperature(22.5, None)
+            assert send.call_args.args[0].body[7] & 0x0F == 0x03
+            device.process_message(self._response(body))
+            assert not device._pending_bb_airflow
+
+    def test_central_airflow_preserves_unlisted_grade(self) -> None:
+        """Preserve the reported nibble through an unrelated full-state write."""
+        device = self._make_device("22396569", 1)
+        body = bytearray([0xBB, 0x50, 0, 0xFF, 0xFF, 0x11]) + bytearray(74)
+        body[35] = 0x68
+        device.process_message(self._response(body))
+        assert device.get_attribute(DeviceAttributes.wind_lr_angle) is None
+        assert device.get_attribute(DeviceAttributes.wind_ud_angle) is None
+        with patch.object(MideaDevice, "build_send") as send:
+            device.set_target_temperature(22.5, None)
+            assert send.call_args.args[0].body[35] == 0x68
 
     def test_self_clean_syncs_from_self_clean_active(self) -> None:
         """Test that self_clean attribute tracks self_clean_active status reports."""

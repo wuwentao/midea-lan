@@ -7,10 +7,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from threading import RLock
-from typing import Any, ClassVar, Unpack, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Unpack, cast
 
 from midealan.const import MAX_BYTE_VALUE, DeviceType
-from midealan.device import MideaDevice, MideaDeviceInitKwargs
+from midealan.device import MideaDevice, MideaDeviceInitKwargs, _running_loop
+from midealan.exceptions import MideaLanError
 from midealan.message import (
     ListTypes,
     MessageRequest,
@@ -53,6 +54,9 @@ from .message import (
     decode_toshiba_ac_status,
     format_property_tags,
 )
+
+if TYPE_CHECKING:
+    from asyncio import StreamWriter
 
 _LOGGER = logging.getLogger(__name__)
 CAPABILITY_QUERY_RETRY_INTERVAL = 60.0
@@ -610,6 +614,7 @@ class MideaACDevice(MideaDevice):
             self._attributes[DeviceAttributes.follow_me] = None
         self._pending_wired_follow_me: tuple[bool, float] | None = None
         self._pending_bb_airflow: dict[DeviceAttributes, tuple[bool, int, float]] = {}
+        self._bb_airflow_writer: StreamWriter | None = None
         self._bb_airflow_raw_angles: dict[DeviceAttributes, int] = {}
         self._fresh_air_version: DeviceAttributes | None = None
         self._a5_power_seen = False
@@ -1816,9 +1821,54 @@ class MideaACDevice(MideaDevice):
             super().build_send(cmd, query, on_sent)
             return
 
+        with self._stream_state_lock:
+            writer = self._writer
+            loop = self._stream_loop
+        if writer is not None and loop is not None and _running_loop() is not loop:
+            loop.call_soon_threadsafe(
+                self._send_scheduled_bb_airflow,
+                writer,
+                cmd,
+                query,
+                on_sent,
+            )
+            return
+        self._send_bb_airflow(writer, cmd, query, on_sent)
+
+    def _send_scheduled_bb_airflow(
+        self,
+        writer: "StreamWriter",
+        cmd: MessageSubProtocolSet,
+        query: bool,
+        on_sent: Callable[[], None] | None,
+    ) -> None:
+        """Handle deferred LAN write failures on the device's stream loop."""
+        try:
+            self._send_bb_airflow(writer, cmd, query, on_sent)
+        except (MideaLanError, OSError, RuntimeError, ValueError):
+            _LOGGER.debug(
+                "[%s] Scheduled BB airflow send failed",
+                self.device_id,
+                exc_info=True,
+            )
+            self.close_socket()
+
+    def _send_bb_airflow(
+        self,
+        writer: "StreamWriter | None",
+        cmd: MessageSubProtocolSet,
+        query: bool,
+        on_sent: Callable[[], None] | None,
+    ) -> None:
         with self._pending_mode_state_lock:
+            if self._writer is not writer:
+                return
             now = time.monotonic()
-            pending = self._pending_bb_airflow.copy()
+            pending = (
+                self._pending_bb_airflow.copy()
+                if writer is not None and self._bb_airflow_writer is writer
+                else {}
+            )
             for swing_attr, angle_attr in BB_AIRFLOW_AXES:
                 swing, angle = self._bb_airflow_for_write(
                     swing_attr,
@@ -1841,11 +1891,12 @@ class MideaACDevice(MideaDevice):
                     )
                 setattr(cmd, swing_attr, swing)
                 setattr(cmd, angle_attr, angle)
-            # Keep the snapshot write-only until the module reports its state.
-            # Committing it after build_send also preserves the last intent on a
-            # synchronous send failure.
             super().build_send(cmd, query, on_sent)
-            self._pending_bb_airflow = pending
+            # A LAN write has completed on its stream loop. Cloud submissions
+            # have no synchronous delivery acknowledgment.
+            if writer is not None:
+                self._bb_airflow_writer = writer
+                self._pending_bb_airflow = pending
 
     def _bb_airflow_for_write(
         self,

@@ -3,7 +3,7 @@
 import logging
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -2955,6 +2955,7 @@ class TestMideaACDevice:
     def test_central_airflow_follow_up_writes(self) -> None:
         """Carry unconfirmed axes across angle, swing and temperature writes."""
         device = self._make_device("22396569", 1)
+        device._writer = Mock()
         with patch.object(MideaDevice, "build_send") as send:
             device.set_attribute(DeviceAttributes.swing_vertical, True)
             device.set_attribute(DeviceAttributes.swing_horizontal, True)
@@ -2979,6 +2980,7 @@ class TestMideaACDevice:
     def test_central_airflow_confirmation_timeout_and_failure(self) -> None:
         """Retire confirmed or expired writes and keep intent when sending fails."""
         device = self._make_device("22396569", 1)
+        device._writer = Mock()
         body = bytearray([0xBB, 0x50, 0, 0xFF, 0xFF, 0x11]) + bytearray(74)
         vertical = DeviceAttributes.swing_vertical
         horizontal = DeviceAttributes.swing_horizontal
@@ -3005,6 +3007,56 @@ class TestMideaACDevice:
             assert send.call_args.args[0].body[7] & 0x0F == 0x03
             device.process_message(self._response(body))
             assert not device._pending_bb_airflow
+
+    def test_central_airflow_stale_connection_drops_queued_write(self) -> None:
+        """A command queued on an old stream cannot affect a later stream."""
+        device = self._make_device("22396569", 1)
+        old_writer = Mock()
+        loop = Mock()
+        device._writer = old_writer
+        device._stream_loop = loop
+        with patch.object(MideaDevice, "build_send") as send:
+            device.set_swing(True, True)
+            callback, *args = loop.call_soon_threadsafe.call_args.args
+            send.assert_not_called()
+
+            device._writer = Mock()
+            device._stream_loop = None
+            callback(*args)
+            send.assert_not_called()
+            device.set_target_temperature(22.5, None)
+            assert send.call_args.args[0].body[7] & 0x0F == 0
+
+    def test_central_airflow_scheduled_write_failure(self) -> None:
+        """Close a failing stream and carry only writes it has sent."""
+        device = self._make_device("22396569", 1)
+        device._writer = Mock()
+        loop = Mock()
+        device._stream_loop = loop
+        with patch.object(MideaDevice, "build_send") as send:
+            device.set_swing(True, True)
+            callback, *args = loop.call_soon_threadsafe.call_args.args
+            with patch("midealan.devices.ac._running_loop", return_value=loop):
+                callback(*args)
+                assert send.call_args.args[0].body[7] & 0x0F == 0x0F
+                device.set_target_temperature(22.5, None)
+                assert send.call_args.args[0].body[7] & 0x0F == 0x0F
+
+            send.side_effect = ConnectionResetError
+            device.set_swing(False, False)
+            callback, *args = loop.call_soon_threadsafe.call_args.args
+            with patch.object(device, "close_socket") as close:
+                callback(*args)
+                close.assert_called_once()
+
+    def test_central_airflow_cloud_does_not_reuse_queued_intent(self) -> None:
+        """A deferred cloud submission cannot change a later full-state write."""
+        device = self._make_device("22396569", 1)
+        with patch.object(MideaDevice, "build_send") as send:
+            device.set_swing(True, True)
+            assert send.call_args.args[0].body[7] & 0x0F == 0x0F
+            device.set_target_temperature(22.5, None)
+            assert send.call_args.args[0].body[7] & 0x0F == 0
 
     def test_central_airflow_preserves_unlisted_grade(self) -> None:
         """Preserve the reported nibble through an unrelated full-state write."""

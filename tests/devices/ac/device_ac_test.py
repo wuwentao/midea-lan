@@ -1,14 +1,16 @@
 """Test AC Device."""
 
 import logging
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from midealan.const import DeviceType, ProtocolVersion
 from midealan.crc8 import calculate
+from midealan.device import MideaDevice
 from midealan.devices.ac import (
     CAPABILITY_QUERY_RETRY_INTERVAL,
     DeviceAttributes,
@@ -2893,6 +2895,251 @@ class TestMideaACDevice:
         with patch.object(self.device, "send_message_v2") as mock_build_send:
             self.device.set_swing(True, False)
             mock_build_send.assert_called()
+
+    @pytest.mark.parametrize("model", ["22396559", "22396563", "22396569"])
+    @pytest.mark.parametrize("data_type", [0x11, 0x20, 0xF1])
+    def test_central_airflow_status(self, model: str, data_type: int) -> None:
+        """Decode the model's BB swing and fixed directions."""
+        body = bytearray([0xBB, 0x50, 0, 0xFF, 0xFF, data_type]) + bytearray(74)
+        body[7] = 0x81
+        body[35] = 0x73
+        frame = self._response(body)
+        device = self._make_device(model, 1)
+        assert any(
+            isinstance(query, SubProtocolQuery11) for query in device.build_query()
+        )
+        status = device.process_message(frame)
+        assert status["swing_vertical"] is True
+        assert status["swing_horizontal"] is False
+        assert status["wind_ud_angle"] == "up_mid"
+        assert status["wind_lr_angle"] == "right_mid"
+        assert "swing_vertical" not in self._make_device(model, 2).process_message(
+            frame,
+        )
+        assert "swing_vertical" not in device.process_message(
+            self._response(body[:36]),
+        )
+        assert "swing_vertical" not in device.process_message(
+            self._response(bytearray([0xC0]) + bytearray(25)),
+        )
+
+    @pytest.mark.parametrize("model", ["22396559", "22396563", "22396569"])
+    @pytest.mark.parametrize(
+        ("vertical", "horizontal", "mask", "direction"),
+        [
+            (False, False, 0x00, 0x91),
+            (True, False, 0x03, 0x90),
+            (False, True, 0x0C, 0x01),
+            (True, True, 0x0F, 0x00),
+        ],
+    )
+    def test_central_airflow_swing(
+        self,
+        model: str,
+        vertical: bool,
+        horizontal: bool,
+        mask: int,
+        direction: int,
+    ) -> None:
+        """Use BB SET for each climate swing setting."""
+        device = self._make_device(model, 1)
+        body = bytearray([0xBB, 0x50, 0, 0xFF, 0xFF, 0x11]) + bytearray(74)
+        body[35] = 0x91
+        device.process_message(self._response(body))
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as send:
+            device.set_swing(vertical, horizontal)
+            frame = send.call_args.args[0].body
+            assert frame[5] == 0x20
+            assert frame[7] & 0x0F == mask
+            assert frame[35] == direction
+
+    def test_central_airflow_follow_up_writes(self) -> None:
+        """Carry unconfirmed axes across angle, swing and temperature writes."""
+        device = self._make_device("22396569", 1)
+        device._writer = Mock()
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as send:
+            device.set_attribute(DeviceAttributes.swing_vertical, True)
+            device.set_attribute(DeviceAttributes.swing_horizontal, True)
+            assert send.call_args.args[0].body[7] & 0x0F == 0x0F
+            assert device.get_attribute(DeviceAttributes.swing_vertical) is False
+
+            device.set_attribute(DeviceAttributes.wind_ud_angle, "middle")
+            frame = send.call_args.args[0].body
+            assert frame[7] & 0x0F == 0x0C
+            assert frame[35] == 0x05
+
+            device.set_attribute(DeviceAttributes.wind_lr_angle, "left_mid")
+            device.set_target_temperature(22.5, None)
+            frame = send.call_args.args[0].body
+            assert frame[7] & 0x0F == 0x00
+            assert frame[35] == 0x35
+
+            send.reset_mock()
+            device.set_attribute(DeviceAttributes.wind_lr_angle, "auto")
+            send.assert_not_called()
+
+    def test_central_airflow_confirmation_timeout_and_failure(self) -> None:
+        """Retire confirmed or expired writes and keep intent when sending fails."""
+        device = self._make_device("22396569", 1)
+        device._writer = Mock()
+        body = bytearray([0xBB, 0x50, 0, 0xFF, 0xFF, 0x11]) + bytearray(74)
+        vertical = DeviceAttributes.swing_vertical
+        horizontal = DeviceAttributes.swing_horizontal
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100) as clock,
+        ):
+            device.set_swing(True, True)
+            device.process_message(self._response(body))
+            assert set(device._pending_bb_airflow) == {vertical, horizontal}
+            body[7] = 0x03
+            device.process_message(self._response(body))
+            assert set(device._pending_bb_airflow) == {horizontal}
+
+            send.side_effect = ConnectionResetError
+            with pytest.raises(ConnectionResetError):
+                device.set_attribute(horizontal, False)
+            send.side_effect = self._confirm_central_airflow_send
+            device.set_target_temperature(22.5, None)
+            assert send.call_args.args[0].body[7] & 0x0F == 0x0F
+
+            clock.return_value = 110
+            device.set_target_temperature(22.5, None)
+            assert send.call_args.args[0].body[7] & 0x0F == 0x03
+            device.process_message(self._response(body))
+            assert not device._pending_bb_airflow
+
+    def test_central_airflow_stale_connection_drops_queued_write(self) -> None:
+        """A command queued on an old stream cannot affect a later stream."""
+        device = self._make_device("22396569", 1)
+        old_writer = Mock()
+        loop = Mock()
+        device._writer = old_writer
+        device._stream_loop = loop
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as send:
+            device.set_swing(True, True)
+            callback, *args = loop.call_soon_threadsafe.call_args.args
+            send.assert_not_called()
+
+            device._writer = Mock()
+            device._stream_loop = None
+            callback(*args)
+            send.assert_not_called()
+            device.set_target_temperature(22.5, None)
+            assert send.call_args.args[0].body[7] & 0x0F == 0
+
+    def test_central_airflow_scheduled_write_failure(self) -> None:
+        """Close a failing stream and carry only writes it has sent."""
+        device = self._make_device("22396569", 1)
+        device._writer = Mock()
+        loop = Mock()
+        device._stream_loop = loop
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as send:
+            device.set_swing(True, True)
+            callback, *args = loop.call_soon_threadsafe.call_args.args
+            with patch("midealan.devices.ac._running_loop", return_value=loop):
+                callback(*args)
+                assert send.call_args.args[0].body[7] & 0x0F == 0x0F
+                device.set_target_temperature(22.5, None)
+                assert send.call_args.args[0].body[7] & 0x0F == 0x0F
+
+            send.side_effect = ConnectionResetError
+            device.set_swing(False, False)
+            callback, *args = loop.call_soon_threadsafe.call_args.args
+            with patch.object(device, "close_socket") as close:
+                callback(*args)
+                close.assert_called_once()
+
+    def test_central_airflow_cloud_does_not_reuse_queued_intent(self) -> None:
+        """A deferred cloud submission cannot change a later full-state write."""
+        device = self._make_device("22396569", 1)
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as send:
+            device.set_swing(True, True)
+            assert send.call_args.args[0].body[7] & 0x0F == 0x0F
+            device.set_target_temperature(22.5, None)
+            assert send.call_args.args[0].body[7] & 0x0F == 0
+
+    def test_central_airflow_preserves_unlisted_grade(self) -> None:
+        """Preserve the reported nibble through an unrelated full-state write."""
+        device = self._make_device("22396569", 1)
+        body = bytearray([0xBB, 0x50, 0, 0xFF, 0xFF, 0x11]) + bytearray(74)
+        body[35] = 0x68
+        device.process_message(self._response(body))
+        assert device.get_attribute(DeviceAttributes.wind_lr_angle) is None
+        assert device.get_attribute(DeviceAttributes.wind_ud_angle) is None
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as send:
+            device.set_target_temperature(22.5, None)
+            assert send.call_args.args[0].body[35] == 0x68
+
+    @staticmethod
+    def _confirm_central_airflow_send(
+        _message: MessageSubProtocolSet,
+        _query: bool,
+        on_sent: Callable[[], None] | None,
+        **_kwargs: bool,
+    ) -> None:
+        if on_sent is not None:
+            on_sent()
+
+    def test_central_airflow_lan_callback_keeps_newer_write(self) -> None:
+        """A chained write sees earlier intent and owns the new pending state."""
+        device = self._make_device("22396569", 1)
+        device._writer = Mock()
+        cmd = device.make_subprotocol_message_set()
+        cmd.swing_vertical = True
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as send:
+            device.build_send(
+                cmd,
+                on_sent=lambda: device.set_attribute(
+                    DeviceAttributes.swing_horizontal,
+                    True,
+                ),
+            )
+            assert send.call_args.args[0].body[7] & 0x0F == 0x0F
+            device.set_target_temperature(22.5, None)
+            assert send.call_args.args[0].body[7] & 0x0F == 0x0F
+
+    def test_central_airflow_lan_write_cannot_fall_back_to_cloud(self) -> None:
+        """Only the LAN transport may send an already-scheduled LAN command."""
+        device = self._make_device("22396569", 1)
+        device._writer = Mock()
+        device._cloud_send_factory = Mock()
+        with patch.object(device, "send_message") as send:
+            device.set_swing(True, True)
+            send.assert_called_once()
+            device._cloud_send_factory.assert_not_called()
 
     def test_self_clean_syncs_from_self_clean_active(self) -> None:
         """Test that self_clean attribute tracks self_clean_active status reports."""

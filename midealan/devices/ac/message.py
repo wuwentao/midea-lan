@@ -197,6 +197,23 @@ XC1_FAN_SPEED_FACTOR = 8
 # Bit 4 of group 2 byte 8 indicates the condensate water pump is running.
 XC1_WATER_PUMP_MASK = 0x10
 
+# 22396569 Lua: wind_swing_ud/lr share byte 1. The paired bits drive
+# both louvers on SET; the app reads swingLeftUDValue and swingUpLRValue.
+# https://github.com/wuwentao/midea-lua/blob/main/lua/0xAC/T_0000_AC_22396569_2025082101.lua
+BB_AIRFLOW_SWING_INDEX = 1
+BB_AIRFLOW_VERTICAL_MASK = 0x03
+BB_AIRFLOW_HORIZONTAL_MASK = 0x0C
+BB_AIRFLOW_VERTICAL_STATUS_MASK = 0x01
+BB_AIRFLOW_HORIZONTAL_STATUS_MASK = 0x04
+# Lua packs left_right_wind_direction and up_down_wind_direction in byte 29.
+BB_AIRFLOW_DIRECTION_INDEX = 29
+BB_AIRFLOW_HORIZONTAL_SHIFT = 4
+BB_AIRFLOW_DIRECTION_NIBBLE_MASK = 0x0F
+BB_AIRFLOW_DIRECTION_GRADES = {0: 0, 1: 1, 3: 25, 5: 50, 7: 75, 9: 100}
+BB_AIRFLOW_DIRECTION_CODES = {
+    grade: code for code, grade in BB_AIRFLOW_DIRECTION_GRADES.items()
+}
+
 BB_SINGLE_CONTROL_BODY_LENGTH = 96
 # The vendor single_control checksum starts at C0, excluding the BB prefix.
 BB_SINGLE_CONTROL_PREFIX = bytes.fromhex("00 01 01 00 00 00 00 00 00 00 00 01")
@@ -1184,6 +1201,11 @@ class MessageSubProtocolSet(MessageSubProtocol):
         self.prompt_tone = False
         self.follow_me = False
         self.wired_follow_me = False
+        self.bb_airflow = False
+        self.swing_vertical: bool | None = None
+        self.swing_horizontal: bool | None = None
+        self.wind_ud_angle: int | None = None
+        self.wind_lr_angle: int | None = None
 
     @property
     def _subprotocol_body(self) -> bytearray:
@@ -1204,7 +1226,7 @@ class MessageSubProtocolSet(MessageSubProtocol):
 
         prompt_tone = 0x01 if self.prompt_tone else 0
         timer = 0x04 if (self.sn8_flag and self.timer) else 0
-        return bytearray(
+        body = bytearray(
             [
                 0x02 | boost_mode | power | dry,
                 aux_heating,
@@ -1245,6 +1267,17 @@ class MessageSubProtocolSet(MessageSubProtocol):
                 0x08,
             ],
         )
+        if self.bb_airflow:
+            vertical = 0 if self.swing_vertical else (self.wind_ud_angle or 0)
+            horizontal = 0 if self.swing_horizontal else (self.wind_lr_angle or 0)
+            if self.swing_vertical:
+                body[BB_AIRFLOW_SWING_INDEX] |= BB_AIRFLOW_VERTICAL_MASK
+            if self.swing_horizontal:
+                body[BB_AIRFLOW_SWING_INDEX] |= BB_AIRFLOW_HORIZONTAL_MASK
+            body[BB_AIRFLOW_DIRECTION_INDEX] = (
+                horizontal << BB_AIRFLOW_HORIZONTAL_SHIFT | vertical
+            )
+        return body
 
 
 class _SubProtocolSingleControlSet(MessageSubProtocol):
@@ -2775,6 +2808,24 @@ class SubProtocolBody(MessageBody):
         elif data_type in (ListTypes.X13, ListTypes.X21):
             pass
 
+    def parse_airflow(self) -> None:
+        """Decode the central AC louver controls from a complete BB payload."""
+        data_type = self.data[5]
+        payload = self.data[6:]
+        if (
+            data_type not in (ListTypes.X11, ListTypes.X20, ListTypes.F1)
+            or len(payload) <= BB_AIRFLOW_DIRECTION_INDEX + 1
+        ):
+            return
+        swing = payload[BB_AIRFLOW_SWING_INDEX]
+        self.swing_vertical = bool(swing & BB_AIRFLOW_VERTICAL_STATUS_MASK)
+        self.swing_horizontal = bool(swing & BB_AIRFLOW_HORIZONTAL_STATUS_MASK)
+        direction = payload[BB_AIRFLOW_DIRECTION_INDEX]
+        self.bb_wind_ud_angle = direction & BB_AIRFLOW_DIRECTION_NIBBLE_MASK
+        self.bb_wind_lr_angle = direction >> BB_AIRFLOW_HORIZONTAL_SHIFT
+        self.wind_ud_angle = BB_AIRFLOW_DIRECTION_GRADES.get(self.bb_wind_ud_angle)
+        self.wind_lr_angle = BB_AIRFLOW_DIRECTION_GRADES.get(self.bb_wind_lr_angle)
+
 
 class MessageACResponse(MessageResponse):
     """AC message response."""
@@ -2806,6 +2857,7 @@ class MessageACResponse(MessageResponse):
         new_protocol_temperature: bool = False,
         *,
         wired_follow_me: bool = False,
+        bb_airflow: bool = False,
     ) -> None:
         """Initialize AC message response."""
         super().__init__(message)
@@ -2886,8 +2938,12 @@ class MessageACResponse(MessageResponse):
             and len(super().body) >= BB_MIN_BODY_LENGTH
         ):
             self.used_subprotocol = True
-            self.set_body(
-                SubProtocolBody(super().body, wired_follow_me=wired_follow_me),
+            subprotocol = SubProtocolBody(
+                super().body,
+                wired_follow_me=wired_follow_me,
             )
+            if bb_airflow:
+                subprotocol.parse_airflow()
+            self.set_body(subprotocol)
 
         self.set_attr()

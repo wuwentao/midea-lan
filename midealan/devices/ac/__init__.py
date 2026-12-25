@@ -3,13 +3,15 @@
 import json
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from threading import RLock
-from typing import Any, ClassVar, Unpack, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Unpack, cast
 
 from midealan.const import MAX_BYTE_VALUE, DeviceType
-from midealan.device import MideaDevice, MideaDeviceInitKwargs
+from midealan.device import MideaDevice, MideaDeviceInitKwargs, _running_loop
+from midealan.exceptions import MideaLanError
 from midealan.message import (
     ListTypes,
     MessageRequest,
@@ -21,6 +23,7 @@ from midealan.message import (
 from .message import (
     _B1_MAX_CAPABILITY_BATCHES,
     _B1_MAX_PROPERTIES_PER_BATCH,
+    BB_AIRFLOW_DIRECTION_CODES,
     CapabilitiesAdditionalQuery,
     CapabilitiesQuery,
     CapabilityValue,
@@ -52,10 +55,14 @@ from .message import (
     format_property_tags,
 )
 
+if TYPE_CHECKING:
+    from asyncio import StreamWriter
+
 _LOGGER = logging.getLogger(__name__)
 CAPABILITY_QUERY_RETRY_INTERVAL = 60.0
 PENDING_MODE_STATE_TIMEOUT = 5.0
 WIRED_FOLLOW_ME_WRITE_GRACE_PERIOD = 5.0
+BB_AIRFLOW_WRITE_GRACE_PERIOD = 5.0
 
 ACQuery = (
     SubProtocolQuery
@@ -214,6 +221,12 @@ C0_TEMPERATURE_DIVISOR = 2
 C0_TEMPERATURE_DECIMAL_FACTOR = 0.1
 
 
+BB_AIRFLOW_AXES = (
+    (DeviceAttributes.swing_vertical, DeviceAttributes.wind_ud_angle),
+    (DeviceAttributes.swing_horizontal, DeviceAttributes.wind_lr_angle),
+)
+
+
 @dataclass(frozen=True)
 class ACModelCapabilities:
     """Capabilities verified for an exact AC model and subtype."""
@@ -222,13 +235,22 @@ class ACModelCapabilities:
     uses_bb_protocol: bool = False
     has_bb_fresh_air: bool = False
     has_bb_wired_follow_me: bool = False
+    has_bb_airflow: bool = False
 
 
 DEFAULT_AC_MODEL_CAPABILITIES = ACModelCapabilities()
+CENTRAL_AC_BB_AIRFLOW_CAPABILITIES = ACModelCapabilities(
+    uses_bb_protocol=True,
+    has_bb_airflow=True,
+)
 # These BB fields use model-specific offsets and command payloads observed on
 # exact model/subtype pairs. Keep unrelated devices hidden from attributes and
 # commands whose bytes may have a different meaning on other firmware.
 AC_MODEL_CAPABILITIES = {
+    # These three exact model Lua files define the same BB airflow fields.
+    ("22396559", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
+    ("22396563", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
+    ("22396569", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
     ("23096633", 1): ACModelCapabilities(
         attributes=frozenset(
             {
@@ -591,6 +613,9 @@ class MideaACDevice(MideaDevice):
         if self._model_capabilities.has_bb_wired_follow_me:
             self._attributes[DeviceAttributes.follow_me] = None
         self._pending_wired_follow_me: tuple[bool, float] | None = None
+        self._pending_bb_airflow: dict[DeviceAttributes, tuple[bool, int, float]] = {}
+        self._bb_airflow_writer: StreamWriter | None = None
+        self._bb_airflow_raw_angles: dict[DeviceAttributes, int] = {}
         self._fresh_air_version: DeviceAttributes | None = None
         self._a5_power_seen = False
         self._pending_self_clean: tuple[bool, float] | None = None
@@ -1004,7 +1029,12 @@ class MideaACDevice(MideaDevice):
     def process_message(self, msg: bytes) -> dict[str, Any]:
         """Route validated Toshiba frames before the regular AC decoder."""
         status = self.process_toshiba_message(msg)
-        return self._process_midea_message(msg) if status is None else status
+        if status is not None:
+            return status
+        if self._model_capabilities.has_bb_airflow:
+            with self._pending_mode_state_lock:
+                return self._process_midea_message(msg)
+        return self._process_midea_message(msg)
 
     def process_toshiba_frame(self, frame: ToshibaFrame) -> dict[str, Any] | None:
         """Decode Toshiba-specific status bodies verified against Lua."""
@@ -1029,6 +1059,7 @@ class MideaACDevice(MideaDevice):
             power_analysis_method=self._power_analysis_method,
             new_protocol_temperature=self._uses_new_protocol_temperature,
             wired_follow_me=self._model_capabilities.has_bb_wired_follow_me,
+            bb_airflow=self._model_capabilities.has_bb_airflow,
         )
         self._fix_c0_temperature(message)
         _LOGGER.debug("[%s] Received: %s", self.device_id, message)
@@ -1121,6 +1152,18 @@ class MideaACDevice(MideaDevice):
                     and body_type != ListTypes.BB
                 ):
                     continue
+                if (
+                    self._model_capabilities.has_bb_airflow
+                    and body_type != ListTypes.BB
+                    and attr
+                    in {
+                        DeviceAttributes.swing_vertical,
+                        DeviceAttributes.swing_horizontal,
+                        DeviceAttributes.wind_ud_angle,
+                        DeviceAttributes.wind_lr_angle,
+                    }
+                ):
+                    continue
                 if is_stale_c0_temperature and attr in STALE_C0_TEMPERATURE_ATTRIBUTES:
                     continue
                 if (
@@ -1174,6 +1217,8 @@ class MideaACDevice(MideaDevice):
                         self._pending_mode_state_generation += 1
                     new_status[str(attr)] = self._attributes[attr]
         self._confirm_wired_follow_me(message)
+        if self._model_capabilities.has_bb_airflow:
+            self._update_bb_airflow(message)
         if has_fresh_air:
             if self._attributes[DeviceAttributes.fresh_air_power]:
                 for k, v in MideaACDevice._fresh_air_fan_speeds.items():
@@ -1760,9 +1805,137 @@ class MideaACDevice(MideaDevice):
         message.dry = self._attributes[DeviceAttributes.dry]
         message.eco_mode = self._attributes[DeviceAttributes.eco_mode]
         message.sleep_mode = self._attributes[DeviceAttributes.sleep_mode]
+        message.bb_airflow = self._model_capabilities.has_bb_airflow
         message.sn8_flag = self._bb_sn8_flag
         message.timer = self._bb_timer
         return message
+
+    def build_send(
+        self,
+        cmd: MessageRequest,
+        query: bool = False,
+        on_sent: Callable[[], None] | None = None,
+    ) -> None:
+        """Merge pending axes immediately before serializing a full BB write."""
+        if not isinstance(cmd, MessageSubProtocolSet) or not cmd.bb_airflow:
+            super().build_send(cmd, query, on_sent)
+            return
+
+        with self._stream_state_lock:
+            writer = self._writer
+            loop = self._stream_loop
+        if writer is not None and loop is not None and _running_loop() is not loop:
+            loop.call_soon_threadsafe(
+                self._send_scheduled_bb_airflow,
+                writer,
+                cmd,
+                query,
+                on_sent,
+            )
+            return
+        self._send_bb_airflow(writer, cmd, query, on_sent)
+
+    def _send_scheduled_bb_airflow(
+        self,
+        writer: "StreamWriter",
+        cmd: MessageSubProtocolSet,
+        query: bool,
+        on_sent: Callable[[], None] | None,
+    ) -> None:
+        """Handle deferred LAN write failures on the device's stream loop."""
+        try:
+            self._send_bb_airflow(writer, cmd, query, on_sent)
+        except (MideaLanError, OSError, RuntimeError, ValueError):
+            _LOGGER.debug(
+                "[%s] Scheduled BB airflow send failed",
+                self.device_id,
+                exc_info=True,
+            )
+            self.close_socket()
+
+    def _send_bb_airflow(
+        self,
+        writer: "StreamWriter | None",
+        cmd: MessageSubProtocolSet,
+        query: bool,
+        on_sent: Callable[[], None] | None,
+    ) -> None:
+        with self._pending_mode_state_lock:
+            if self._writer is not writer:
+                return
+            now = time.monotonic()
+            pending = (
+                self._pending_bb_airflow.copy()
+                if writer is not None and self._bb_airflow_writer is writer
+                else {}
+            )
+            for swing_attr, angle_attr in BB_AIRFLOW_AXES:
+                swing, angle = self._bb_airflow_for_write(
+                    swing_attr,
+                    angle_attr,
+                    pending.get(swing_attr),
+                    now,
+                )
+                requested_swing = getattr(cmd, swing_attr)
+                requested_angle = getattr(cmd, angle_attr)
+                if requested_swing is not None or requested_angle is not None:
+                    # A fixed-direction request implicitly stops that axis.
+                    swing = bool(requested_swing)
+                    if requested_angle is not None:
+                        angle = requested_angle
+                    angle = 0 if swing else angle
+                    pending[swing_attr] = (
+                        swing,
+                        angle,
+                        now + BB_AIRFLOW_WRITE_GRACE_PERIOD,
+                    )
+                setattr(cmd, swing_attr, swing)
+                setattr(cmd, angle_attr, angle)
+            if writer is None:
+                super().build_send(cmd, query, on_sent)
+                return
+
+            def confirm_write() -> None:
+                # Publish before a callback can issue another full-state write.
+                self._bb_airflow_writer = writer
+                self._pending_bb_airflow = pending
+                if on_sent is not None:
+                    on_sent()
+
+            self._build_send(cmd, query, confirm_write, lan_only=True)
+
+    def _bb_airflow_for_write(
+        self,
+        swing_attr: DeviceAttributes,
+        angle_attr: DeviceAttributes,
+        pending: tuple[bool, int, float] | None,
+        now: float,
+    ) -> tuple[bool, int]:
+        """Return the current intent for an axis, or its last reported state."""
+        if pending is not None and now < pending[2]:
+            return pending[0], pending[1]
+        return (
+            bool(self._attributes[swing_attr]),
+            self._bb_airflow_raw_angles.get(angle_attr, 0),
+        )
+
+    def _update_bb_airflow(self, message: MessageACResponse) -> None:
+        """Keep raw grades for full writes and retire confirmed or expired axes."""
+        now = time.monotonic()
+        for swing_attr, angle_attr in BB_AIRFLOW_AXES:
+            reported_angle = getattr(message, f"bb_{angle_attr}", None)
+            if reported_angle is not None:
+                # A grade outside the app's five presets still needs to survive
+                # an unrelated full-state BB write.
+                self._bb_airflow_raw_angles[angle_attr] = reported_angle
+            pending = self._pending_bb_airflow.get(swing_attr)
+            if pending is None:
+                continue
+            swing, angle, deadline = pending
+            if now >= deadline or (
+                getattr(message, swing_attr, None) == swing and reported_angle == angle
+            ):
+                self._pending_bb_airflow.pop(swing_attr)
 
     def make_subprotocol_fresh_air_set(
         self,
@@ -2208,6 +2381,18 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.fresh_air_exhaust_mode,
             }:
                 message = self.make_subprotocol_fresh_air_set(attr, value)
+            elif self._model_capabilities.has_bb_airflow and attr in {
+                DeviceAttributes.wind_ud_angle,
+                DeviceAttributes.wind_lr_angle,
+            }:
+                angle = self.get_dict_key_by_value(f"_{attr}s", str(value))
+                if angle is None:
+                    return
+                message = self.make_subprotocol_message_set()
+                if attr == DeviceAttributes.wind_ud_angle:
+                    message.wind_ud_angle = BB_AIRFLOW_DIRECTION_CODES[angle]
+                else:
+                    message.wind_lr_angle = BB_AIRFLOW_DIRECTION_CODES[angle]
             elif attr in [
                 DeviceAttributes.indirect_wind,
                 DeviceAttributes.wind_straight,
@@ -2330,7 +2515,7 @@ class MideaACDevice(MideaDevice):
         """Midea AC device set swing."""
         self.reject_toshiba_write()
         message: MessageSubProtocolSet | StateSet = self.make_message_uniq_set()
-        if isinstance(message, StateSet):
+        if isinstance(message, StateSet) or self._model_capabilities.has_bb_airflow:
             message.swing_vertical = swing_vertical
             message.swing_horizontal = swing_horizontal
         self.build_send(message)

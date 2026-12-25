@@ -235,14 +235,18 @@ class ACModelCapabilities:
 
 
 DEFAULT_AC_MODEL_CAPABILITIES = ACModelCapabilities()
+CENTRAL_AC_BB_AIRFLOW_CAPABILITIES = ACModelCapabilities(
+    uses_bb_protocol=True,
+    has_bb_airflow=True,
+)
 # These BB fields use model-specific offsets and command payloads observed on
 # exact model/subtype pairs. Keep unrelated devices hidden from attributes and
 # commands whose bytes may have a different meaning on other firmware.
 AC_MODEL_CAPABILITIES = {
-    ("22396569", 1): ACModelCapabilities(
-        uses_bb_protocol=True,
-        has_bb_airflow=True,
-    ),
+    # These three exact model Lua files define the same BB airflow fields.
+    ("22396559", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
+    ("22396563", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
+    ("22396569", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
     ("23096633", 1): ACModelCapabilities(
         attributes=frozenset(
             {

@@ -2895,20 +2895,24 @@ class TestMideaACDevice:
             self.device.set_swing(True, False)
             mock_build_send.assert_called()
 
+    @pytest.mark.parametrize("model", ["22396559", "22396563", "22396569"])
     @pytest.mark.parametrize("data_type", [0x11, 0x20, 0xF1])
-    def test_central_airflow_status(self, data_type: int) -> None:
+    def test_central_airflow_status(self, model: str, data_type: int) -> None:
         """Decode the model's BB swing and fixed directions."""
         body = bytearray([0xBB, 0x50, 0, 0xFF, 0xFF, data_type]) + bytearray(74)
         body[7] = 0x81
         body[35] = 0x73
         frame = self._response(body)
-        device = self._make_device("22396569", 1)
+        device = self._make_device(model, 1)
+        assert any(
+            isinstance(query, SubProtocolQuery11) for query in device.build_query()
+        )
         status = device.process_message(frame)
         assert status["swing_vertical"] is True
         assert status["swing_horizontal"] is False
         assert status["wind_ud_angle"] == "up_mid"
         assert status["wind_lr_angle"] == "right_mid"
-        assert "swing_vertical" not in self._make_device("22396569", 2).process_message(
+        assert "swing_vertical" not in self._make_device(model, 2).process_message(
             frame,
         )
         assert "swing_vertical" not in device.process_message(
@@ -2918,6 +2922,7 @@ class TestMideaACDevice:
             self._response(bytearray([0xC0]) + bytearray(25)),
         )
 
+    @pytest.mark.parametrize("model", ["22396559", "22396563", "22396569"])
     @pytest.mark.parametrize(
         ("vertical", "horizontal", "mask", "direction"),
         [
@@ -2929,13 +2934,14 @@ class TestMideaACDevice:
     )
     def test_central_airflow_swing(
         self,
+        model: str,
         vertical: bool,
         horizontal: bool,
         mask: int,
         direction: int,
     ) -> None:
         """Use BB SET for each climate swing setting."""
-        device = self._make_device("22396569", 1)
+        device = self._make_device(model, 1)
         body = bytearray([0xBB, 0x50, 0, 0xFF, 0xFF, 0x11]) + bytearray(74)
         body[35] = 0x91
         device.process_message(self._response(body))

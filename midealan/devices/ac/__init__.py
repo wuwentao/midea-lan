@@ -21,8 +21,11 @@ from midealan.message import (
 from .message import (
     _B1_MAX_CAPABILITY_BATCHES,
     _B1_MAX_PROPERTIES_PER_BATCH,
+    B5_BREEZE_MODE_SUPPORTED,
+    BREEZE_MODE_CODES,
     CapabilitiesAdditionalQuery,
     CapabilitiesQuery,
+    CapabilityTag,
     CapabilityValue,
     GroupOneQuery,
     GroupSevenQuery,
@@ -55,6 +58,7 @@ from .message import (
 _LOGGER = logging.getLogger(__name__)
 CAPABILITY_QUERY_RETRY_INTERVAL = 60.0
 PENDING_MODE_STATE_TIMEOUT = 5.0
+BREEZE_WRITE_GRACE_PERIOD = 5.0
 WIRED_FOLLOW_ME_WRITE_GRACE_PERIOD = 5.0
 
 ACQuery = (
@@ -142,6 +146,7 @@ class DeviceAttributes(StrEnum):
     humidify = "humidify"
     target_humidity = "target_humidity"
     breezeless = "breezeless"
+    breeze_mode = "breeze_mode"
     fresh_air_power = "fresh_air_power"
     fresh_air_fan_speed = "fresh_air_fan_speed"
     fresh_air_mode = "fresh_air_mode"
@@ -405,6 +410,10 @@ TIMER_ATTRIBUTES = (
     DeviceAttributes.power_on_timer,
     DeviceAttributes.power_off_timer,
 )
+BREEZE_LEGACY_MODES: dict[str, str] = {
+    DeviceAttributes.indirect_wind: "breeze_away",
+    DeviceAttributes.breezeless: "breezeless",
+}
 NEW_PROTOCOL_BODY_TYPES = (ListTypes.B0, ListTypes.B1, ListTypes.B5)
 
 
@@ -531,6 +540,7 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.humidify: False,
                 DeviceAttributes.target_humidity: None,
                 DeviceAttributes.breezeless: False,
+                DeviceAttributes.breeze_mode: None,
                 DeviceAttributes.total_energy_consumption: None,
                 DeviceAttributes.total_operating_consumption: None,
                 DeviceAttributes.current_energy_consumption: None,
@@ -590,6 +600,8 @@ class MideaACDevice(MideaDevice):
         )
         if self._model_capabilities.has_bb_wired_follow_me:
             self._attributes[DeviceAttributes.follow_me] = None
+        self._breeze_mode_lock = RLock()
+        self._pending_breeze_mode: tuple[str, float] | None = None
         self._pending_wired_follow_me: tuple[bool, float] | None = None
         self._fresh_air_version: DeviceAttributes | None = None
         self._a5_power_seen = False
@@ -971,6 +983,8 @@ class MideaACDevice(MideaDevice):
         self._support_capability_addition = False
         self._capability_query_retry_at = None
         self._capability_addition_query_retry_at = None
+        with self._breeze_mode_lock:
+            self._pending_breeze_mode = None
 
     def _fix_c0_temperature(self, message: MessageACResponse) -> None:
         """Correct C0 temperature encoding for verified model/subtype pairs."""
@@ -1113,7 +1127,15 @@ class MideaACDevice(MideaDevice):
             new_status.update(
                 {str(key): value for key, value in fresh_air_status.items()},
             )
+        # Apply B5 capabilities before deriving state and temperature limits.
+        new_status.update(self._update_capabilities(message))
+        self._update_breeze_mode(message, new_status)
+        has_breeze_mode = self._attributes[DeviceAttributes.breeze_mode] is not None
         for attr in self._attributes:
+            if attr == DeviceAttributes.breeze_mode or (
+                has_breeze_mode and attr in BREEZE_LEGACY_MODES
+            ):
+                continue
             if hasattr(message, str(attr)):
                 if (
                     self._model_capabilities.has_bb_wired_follow_me
@@ -1185,9 +1207,12 @@ class MideaACDevice(MideaDevice):
             new_status[DeviceAttributes.fresh_air_mode.value] = self._attributes[
                 DeviceAttributes.fresh_air_mode
             ]
-        if not self._attributes[DeviceAttributes.power] or (
-            DeviceAttributes.swing_vertical in new_status
-            and self._attributes[DeviceAttributes.swing_vertical]
+        if not has_breeze_mode and (
+            not self._attributes[DeviceAttributes.power]
+            or (
+                DeviceAttributes.swing_vertical in new_status
+                and self._attributes[DeviceAttributes.swing_vertical]
+            )
         ):
             self._attributes[DeviceAttributes.indirect_wind] = False
             new_status[DeviceAttributes.indirect_wind.value] = False
@@ -1244,11 +1269,40 @@ class MideaACDevice(MideaDevice):
             new_status[DeviceAttributes.light_sensitive.value] = (
                 message.light_sensitive_active
             )
-        # Merge capabilities first so a B5 frame's temperature limits are in the
-        # merged map before the setpoint limits are resolved from it.
-        new_status.update(self._update_capabilities(message))
         new_status.update(self._refresh_temperature_limits())
         return new_status
+
+    @property
+    def _supports_breeze_mode(self) -> bool:
+        """Use the combined Breeze control advertised by Lua's B5 0x0043."""
+        return (
+            not self.toshiba_protocol
+            and not self._used_subprotocol
+            and self.capabilities.get(CapabilityTag.gentle_wind_sense.name)
+            == B5_BREEZE_MODE_SUPPORTED
+        )
+
+    def _update_breeze_mode(
+        self,
+        message: MessageACResponse,
+        status: dict[str, Any],
+    ) -> None:
+        """Derive the legacy flags from the reported combined Breeze mode."""
+        with self._breeze_mode_lock:
+            attr = DeviceAttributes.breeze_mode
+            previous = self._attributes[attr]
+            reported = getattr(message, attr, None)
+            mode = (reported or previous) if self._supports_breeze_mode else None
+            pending = self._pending_breeze_mode
+            if mode is None or (pending is not None and reported == pending[0]):
+                self._pending_breeze_mode = None
+            if mode == previous:
+                return
+            self._attributes[attr] = status[attr] = mode
+            for legacy_attr, legacy_mode in BREEZE_LEGACY_MODES.items():
+                # When combined support is withdrawn, await a legacy report.
+                enabled = None if mode is None else mode == legacy_mode
+                self._attributes[legacy_attr] = status[legacy_attr] = enabled
 
     @staticmethod
     def _fresh_air_mode(
@@ -1733,7 +1787,7 @@ class MideaACDevice(MideaDevice):
                 and 0 < capability_value <= MAX_BYTE_VALUE
             ):
                 message.out_silent_on_value = capability_value
-        # indirect_wind, screen_display_alternate, breezeless
+        # indirect_wind, screen_display_alternate, breezeless, breeze_mode
         else:
             setattr(message, str(attr), value)
         # read current prompt_tone for current set action
@@ -2107,9 +2161,46 @@ class MideaACDevice(MideaDevice):
             message.independent_ptc = False
         return True
 
+    def _set_breeze_attribute(self, attr: str, value: bool | float | str) -> bool:
+        """Return whether the combined control handled the requested attribute."""
+        with self._breeze_mode_lock:
+            current_mode = self._attributes[DeviceAttributes.breeze_mode]
+            can_use_combined = current_mode is not None and self._supports_breeze_mode
+            if attr == DeviceAttributes.breeze_mode:
+                if not isinstance(value, str) or value not in BREEZE_MODE_CODES:
+                    msg = f"Unknown breeze mode: {value}"
+                    raise ValueError(msg)
+                if not can_use_combined:
+                    msg = "Breeze mode is unavailable"
+                    raise ValueError(msg)
+                mode = value
+            else:
+                if not can_use_combined:
+                    return False
+                legacy_mode = BREEZE_LEGACY_MODES[attr]
+                pending = self._pending_breeze_mode
+                if (
+                    pending is not None
+                    and time.monotonic() - pending[1] < BREEZE_WRITE_GRACE_PERIOD
+                ):
+                    # Use the newest write for cancellation while status catches up.
+                    current_mode = pending[0]
+                if not value and current_mode != legacy_mode:
+                    return True
+                mode = legacy_mode if value else "off"
+            self.build_send(
+                self.make_newprotocol_message_set(DeviceAttributes.breeze_mode, mode),
+            )
+            self._pending_breeze_mode = (mode, time.monotonic())
+            return True
+
     def set_attribute(self, attr: str, value: bool | float | str) -> None:  # noqa: C901
         """Midea AC device set attribute."""
         self.reject_toshiba_write()
+        if (
+            attr == DeviceAttributes.breeze_mode or attr in BREEZE_LEGACY_MODES
+        ) and self._set_breeze_attribute(attr, value):
+            return
         if (
             self._model_capabilities.has_bb_wired_follow_me
             and attr == DeviceAttributes.follow_me

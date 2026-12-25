@@ -1891,12 +1891,18 @@ class MideaACDevice(MideaDevice):
                     )
                 setattr(cmd, swing_attr, swing)
                 setattr(cmd, angle_attr, angle)
-            super().build_send(cmd, query, on_sent)
-            # A LAN write has completed on its stream loop. Cloud submissions
-            # have no synchronous delivery acknowledgment.
-            if writer is not None:
+            if writer is None:
+                super().build_send(cmd, query, on_sent)
+                return
+
+            def confirm_write() -> None:
+                # Publish before a callback can issue another full-state write.
                 self._bb_airflow_writer = writer
                 self._pending_bb_airflow = pending
+                if on_sent is not None:
+                    on_sent()
+
+            self._build_send(cmd, query, confirm_write, lan_only=True)
 
     def _bb_airflow_for_write(
         self,

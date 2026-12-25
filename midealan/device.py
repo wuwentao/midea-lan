@@ -1006,6 +1006,16 @@ class MideaDevice:
         on_sent: Callable[[], None] | None = None,
     ) -> None:
         """Serialize and send, optionally acknowledging the stream write."""
+        self._build_send(cmd, query, on_sent)
+
+    def _build_send(
+        self,
+        cmd: MessageRequest,
+        query: bool,
+        on_sent: Callable[[], None] | None,
+        *,
+        lan_only: bool = False,
+    ) -> None:
         data = cmd.serialize()
         _LOGGER.debug("[%s] Sending: %s, query is %s", self._device_id, cmd, query)
         # LAN-first fallback: use cloud only when there is genuinely no open
@@ -1013,7 +1023,11 @@ class MideaDevice:
         # the socket paths below, regardless of self._available, so a brief
         # window between connect() and check_protocol completing never
         # spuriously diverts a live connection to the cloud.
-        if self._cloud_send_factory is not None and self._reader is None:
+        if (
+            not lan_only
+            and self._cloud_send_factory is not None
+            and self._reader is None
+        ):
             # Pick the loop that will run the cloud coroutine *before* creating
             # it, so no un-awaited coroutine is left behind on any early exit.
             # The cloud branch is only reached with no socket, and connect()/

@@ -269,6 +269,7 @@ class TestMideaACDevice:
             device.set_attribute(DeviceAttributes.breeze_mode, mode)
         sent = send.call_args.args[0]
         assert isinstance(sent, PropertiesSet)
+        assert sent._body[0] == 2  # Breeze property plus prompt_tone.
         assert bytes([0x43, 0, 1, command]) in sent._body
         assert bytes([0x18, 0, 1]) not in sent._body
         assert bytes([0x42, 0, 1]) not in sent._body
@@ -313,9 +314,69 @@ class TestMideaACDevice:
                 device.set_attribute(DeviceAttributes.breeze_mode, "invalid")
         assert device.get_attribute(DeviceAttributes.breeze_mode) == "breezeless"
 
+        device._attributes[DeviceAttributes.power] = True
         disabled = bytearray([ListTypes.B5, 1, 0x43, 0, 1, 0])
         status = device.process_message(self._response(disabled))
         assert status[DeviceAttributes.breeze_mode] is None
+        assert status[DeviceAttributes.breezeless] is None
+        assert status[DeviceAttributes.indirect_wind] is None
+        status = device.process_message(self._response(old))
+        assert status[DeviceAttributes.breezeless] is False
+        assert status[DeviceAttributes.indirect_wind] is True
+
+    def test_combined_breeze_tracks_commands_until_status_confirms_them(self) -> None:
+        """Cancel the latest legacy mode without changing the displayed state."""
+        device = self.device
+        capability = bytearray([ListTypes.B5, 1, 0x43, 0, 1, 1])
+        device.process_message(self._response(capability))
+        status = bytearray([ListTypes.B1, 1, 0x43, 0, 0, 1, 1])
+        device.process_message(self._response(status))
+
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.indirect_wind, True)
+            device.set_attribute(DeviceAttributes.indirect_wind, False)
+            assert send.call_count == 2
+            assert bytes([0x43, 0, 1, 1]) in send.call_args.args[0]._body
+            assert device.get_attribute(DeviceAttributes.breeze_mode) == "off"
+
+            status[-1] = 2
+            device.process_message(self._response(status))
+            device.set_attribute(DeviceAttributes.breeze_mode, "breezeless")
+            device.set_attribute(DeviceAttributes.indirect_wind, False)
+            assert send.call_count == 3
+            assert bytes([0x43, 0, 1, 4]) in send.call_args.args[0]._body
+            assert device.get_attribute(DeviceAttributes.breeze_mode) == "breeze_away"
+
+            status[-1] = 4
+            device.process_message(self._response(status))
+            assert device._pending_breeze_mode is None
+
+    def test_combined_breeze_pending_command_expires_and_clears_on_disconnect(
+        self,
+    ) -> None:
+        """A missed confirmation or reconnect restores the reported mode for writes."""
+        device = self.device
+        capability = bytearray([ListTypes.B5, 1, 0x43, 0, 1, 1])
+        device.process_message(self._response(capability))
+        status = bytearray([ListTypes.B1, 1, 0x43, 0, 0, 1, 2])
+        device.process_message(self._response(status))
+
+        with (
+            patch.object(device, "build_send") as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=0) as clock,
+        ):
+            device.set_attribute(DeviceAttributes.breeze_mode, "breezeless")
+            clock.return_value = 60
+            device.set_attribute(DeviceAttributes.indirect_wind, False)
+            assert send.call_count == 2
+            assert bytes([0x43, 0, 1, 1]) in send.call_args.args[0]._body
+            device.reset_init_query()
+            assert device._pending_breeze_mode is None
+
+            send.side_effect = OSError("write failed")
+            with pytest.raises(OSError, match="write failed"):
+                device.set_attribute(DeviceAttributes.breeze_mode, "breeze_mild")
+            assert device._pending_breeze_mode is None
 
     @pytest.mark.parametrize("value", [[], [5], [3, 4]])
     def test_combined_breeze_ignores_invalid_status(self, value: list[int]) -> None:

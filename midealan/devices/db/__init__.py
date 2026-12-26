@@ -15,6 +15,7 @@ from midealan.message import MessageRequest, MessageType, ToshibaFrame
 
 from .message import (
     PROGRAMS,
+    SAFE_V41_START_PROFILES,
     TOSHIBA_PROGRAMS,
     V33_PROFILES,
     V41_PROFILES,
@@ -29,6 +30,7 @@ from .message import (
     V41Attributes,
     decode_v41_consumption,
     decode_v41_status,
+    safe_v41_start_message,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -311,6 +313,10 @@ class MideaDBDevice(MideaDevice):
             for model, subtype in V41_PROFILES
         )
         self._is_v41_profile = is_v41
+        self._safe_v41_start_profile = not self.toshiba_protocol and any(
+            self.subtype == subtype and model in (self.model, self.sn8)
+            for model, subtype in SAFE_V41_START_PROFILES
+        )
         self._profile_programs = V41_PROGRAMS if is_v41 else {}
         self._profile_temperatures = V41_TEMPERATURES if is_v41 else {}
         if is_v41:
@@ -464,6 +470,17 @@ class MideaDBDevice(MideaDevice):
 
     def set_attribute(self, attr: str, value: bool | float | str) -> None:
         """Midea DB device set attribute."""
+        if self._safe_v41_start_profile and attr == DeviceAttributes.start:
+            if not isinstance(value, bool):
+                raise ValueWrongType("[db] Expected bool")
+            self.build_send(
+                safe_v41_start_message(
+                    start=value,
+                    protocol_version=self._message_protocol_version,
+                ),
+            )
+            self.build_send(MessageQuery(self._message_protocol_version))
+            return
         if self._is_v41_profile and attr in (
             DeviceAttributes.power,
             DeviceAttributes.start,

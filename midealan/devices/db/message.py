@@ -43,6 +43,9 @@ PROFILE_SUBTYPE = 13145
 # pairs mirroring V41_PROFILES. Add future verified v33 models here rather than
 # widening the gate; an identity here enables writes, so never auto-detect it.
 V33_PROFILES = frozenset({(PROFILE_MODEL, PROFILE_SUBTYPE)})
+# MF200DWB (issue #402) has verified no-change Start/Pause frames, but its
+# complete v41 parameter write surface is not enabled by this allowlist.
+SAFE_V41_START_PROFILES = frozenset({("38124206", 0)})
 PROFILE_V41_MODEL = "38132386"
 PROFILE_V41_SUBTYPE = 0
 # Front-load washer-dryer MF200D80WB/T-A1 (South America). Its cloud plugin
@@ -53,11 +56,15 @@ PROFILE_V41_WASHER_DRYER_SUBTYPE = 16695
 # T_0000_DB_41.lua, so it reuses the v41 read-only decode and program maps.
 PROFILE_V41_MD10L7PRO_MODEL = "38131780"
 PROFILE_V41_MD10L7PRO_SUBTYPE = 13914
+# MF200DWB (China). Its status matches the shared T_0000_DB_41.lua layout.
+PROFILE_V41_MF200DWB_MODEL = "38124206"
+PROFILE_V41_MF200DWB_SUBTYPE = 0
 V41_PROFILES = frozenset(
     {
         (PROFILE_V41_MODEL, PROFILE_V41_SUBTYPE),
         (PROFILE_V41_WASHER_DRYER_MODEL, PROFILE_V41_WASHER_DRYER_SUBTYPE),
         (PROFILE_V41_MD10L7PRO_MODEL, PROFILE_V41_MD10L7PRO_SUBTYPE),
+        (PROFILE_V41_MF200DWB_MODEL, PROFILE_V41_MF200DWB_SUBTYPE),
     },
 )
 STATUS_IDLE = 0
@@ -1019,3 +1026,10 @@ class DBControls:
             CLOUD_PROGRAM_START:CLOUD_PROGRAM_END
         ]
         return body
+
+
+def safe_v41_start_message(*, start: bool, protocol_version: int) -> MessageParameters:
+    """Start or pause the issue-402 washer without replaying status fields."""
+    body = parameter_body()
+    body[STATUS_OFFSET] = START_COMMAND if start else PAUSE_COMMAND
+    return MessageParameters(protocol_version, body)

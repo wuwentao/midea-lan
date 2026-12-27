@@ -24,6 +24,7 @@ from .message import (
     _B1_MAX_CAPABILITY_BATCHES,
     _B1_MAX_PROPERTIES_PER_BATCH,
     BB_AIRFLOW_DIRECTION_CODES,
+    BB_WIRED_FOLLOW_ME_MASK,
     CapabilitiesAdditionalQuery,
     CapabilitiesQuery,
     CapabilityValue,
@@ -631,6 +632,8 @@ class MideaACDevice(MideaDevice):
         self._used_subprotocol: bool = self._model_capabilities.uses_bb_protocol
         self._bb_sn8_flag: bool = False
         self._bb_timer: bool = False
+        self._bb_aux_flags: int = 0
+        self._bb_fresh_air_remove_odor: bool = False
         # decoded B5 capability flags (accumulated across B5 frames). Values are
         # mostly booleans, but some are ints (e.g. rate_select level count) or a
         # nested per-mode setpoint-limit map (the "temperature" key).
@@ -1106,6 +1109,10 @@ class MideaACDevice(MideaDevice):
                 self._bb_sn8_flag = message.sn8_flag
             if hasattr(message, "timer"):
                 self._bb_timer = message.timer
+            if hasattr(message, "bb_aux_flags"):
+                self._bb_aux_flags = message.bb_aux_flags
+            if hasattr(message, "bb_fresh_air_remove_odor"):
+                self._bb_fresh_air_remove_odor = message.bb_fresh_air_remove_odor
         if self._model_capabilities.has_bb_fresh_air and hasattr(
             message,
             "bb_fresh_air_power",
@@ -1792,8 +1799,10 @@ class MideaACDevice(MideaDevice):
         message.power = self._attributes[DeviceAttributes.power]
         if self._model_capabilities.has_bb_wired_follow_me:
             message.wired_follow_me = self._wired_follow_me_for_full_write()
+            message.bb_aux_flags = self._bb_aux_flags & ~BB_WIRED_FOLLOW_ME_MASK
         else:
             message.follow_me = self._attributes[DeviceAttributes.follow_me]
+            message.bb_aux_flags = self._bb_aux_flags
         message.prompt_tone = self._attributes[DeviceAttributes.prompt_tone]
         message.aux_heating = self._attributes[DeviceAttributes.aux_heating]
         message.mode = self._attributes[DeviceAttributes.mode]
@@ -1808,6 +1817,7 @@ class MideaACDevice(MideaDevice):
         message.bb_airflow = self._model_capabilities.has_bb_airflow
         message.sn8_flag = self._bb_sn8_flag
         message.timer = self._bb_timer
+        message.fresh_air_remove_odor = self._bb_fresh_air_remove_odor
         return message
 
     def build_send(

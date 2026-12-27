@@ -1845,6 +1845,43 @@ class TestMideaACDevice:
         assert command.body[10] == 0x40
         assert command.body[14] == 0x32
 
+    def test_bb_full_write_preserves_bus_new_wind_and_remove_odor(self) -> None:
+        """Preserve bus-shared new_wind_machine and fresh_air_remove_odor bits."""
+        device = self._make_device("22397077", 1)
+        x11 = bytearray(90)
+        x11[:6] = bytearray([0xBB, 0x60, 0x00, 0xFF, 0xFF, 0x11])
+        x11[6 + 4] = 0x08  # new_wind_machine on
+        x11[6 + 36] = 0x80  # fresh_air_remove_odor on
+        device.process_message(self._response(x11))
+
+        # Unrelated BB status group (X10) must not clear cached aux flags.
+        x10 = bytearray(90)
+        x10[:6] = bytearray([0xBB, 0x78, 0x00, 0xFF, 0xFF, 0x10])
+        device.process_message(self._response(x10))
+
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.power, False)
+        command = send.call_args.args[0]
+        assert isinstance(command, MessageSubProtocolSet)
+        assert command.body[10] == 0x08
+        assert command.body[42] == 0x88
+
+    def test_bb_wired_follow_me_toggle_keeps_other_byte4_flags(self) -> None:
+        """Turning wired follow_me off must not clear bus-shared byte-4 bits."""
+        device = self._make_device("23096633", 1)
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[10] = 0x48  # follow_body_sense (0x40) | new_wind_machine (0x08)
+        device.process_message(self._response(basic))
+
+        with (
+            patch.object(device, "build_send"),
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            device.set_attribute(DeviceAttributes.follow_me, False)
+            command = device.make_subprotocol_message_set()
+            assert command.body[10] == 0x08
+
     @pytest.mark.parametrize("enabled", [False, True])
     def test_bb_wired_follow_me_pending_write_survives_stale_report(
         self,

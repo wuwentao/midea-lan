@@ -958,6 +958,7 @@ C3_20B0_ODU_COMP_CURRENT_OFFSET = 33
 C3_20B0_ODU_VOLTAGE_OFFSET = 35
 C3_20B0_EXV_CURRENT_OFFSET = 37
 C3_20B0_ODU_MODEL_OFFSET = 39
+C3_20B0_SV3_OPEN_OFFSET = 82
 C3_20B0_TEMP_T1_OFFSET = 92
 C3_20B0_TEMP_TW2_OFFSET = 94
 C3_20B0_TEMP_T2_OFFSET = 96
@@ -1028,6 +1029,7 @@ C3_2F10_DC_BUS_VOLTAGE_OFFSET = 141
 C3_2F10_DC_CURRENT_OFFSET = 143
 C3_2F10_SV1_OPEN_OFFSET = 145
 C3_2F10_SV2_OPEN_OFFSET = 146
+C3_2F10_SV3_OPEN_OFFSET = 147
 C3_2F10_PUMP_I_RUNNING_OFFSET = 148
 C3_2F10_PUMP_O_RUNNING_OFFSET = 149
 C3_2F10_PUMP_D_RUNNING_OFFSET = 150
@@ -1044,6 +1046,11 @@ def _read_u16_be(body: bytearray, offset: int) -> int:
 def _read_u32_be(body: bytearray, offset: int) -> int:
     """Read an unsigned big-endian 32-bit value."""
     return int.from_bytes(body[offset : offset + C3_X00_U32_LENGTH], byteorder="big")
+
+
+def _parse_c3_x00_on_off(raw: int) -> bool | None:
+    """Decode an OnOff byte without treating invalid values as active."""
+    return bool(raw) if raw in (0, 1) else None
 
 
 def _parse_c3_2010_temperature(body: bytearray, offset: int) -> float:
@@ -1722,6 +1729,8 @@ class C3X0020B0TelemetryBody(MessageBody):
             self.exv_current = _read_u16_be(body, C3_20B0_EXV_CURRENT_OFFSET)
         if len(body) > C3_20B0_ODU_MODEL_OFFSET:
             self.odu_model = body[C3_20B0_ODU_MODEL_OFFSET]
+        if body[FORMAT_OFFSET] == 0 and len(body) > C3_20B0_SV3_OPEN_OFFSET:
+            self.sv3_open = _parse_c3_x00_on_off(body[C3_20B0_SV3_OPEN_OFFSET])
         if len(body) >= C3_20B0_TEMP_T1_OFFSET + C3_X00_U16_LENGTH:
             self.temp_t1 = _parse_c3_x00_signed_temperature(
                 body,
@@ -1877,6 +1886,8 @@ class C3X002F10TelemetryBody(MessageBody):
             self.sv1_open = bool(body[C3_2F10_SV1_OPEN_OFFSET])
         if len(body) > C3_2F10_SV2_OPEN_OFFSET:
             self.sv2_open = bool(body[C3_2F10_SV2_OPEN_OFFSET])
+        if body[FORMAT_OFFSET] == 0 and len(body) > C3_2F10_SV3_OPEN_OFFSET:
+            self.sv3_open = _parse_c3_x00_on_off(body[C3_2F10_SV3_OPEN_OFFSET])
         if len(body) > C3_2F10_PUMP_I_RUNNING_OFFSET:
             self.pump_i_running = bool(body[C3_2F10_PUMP_I_RUNNING_OFFSET])
         if len(body) > C3_2F10_PUMP_O_RUNNING_OFFSET:
@@ -2304,7 +2315,7 @@ class MessageC3Response(MessageResponse):
     pump_o_running: bool
     pump_d_running: bool
     pump_c_running: bool
-    sv3_open: bool
+    sv3_open: bool | None
     crankcase_heater_on: bool
     pump_s_running: bool
     alarm_on: bool

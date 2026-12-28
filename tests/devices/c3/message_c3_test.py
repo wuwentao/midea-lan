@@ -626,6 +626,10 @@ class TestMessageC3Response:
             ("20b0", 35, "1234", "odu_voltage", 0x1234),
             ("20b0", 37, "1234", "exv_current", 0x1234),
             ("20b0", 39, "0c", "odu_model", 12),
+            ("20b0", 82, "00", "sv3_open", False),
+            ("20b0", 82, "01", "sv3_open", True),
+            ("20b0", 82, "02", "sv3_open", None),
+            ("20b0", 82, "ff", "sv3_open", None),
             ("20b0", 92, "0123", "temp_t1", 29.1),
             ("20b0", 94, "0123", "temp_tw2", 29.1),
             ("20b0", 96, "0123", "temp_t2", 29.1),
@@ -669,6 +673,10 @@ class TestMessageC3Response:
             ("2f10", 143, "0258", "dc_current", 6.0),
             ("2f10", 145, "01", "sv1_open", True),
             ("2f10", 146, "01", "sv2_open", True),
+            ("2f10", 147, "00", "sv3_open", False),
+            ("2f10", 147, "01", "sv3_open", True),
+            ("2f10", 147, "02", "sv3_open", None),
+            ("2f10", 147, "ff", "sv3_open", None),
             ("2f10", 148, "01", "pump_i_running", True),
             ("2f10", 149, "01", "pump_o_running", True),
             ("2f10", 150, "01", "pump_d_running", True),
@@ -706,6 +714,36 @@ class TestMessageC3Response:
             assert getattr(response, attribute) == expected
         else:
             assert not hasattr(response, attribute)
+
+    @pytest.mark.parametrize(("command", "offset"), [("20b0", 82), ("2f10", 147)])
+    @pytest.mark.parametrize(
+        ("model", "format_code", "message_type"),
+        [
+            ("17100007", 1, MessageType.notify1),
+            ("17100007", 2, MessageType.notify1),
+            ("17100003", 0, MessageType.notify1),
+            ("17100007", 0, MessageType.set),
+        ],
+    )
+    def test_message_x00_sv3_ignores_unverified_layouts(
+        self,
+        command: str,
+        offset: int,
+        model: str,
+        format_code: int,
+        message_type: MessageType,
+    ) -> None:
+        """Only sequential status telemetry for the verified model carries SV3."""
+        self.header[-1] = message_type
+        body = bytearray(offset + 1)
+        body[1:3] = bytes.fromhex(command)
+        body[7] = format_code
+        body[offset] = 1
+        response = MessageC3Response(
+            bytes(self.header + body + bytes([0x00])),
+            model=model,
+        )
+        assert not hasattr(response, "sv3_open")
 
     @pytest.mark.parametrize(
         ("command", "offset"),

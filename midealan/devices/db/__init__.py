@@ -2,6 +2,7 @@
 
 import logging
 from enum import StrEnum
+from threading import RLock
 from typing import Any, ClassVar, Unpack
 
 from midealan.const import DeviceType
@@ -10,7 +11,7 @@ from midealan.devices.toshiba import (
     TOSHIBA_WASHER_STATUS_RUNNING,
     decode_toshiba_washer_status,
 )
-from midealan.exceptions import ValueWrongType
+from midealan.exceptions import SocketException, ValueWrongType
 from midealan.message import MessageRequest, MessageType, ToshibaFrame
 
 from .message import (
@@ -322,6 +323,10 @@ class MideaDBDevice(MideaDevice):
             },
         )
 
+        # HA setters can run in a worker while the stream loop decodes status.
+        # Only synchronous validation and send scheduling hold this lock.
+        self._control_lock = RLock()
+        self._control_epoch = 0
         is_v41 = any(
             self.subtype == subtype and model in (self.model, self.sn8)
             for model, subtype in V41_PROFILES
@@ -367,7 +372,8 @@ class MideaDBDevice(MideaDevice):
 
     def get_parameter_options(self, attr: str) -> list[str]:
         """Return verified model options, including actual-minute time choices."""
-        return self._controls.options(attr) if self._controls is not None else []
+        with self._control_lock:
+            return self._controls.options(attr) if self._controls is not None else []
 
     def build_query(self) -> list[MessageRequest]:
         """Midea DB device build query."""
@@ -377,6 +383,12 @@ class MideaDBDevice(MideaDevice):
 
     def process_message(self, msg: bytes) -> dict[str, Any]:
         """Midea DB device process message."""
+        with self._control_lock:
+            self._control_epoch += 1
+            return self._process_db_message(msg)
+
+    def _process_db_message(self, msg: bytes) -> dict[str, Any]:
+        """Decode and publish one report as a single operation."""
         status = self.process_toshiba_message(msg)
         if status is not None:
             return status
@@ -498,6 +510,34 @@ class MideaDBDevice(MideaDevice):
 
     def set_attribute(self, attr: str, value: bool | float | str) -> None:
         """Midea DB device set attribute."""
+        with self._control_lock:
+            self._set_db_attribute(attr, value)
+
+    def _dispatch_control(self, command: MessageRequest) -> None:
+        """Invalidate v41 standby state for edits and operational transitions."""
+        controls = self._controls
+        if not isinstance(controls, V41Controls):
+            self.build_send(command)
+            return
+        key = ControlAttributes.parameter_controls_available
+        previous = controls.body
+        available = controls.attributes[key]
+        self._control_epoch += 1
+        epoch = self._control_epoch
+        self._attributes.update(controls.suspend_edits())
+        try:
+            self.build_send(command)
+        except SocketException:
+            # A synchronous missing-stream error precedes the write. A failed
+            # follow-up query or a newer callback must never roll back a send.
+            if self._control_epoch == epoch:
+                controls.body = previous
+                controls.attributes[key] = available
+                self._attributes[key] = available
+            raise
+
+    def _set_db_attribute(self, attr: str, value: bool | float | str) -> None:
+        """Validate and schedule a command against the locked snapshot."""
         if self._v41_readonly and attr in (
             DeviceAttributes.power,
             DeviceAttributes.start,
@@ -510,9 +550,7 @@ class MideaDBDevice(MideaDevice):
                 value,
                 self._message_protocol_version,
             )
-            if isinstance(self._controls, V41Controls):
-                self._attributes.update(self._controls.suspend_edits())
-            self.build_send(message_set)
+            self._dispatch_control(message_set)
             self.build_send(MessageQuery(self._message_protocol_version))
             return
         if not isinstance(value, bool):
@@ -521,7 +559,7 @@ class MideaDBDevice(MideaDevice):
         if attr == DeviceAttributes.power:
             message = MessagePower(self._message_protocol_version)
             message.power = value
-            self.build_send(message)
+            self._dispatch_control(message)
         elif attr == DeviceAttributes.start:
             if self._controls is not None and not isinstance(
                 self._controls,
@@ -546,7 +584,7 @@ class MideaDBDevice(MideaDevice):
             message = MessageStart(self._message_protocol_version)
             message.start = value
             message.washing_data = self._attributes[DeviceAttributes.washing_data]
-            self.build_send(message)
+            self._dispatch_control(message)
 
 
 class MideaAppliance(MideaDBDevice):

@@ -20,7 +20,7 @@ from midealan.devices.db.message import (
     V41Controls,
     parameter_body,
 )
-from midealan.exceptions import ValueWrongType
+from midealan.exceptions import SocketException, ValueWrongType
 from midealan.message import MessageType, ToshibaMessageRequest, encode_toshiba_frame
 
 DB_BODY = bytes.fromhex(
@@ -940,3 +940,59 @@ def test_v41_waits_for_confirmation_between_edits() -> None:
         device.process_message(frame(status))
         device.set_attribute("fresh_air_time", "2")
         assert send.call_count == 5
+
+
+@pytest.mark.parametrize(("attribute", "value"), [("start", True), ("power", False)])
+def test_v41_transition_consumes_standby(attribute: str, value: bool) -> None:
+    """No edits may follow a start or power-off on the same standby report."""
+    device = MideaDBDevice(customize="", **device_args("38130798", 12376))
+    device.process_message(frame(TD100_MIXED))
+    with patch.object(device, "build_send") as send:
+        device.set_attribute(attribute, value)
+        with pytest.raises(ValueError, match="standby"):
+            device.set_attribute("softener_control", "l2")
+        send.assert_called_once()
+
+
+def test_v41_failed_dispatch_and_failed_query() -> None:
+    """Only a synchronous pre-write failure can restore the consumed report."""
+    device = MideaDBDevice(customize="", **device_args("38130798", 12376))
+    device.process_message(frame(TD100_MIXED))
+    with pytest.raises(SocketException):
+        device.set_attribute("softener_control", "l2")
+    assert device.get_attribute("parameter_controls_available") is True
+    assert device.get_parameter_options("wash_time_control") == [
+        "11",
+        "14",
+        "19",
+        "24",
+        "29",
+    ]
+    with (
+        patch.object(device, "build_send", side_effect=[None, SocketException()]),
+        pytest.raises(SocketException),
+    ):
+        device.set_attribute("softener_control", "l2")
+    assert device.get_attribute("parameter_controls_available") is False
+    assert device.get_parameter_options("wash_time_control") == []
+
+
+def test_v41_failed_dispatch_keeps_new_report() -> None:
+    """A synchronous status callback during dispatch supersedes the old report."""
+    device = MideaDBDevice(customize="", **device_args("38130798", 12376))
+    device.process_message(frame(TD100_MIXED))
+
+    def fail_after_report(_command: MessageParameters) -> None:
+        newer = bytearray(TD100_MIXED)
+        newer[2] = 2
+        device.process_message(frame(newer))
+        raise SocketException
+
+    with (
+        patch.object(device, "build_send", side_effect=fail_after_report),
+        pytest.raises(SocketException),
+    ):
+        device.set_attribute("softener_control", "l2")
+    assert device.get_attribute("parameter_controls_available") is False
+    with pytest.raises(ValueError, match="standby"):
+        device.set_attribute("softener_control", "l2")

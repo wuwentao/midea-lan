@@ -1,7 +1,7 @@
 """Test DB Device."""
 
 import logging
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -996,3 +996,45 @@ def test_v41_failed_dispatch_keeps_new_report() -> None:
     assert device.get_attribute("parameter_controls_available") is False
     with pytest.raises(ValueError, match="standby"):
         device.set_attribute("softener_control", "l2")
+
+
+def test_v41_reports_before_stream_write_cannot_confirm_edit() -> None:
+    """An earlier report or callback cannot reopen the gate for a queued write."""
+    device = MideaDBDevice(customize="", **device_args("38130798", 12376))
+    device.process_message(frame(TD100_MIXED))
+    with (
+        patch.object(device, "_writer", Mock()),
+        patch.object(device, "build_send") as send,
+    ):
+        device.set_attribute("softener_control", "l2")
+        sent = send.call_args_list[0].kwargs["on_sent"]
+        device.process_message(frame(TD100_MIXED))
+        assert device.get_attribute("parameter_controls_available") is False
+        with pytest.raises(ValueError, match="standby"):
+            device.set_attribute("program_control", "fast_wash")
+        with pytest.raises(ValueError, match="before start"):
+            device.set_attribute("start", True)
+        device.set_attribute("start", False)
+        paused = send.call_args.kwargs["on_sent"]
+        sent()
+        device.process_message(frame(TD100_MIXED))
+        assert device.get_attribute("parameter_controls_available") is False
+        paused()
+        assert device.get_attribute("parameter_controls_available") is False
+        device.process_message(frame(TD100_MIXED))
+        assert device.get_attribute("parameter_controls_available") is True
+
+
+def test_v41_reconnect_discards_unsent_write() -> None:
+    """A new connection can establish a fresh snapshot after a dropped send."""
+    device = MideaDBDevice(customize="", **device_args("38130798", 12376))
+    device.process_message(frame(TD100_MIXED))
+    with (
+        patch.object(device, "_writer", Mock()),
+        patch.object(device, "build_send") as send,
+    ):
+        device.set_attribute("softener_control", "l2")
+        sent = send.call_args_list[0].kwargs["on_sent"]
+    device.process_message(frame(TD100_MIXED))
+    sent()
+    assert device.get_attribute("parameter_controls_available") is True

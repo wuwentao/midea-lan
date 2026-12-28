@@ -327,6 +327,7 @@ class MideaDBDevice(MideaDevice):
         # Only synchronous validation and send scheduling hold this lock.
         self._control_lock = RLock()
         self._control_epoch = 0
+        self._pending_write: tuple[int, object] | None = None
         is_v41 = any(
             self.subtype == subtype and model in (self.model, self.sn8)
             for model, subtype in V41_PROFILES
@@ -440,6 +441,13 @@ class MideaDBDevice(MideaDevice):
                     self._attributes[attr] = value
                 new_status[str(attr)] = self._attributes[attr]
         if self._controls is not None and hasattr(message, "washing_data"):
+            if self._pending_write is not None:
+                # An executor queued the write. Reports on this stream are
+                # pre-command until the writer callback runs. A replacement
+                # stream drops queued writes and must accept its own status.
+                if self._pending_write[1] is self._writer:
+                    return new_status
+                self._pending_write = None
             controls = self._controls.update(message.body)
             self._attributes.update(controls)
             new_status.update({str(attr): value for attr, value in controls.items()})
@@ -525,9 +533,23 @@ class MideaDBDevice(MideaDevice):
         self._control_epoch += 1
         epoch = self._control_epoch
         self._attributes.update(controls.suspend_edits())
+        prior_pending = self._pending_write
+        writer = self._writer
+
+        def sent() -> None:
+            with self._control_lock:
+                # A later power or pause command may already be queued.
+                if self._pending_write is not None and self._pending_write[0] == epoch:
+                    self._pending_write = None
+
         try:
-            self.build_send(command)
+            if writer is None:
+                self.build_send(command)
+            else:
+                self._pending_write = (epoch, writer)
+                self.build_send(command, on_sent=sent)
         except SocketException:
+            self._pending_write = prior_pending
             # A synchronous missing-stream error precedes the write. A failed
             # follow-up query or a newer callback must never roll back a send.
             if self._control_epoch == epoch:

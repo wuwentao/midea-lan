@@ -4734,6 +4734,53 @@ class TestMideaDeviceLegacy:
         writer_b.close.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_v1_inline_write_failure_propagates(self) -> None:
+        """An on-loop V1 write failure remains visible to its caller."""
+        writer = MagicMock()
+        writer.write.side_effect = RuntimeError("transport closed")
+        self.device._writer = writer
+        self.device._stream_loop = asyncio.get_running_loop()
+
+        with pytest.raises(RuntimeError, match="transport closed"):
+            self.device.build_send(MessageQueryAppliance(DeviceType.AC))
+
+        assert self.device._writer is writer
+        writer.close.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_v1_inline_send_drops_replaced_stream(self) -> None:
+        """An inline send revalidates its snapshot immediately before writing."""
+        writer_a, writer_b = MagicMock(), MagicMock()
+        loop = asyncio.get_running_loop()
+        self.device._writer = writer_a
+        self.device._stream_loop = loop
+        build_frame = self.device._build_current_v1_frame
+
+        def replace_before_build(
+            expected_writer: asyncio.StreamWriter,
+            expected_loop: asyncio.AbstractEventLoop,
+            expected_session: LegacySession | None,
+            data: bytes,
+        ) -> bytes | None:
+            self.device._writer = writer_b
+            return build_frame(
+                expected_writer,
+                expected_loop,
+                expected_session,
+                data,
+            )
+
+        with patch.object(
+            self.device,
+            "_build_current_v1_frame",
+            side_effect=replace_before_build,
+        ):
+            self.device.send_message_v2(b"frame")
+
+        writer_a.write.assert_not_called()
+        writer_b.write.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_authenticate_legacy_fallback(self) -> None:
         """A whole login reply that rejects the login keeps the plain V1 transport."""
         _, writer = self._install_login_streams(_login_reply(11))

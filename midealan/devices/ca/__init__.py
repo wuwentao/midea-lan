@@ -250,13 +250,19 @@ class MideaCADevice(MideaDevice):
             new_status[DeviceAttributes.variable_mode] = mode
         return new_status
 
-    def close_socket(self) -> None:
+    def _close_socket(
+        self,
+        *,
+        expected_writer: asyncio.StreamWriter | None = None,
+    ) -> bool:
         """Clear cached mode state when the transport is disconnected."""
         loop = self._stream_loop
+        closed = False
         try:
-            super().close_socket()
+            closed = super()._close_socket(expected_writer=expected_writer)
+            return closed
         finally:
-            if loop is not None and loop.is_running():
+            if closed and loop is not None and loop.is_running():
                 try:
                     running: asyncio.AbstractEventLoop | None = (
                         asyncio.get_running_loop()
@@ -267,7 +273,7 @@ class MideaCADevice(MideaDevice):
                     loop.call_soon_threadsafe(self._clear_ca_mode_queries)
                 else:
                     self._clear_ca_mode_queries()
-            else:
+            elif closed:
                 self._clear_ca_mode_queries()
 
     def _clear_ca_mode_queries(self) -> None:

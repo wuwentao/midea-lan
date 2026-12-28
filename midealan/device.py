@@ -1150,7 +1150,14 @@ class MideaDevice:
                 on_sent,
             )
             return
-        self._run_scheduled_v1_send(writer, loop, session, data, on_sent)
+        frame = self._build_current_v1_frame(writer, loop, session, data)
+        if frame is None:
+            return
+        # Inline callers rely on synchronous write failures to trigger their
+        # rollback. Only deferred, fire-and-forget sends suppress exceptions.
+        writer.write(frame)
+        if on_sent is not None:
+            on_sent()
 
     def _run_scheduled_v1_send(
         self,
@@ -1161,6 +1168,26 @@ class MideaDevice:
         on_sent: Callable[[], None] | None,
     ) -> None:
         """Revalidate the captured V1 mode and stream before writing."""
+        frame = self._build_current_v1_frame(
+            expected_writer,
+            expected_loop,
+            expected_session,
+            data,
+        )
+        if frame is None:
+            return
+        # Reuse the normal deferred-send failure handling. In particular,
+        # invoke on_sent outside the non-reentrant stream-state lock.
+        self._run_scheduled_send(expected_writer, lambda: frame, on_sent)
+
+    def _build_current_v1_frame(
+        self,
+        expected_writer: asyncio.StreamWriter,
+        expected_loop: asyncio.AbstractEventLoop,
+        expected_session: LegacySession | None,
+        data: bytes,
+    ) -> bytes | None:
+        """Build a V1 frame only while its captured transport is current."""
         with self._stream_state_lock:
             if (
                 self._writer is not expected_writer
@@ -1169,15 +1196,12 @@ class MideaDevice:
                 or self._legacy_session is not expected_session
             ):
                 _LOGGER.debug("[%s] Dropping stale V1 send", self._device_id)
-                return
-            frame = (
+                return None
+            return (
                 build_data(expected_session, data)
                 if expected_session is not None
                 else data
             )
-        # Reuse the normal scheduled-send failure handling. In particular,
-        # invoke on_sent outside the non-reentrant stream-state lock.
-        self._run_scheduled_send(expected_writer, lambda: frame, on_sent)
 
     def send_message_v3(
         self,

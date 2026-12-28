@@ -405,6 +405,28 @@ def test_scheduled_send_failure_runs_ca_close_cleanup() -> None:
     writer.close.assert_called_once_with()
 
 
+@pytest.mark.asyncio
+async def test_conditional_close_clears_waiters_when_update_raises() -> None:
+    """An availability callback failure cannot strand a detached CA waiter."""
+    device = _device()
+    writer = Mock()
+    device._writer = writer
+    device._stream_loop = asyncio.get_running_loop()
+    device._is_run = True
+    device._available = True
+    future = device._stream_loop.create_future()
+    device._ca_x00_queries.append(future)
+    device.register_update(Mock(side_effect=RuntimeError("update failed")))
+
+    with pytest.raises(RuntimeError, match="update failed"):
+        device._close_socket(expected_writer=writer)
+
+    writer.close.assert_called_once_with()
+    assert future.cancelled()
+    assert not device._ca_x00_queries
+    assert device._writer is None
+
+
 def test_conditional_close_ignores_stale_writer_and_waiters() -> None:
     """A stale failure cannot close a replacement or cancel its waiter."""
     device = _device()

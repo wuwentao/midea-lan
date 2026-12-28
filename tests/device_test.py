@@ -5033,6 +5033,7 @@ class TestMideaDeviceLegacy:
             + _legacy_reply(0x8020, 0, network_frame)
             + _legacy_reply(0x8020, 0, b"\xaa\x01")
             + _legacy_reply(0x8020, 0)
+            + _legacy_reply(0x8020, 6044)
         )
         with patch.object(
             self.device,
@@ -5041,11 +5042,69 @@ class TestMideaDeviceLegacy:
         ) as process:
             assert self.device.parse_message(replies[:30]) == MessageResult.PADDING
             assert self.device.parse_message(replies[30:]) == MessageResult.SUCCESS
-            # An empty reply only means that the appliance did not answer.
             empty = _legacy_reply(0x8020, 0)
-            assert self.device.parse_message(empty) == MessageResult.TIMEOUT
+            timeout = _legacy_reply(0x8020, 6044)
+            assert self.device.parse_message(empty) == MessageResult.MODULE_REPLY
+            assert self.device.parse_message(empty + timeout) == MessageResult.TIMEOUT
+            assert self.device.parse_message(timeout + empty) == MessageResult.TIMEOUT
+            login = _legacy_reply(0x8004, 0)
+            assert self.device.parse_message(login) == MessageResult.PADDING
         process.assert_called_once_with(status_frame)
         assert self.device._buffer == b""
+
+    @pytest.mark.asyncio
+    async def test_probe_module_only_replies_allow_retry(self) -> None:
+        """Module-only replies neither complete a probe nor suppress its retry."""
+        self.device._legacy_session = _LEGACY_SESSION
+        self.device._reader = MagicMock()
+        status = bytes.fromhex("aa22ac00000000000303c0")
+        self.device._reader.read = AsyncMock(
+            side_effect=[
+                _legacy_reply(0x8020, 0),
+                _legacy_reply(0x8020, 11, status),
+                _legacy_reply(0x8020, 6044, status),
+                _legacy_reply(0x8020, 0, bytes.fromhex("aa1eac0000000000030d01")),
+                TimeoutError(),
+                _legacy_reply(0x8020, 0, status),
+            ],
+        )
+        cmd = MessageQueryAppliance(DeviceType.AC)
+        with (
+            patch.object(self.device, "build_send") as send,
+            patch.object(self.device, "_dispatch_appliance_frame") as dispatch,
+        ):
+            assert await self.device._probe_query_reply(cmd, []) == (0, False)
+        send.assert_called_once_with(cmd, query=True)
+        dispatch.assert_called_once_with(status)
+        assert not self.device._unsupported_protocol
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            _legacy_reply(0x8020, 6044),
+            _legacy_reply(0x8020, 0, bytes.fromhex("aa1eac0000000000030d01")),
+        ],
+    )
+    async def test_module_reply_keeps_stream_alive(self, reply: bytes) -> None:
+        """A module reply resets the consecutive read timeout count."""
+        self.device._legacy_session = _LEGACY_SESSION
+        self.device._is_run = True
+        self.device._reader = MagicMock()
+        reads = [TimeoutError()] * (RESPONSE_TIMEOUT - 1) + [reply, TimeoutError(), b""]
+        self.device._reader.read = AsyncMock(side_effect=reads)
+
+        def stop() -> None:
+            self.device._is_run = False
+
+        with (
+            patch.object(self.device, "_connect_loop"),
+            patch.object(self.device, "_check_refresh"),
+            patch.object(self.device, "_check_heartbeat"),
+            patch.object(self.device, "close_socket", side_effect=stop),
+        ):
+            await self.device._supervise()
+        assert self.device._reader.read.await_count == len(reads)
 
     def test_parse_legacy_message_rejects_signature(self) -> None:
         """A data reply with a wrong signature is not dispatched."""
@@ -5059,32 +5118,64 @@ class TestMideaDeviceLegacy:
         process.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_probe_empty_reply_is_final(self) -> None:
-        """An empty V1 reply marks the probe unsupported without a retry."""
+    async def test_probe_no_appliance_reply_is_final(self) -> None:
+        """Only the module's explicit no-appliance report stops the probe."""
         self.device._legacy_session = _LEGACY_SESSION
         self.device._reader = MagicMock()
-        self.device._reader.read = AsyncMock(return_value=_legacy_reply(0x8020, 0))
+        self.device._reader.read = AsyncMock(return_value=_legacy_reply(0x8020, 6044))
         cmd = MessageQueryAppliance(DeviceType.AC)
         with patch.object(self.device, "build_send") as send:
             assert await self.device._probe_query_reply(cmd, []) == (0, True)
         send.assert_not_called()
         assert "MessageQueryAppliance" in self.device._unsupported_protocol
 
-    def test_send_heartbeat_legacy(self) -> None:
-        """A V1 session gets a status query if no refresh ran for 60 s."""
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("direct", [True, False])
+    async def test_send_heartbeat_legacy(self, *, direct: bool) -> None:
+        """Both direct and supervised connections schedule a due status query."""
         self.device._legacy_session = _LEGACY_SESSION
-        with (
-            patch.object(self.device, "send_message") as send,
-            patch.object(self.device, "queue_refresh") as refresh,
-        ):
+        self.device._stream_loop = asyncio.get_running_loop()
+        if not direct:
+            self.device._loop = asyncio.get_running_loop()
+            self.device._is_run = True
+        with patch.object(self.device, "_run_refresh") as refresh:
             self.device._previous_refresh = time.time() - 30
             self.device.send_heartbeat()
-            refresh.assert_not_called()
-            # A refresh interval above 60 s, or refresh off.
-            self.device._previous_refresh = time.time() - 60
+            refresh.assert_not_awaited()
+            self.device._previous_refresh = time.time() - 61
+            await asyncio.to_thread(self.device.send_heartbeat)
+            task = self.device._refresh_task
+            assert task is not None
+            await task
             self.device.send_heartbeat()
-            refresh.assert_called_once()
-            # The keepalive counts as a refresh.
+            assert self.device._refresh_task is task
+            refresh.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_legacy_keepalive_drops_stale_work(self) -> None:
+        """A queued refresh must not execute on a replacement connection."""
+        self.device._legacy_session = _LEGACY_SESSION
+        self.device._stream_loop = asyncio.get_running_loop()
+        with patch.object(self.device, "_run_refresh") as refresh:
             self.device.send_heartbeat()
-            refresh.assert_called_once()
-        send.assert_not_called()
+            task = self.device._refresh_task
+            assert task is not None
+            self.device._previous_refresh = 0
+            self.device.send_heartbeat()
+            assert self.device._previous_refresh == 0
+            self.device._legacy_session = None
+            self.device._queue_legacy_keepalive(_LEGACY_SESSION)
+            await task
+            refresh.assert_not_awaited()
+
+    def test_direct_keepalive_closed_loop(self) -> None:
+        """Failed scheduling must not defer another keepalive."""
+        self.device._legacy_session = _LEGACY_SESSION
+        self.device.send_heartbeat()
+        assert self.device._previous_refresh == 0
+        loop = MagicMock()
+        loop.call_soon_threadsafe.side_effect = RuntimeError
+        self.device._stream_loop = loop
+        self.device.send_heartbeat()
+        loop.call_soon_threadsafe.assert_called_once()
+        assert self.device._previous_refresh == 0

@@ -229,15 +229,20 @@ def fetch_frames(buffer: bytes) -> tuple[list[bytes], bytes]:
     return frames, bytes(buffer)
 
 
+def is_data_reply(frame: bytes) -> bool:
+    """Identify a data reply before interpreting its result."""
+    return _frame_type(frame) == LEGACY_DATA_REPLY_TYPE
+
+
 def frame_payload(frame: bytes, session: LegacySession) -> bytes | None:
     """Return the appliance frame of a successful data reply.
 
-    Return None for a frame of another type. Return an empty result if the
-    appliance did not answer the query. The module then sends an error result
-    (seen: 6044) and no payload. Raises MessageWrongFormat if a data reply has
+    Only a payload-free 6044 reports a missing appliance reply (empty bytes).
+    Return None for other module results, empty successes and unrelated frames.
+    Raises MessageWrongFormat if a data reply has
     a wrong structure, another session ID or a wrong signature.
     """
-    if _frame_type(frame) != LEGACY_DATA_REPLY_TYPE:
+    if not is_data_reply(frame):
         return None
     _check_reply_structure(frame, LEGACY_DATA_REPLY_TYPE)
     if frame[_MESSAGE_ID_SLICE] != session.session_id:
@@ -251,6 +256,6 @@ def frame_payload(frame: bytes, session: LegacySession) -> bytes | None:
         return b""
     if _md5(body, session.key) != frame[-LEGACY_SIGNATURE_LENGTH:]:
         raise MessageWrongFormat("legacy reply with a wrong signature")
-    if result != LEGACY_RESULT_OK:
-        return b""
+    if result != LEGACY_RESULT_OK or not payload:
+        return None
     return bytes(payload)

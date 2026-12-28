@@ -544,7 +544,8 @@ def _parse_discover_response(
         )
         response = get_device_info(ip, int(port), sn, deadline=deadline)
         device_id = get_id_from_response(response)
-        if not device_id:
+        # An unanswered ordinary V1 probe still supplies the serial via UDP.
+        if not device_id and is_login_reply_header(bytes(response)):
             raise ElementMissing
         if len(sn) == SERIAL_TYPE1_LENGTH:
             model = sn[9:17]
@@ -777,11 +778,8 @@ def get_device_info(
         retry_deadline = now + (deadline - now) / 2
         login = build_login(sn)
         response = _request_device_info(device_ip, device_port, login, retry_deadline)
-        try:
-            parse_login_reply(bytes(response), login)
-        except MideaLanError:
-            _LOGGER.debug("Invalid SK-101 discovery login reply from %s", device_ip)
-            return bytearray()
+        # Propagate failed retries so the scan skips this SK-101 announcement.
+        parse_login_reply(bytes(response), login)
     return response
 
 

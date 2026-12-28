@@ -250,31 +250,17 @@ class MideaCADevice(MideaDevice):
             new_status[DeviceAttributes.variable_mode] = mode
         return new_status
 
-    def _close_socket(
-        self,
-        *,
-        expected_writer: asyncio.StreamWriter | None = None,
-    ) -> bool:
-        """Clear cached mode state when the transport is disconnected."""
-        loop = self._stream_loop
-        closed = False
-        try:
-            closed = super()._close_socket(expected_writer=expected_writer)
-            return closed
-        finally:
-            if closed and loop is not None and loop.is_running():
-                try:
-                    running: asyncio.AbstractEventLoop | None = (
-                        asyncio.get_running_loop()
-                    )
-                except RuntimeError:
-                    running = None
-                if running is not loop:
-                    loop.call_soon_threadsafe(self._clear_ca_mode_queries)
-                else:
-                    self._clear_ca_mode_queries()
-            elif closed:
-                self._clear_ca_mode_queries()
+    def _on_stream_detached(self, loop: asyncio.AbstractEventLoop | None) -> None:
+        """Cancel mode queries on the detached stream's owning loop."""
+        if loop is not None and loop.is_running():
+            try:
+                running: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not loop:
+                loop.call_soon_threadsafe(self._clear_ca_mode_queries)
+                return
+        self._clear_ca_mode_queries()
 
     def _clear_ca_mode_queries(self) -> None:
         """Cancel outstanding response waiters on their owning event loop."""

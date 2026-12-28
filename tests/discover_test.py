@@ -25,7 +25,7 @@ from midealan.discover import (
     get_device_info,
     get_id_from_response,
 )
-from midealan.exceptions import ElementMissing
+from midealan.exceptions import ElementMissing, MessageWrongFormat
 from midealan.legacy import build_login
 from midealan.security import LocalSecurity
 
@@ -508,8 +508,19 @@ class TestSupportVerdict:
         }
 
     def test_parse_v1_missing_id(self) -> None:
-        """A failed discovery login must not register device ID zero."""
+        """Keep the UDP metadata for ordinary V1 devices that do not answer."""
         with patch("midealan.discover.get_device_info", return_value=bytearray()):
+            sock = _mock_sock_with(V1_XML % SN_TYPE1)
+            device_id, device = _parse_discover_response(sock, {})
+        assert device is not None
+        assert device_id == device["device_id"] == 0
+        assert device["sn"] == SN_TYPE1.decode()
+        assert device["model"] == "12345678"
+
+    def test_parse_v1_login_missing_id(self) -> None:
+        """A successful SK-101 login without a usable ID must be skipped."""
+        reply = _accepted_login().replace(b"12345678", b"00000000")
+        with patch("midealan.discover.get_device_info", return_value=bytearray(reply)):
             sock = _mock_sock_with(V1_XML % SN_TYPE1)
             with pytest.raises(ElementMissing):
                 _parse_discover_response(sock, {})
@@ -889,11 +900,18 @@ class TestGetDeviceInfo:
     def test_get_device_info_rejects_unrelated_login(self) -> None:
         """Even valid XML must belong to this request."""
         unrelated = _accepted_login()[:-16] + bytes([1]) * 16
-        response, _ = self._get_device_info(
-            "SN",
-            [_legacy_device_info_reply(11), unrelated],
-        )
-        assert not response
+        with pytest.raises(MessageWrongFormat, match="another request"):
+            self._get_device_info("SN", [_legacy_device_info_reply(11), unrelated])
+
+    def test_parse_v1_unanswered_login(self) -> None:
+        """An unanswered SK-101 retry must not register device ID zero."""
+        with patch(
+            "midealan.discover._request_device_info",
+            side_effect=[bytearray(_legacy_device_info_reply(11)), bytearray()],
+        ):
+            sock = _mock_sock_with(V1_XML % SN_TYPE1)
+            with pytest.raises(MessageWrongFormat, match="wrong length"):
+                _parse_discover_response(sock, {}, deadline=10.0)
 
     def test_get_device_info_limits_retry(self) -> None:
         """The retry cannot consume all remaining discovery time."""

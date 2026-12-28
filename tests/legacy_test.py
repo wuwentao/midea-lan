@@ -154,13 +154,14 @@ class TestLegacy:
         reply_type = LEGACY_DATA_TYPE | LEGACY_REPLY_BIT
         frame = _reply(reply_type, 0, b"\xaa\x22")
         assert frame_payload(frame, _SESSION) == b"\xaa\x22"
-        # An empty payload: the appliance did not answer the query.
-        assert frame_payload(_reply(reply_type, 0), _SESSION) == b""
+        # Only a payload-free 6044 signals that the appliance did not answer.
+        assert frame_payload(_reply(reply_type, 0), _SESSION) is None
+        assert frame_payload(_reply(reply_type, 6044, b"data"), _SESSION) is None
         assert (
             frame_payload(_reply(reply_type, 6044, signature=bytes(16)), _SESSION)
             == b""
         )
-        assert frame_payload(_reply(reply_type, 11, b"\xaa", None), _SESSION) == b""
+        assert frame_payload(_reply(reply_type, 11, b"\xaa", None), _SESSION) is None
         assert frame_payload(_reply(0x8004, 0, b"\xaa\x22"), _SESSION) is None
         assert frame_result(_reply(reply_type, 11)) == 11
 

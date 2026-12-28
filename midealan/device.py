@@ -24,6 +24,7 @@ from .legacy import (
     frame_length,
     frame_payload,
     frame_result,
+    is_data_reply,
     parse_login_reply,
 )
 from .message import (
@@ -192,6 +193,7 @@ class MessageResult(IntEnum):
 
     PADDING = 0
     SUCCESS = 1
+    MODULE_REPLY = 2
     UNKNOWN = 96
     UNEXPECTED = 97
     TIMEOUT = 98
@@ -1584,7 +1586,11 @@ class MideaDevice:
             # Prevent infinite loop: keep reading only while frames are still
             # arriving (a partial frame, or a non-matching frame a strict device
             # chooses to wait past); anything else is an unexpected reply.
-            if result in (MessageResult.PADDING, MessageResult.SUCCESS):
+            if result in (
+                MessageResult.PADDING,
+                MessageResult.MODULE_REPLY,
+                MessageResult.SUCCESS,
+            ):
                 continue
             raise ResponseException
 
@@ -2144,12 +2150,15 @@ class MideaDevice:
             payload = frame_payload(frame, session)
             if payload == b"":
                 # The module gave up on the appliance: the query has no reply.
-                if result == MessageResult.PADDING:
+                if result != MessageResult.SUCCESS:
                     result = MessageResult.TIMEOUT
                 continue
             # The module also forwards frames such as the 0x0D network status,
             # which no device message decodes.
             if payload is None or not _is_appliance_message(payload):
+                # A verified module reply proves transport liveness only.
+                if result == MessageResult.PADDING and is_data_reply(frame):
+                    result = MessageResult.MODULE_REPLY
                 _LOGGER.debug("[%s] Ignored V1 frame %s", self._device_id, frame.hex())
             else:
                 self._dispatch_appliance_frame(bytearray(payload))
@@ -2387,16 +2396,33 @@ class MideaDevice:
             frame = self._tls_codec.encode(b"", MSG_TYPE_HEARTBEAT)
             self.send_message_v2(frame)
             return
-        if self._legacy_session is not None:
-            # The module has no known V1 heartbeat. A status query keeps the
-            # connection open, and a periodic refresh also counts as one.
-            now = time.time()
-            if now - self._previous_refresh >= LEGACY_KEEPALIVE_INTERVAL:
-                self._previous_refresh = now
-                self.queue_refresh()
+        with self._stream_state_lock:
+            session, loop = self._legacy_session, self._stream_loop
+        if session is not None:
+            # Direct connect() owns a stream loop but has no supervisor.
+            if loop is not None:
+                if _running_loop() is loop:
+                    self._queue_legacy_keepalive(session)
+                else:
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(self._queue_legacy_keepalive, session)
             return
         msg = PacketBuilder(self._device_id, bytearray([0x00])).finalize(msg_type=0)
         self.send_message(msg)
+
+    def _queue_legacy_keepalive(self, session: LegacySession) -> None:
+        """Schedule one status query on the loop that owns this SK-101 session."""
+        if self._legacy_session is not session or (
+            self._task is not None and not self._is_run
+        ):
+            return
+        now = time.time()
+        if now - self._previous_refresh < LEGACY_KEEPALIVE_INTERVAL:
+            return
+        if self._refresh_task is not None and not self._refresh_task.done():
+            return
+        self._refresh_task = asyncio.create_task(self._queued_refresh(session))
+        self._previous_refresh = now
 
     def register_update(self, update: Callable[[dict[str, Any]], None]) -> None:
         """Register update."""
@@ -2506,7 +2532,7 @@ class MideaDevice:
             return
         self._refresh_task = expected_loop.create_task(self._queued_refresh())
 
-    async def _queued_refresh(self) -> None:
+    async def _queued_refresh(self, session: LegacySession | None = None) -> None:
         """Run a queued refresh, logging transport errors instead of raising.
 
         A connection failure here is surfaced (and recovered) by the serve
@@ -2514,7 +2540,13 @@ class MideaDevice:
         than letting them escape to the loop's unhandled-task handler.
         """
         try:
-            await self.refresh_status()
+            if session is None:
+                await self.refresh_status()
+            else:
+                # A reconnect can supersede a keepalive while another query runs.
+                async with self._refresh_lock:
+                    if self._legacy_session is session:
+                        await self._run_refresh()
         except (OSError, SocketException, NoSupportedProtocol, ResponseException):
             _LOGGER.debug("[%s] Queued refresh failed", self._device_id)
 
@@ -2543,6 +2575,7 @@ class MideaDevice:
         with self._stream_state_lock:
             if expected_writer is not None and self._writer is not expected_writer:
                 return False
+            loop = self._stream_loop
             writer = self._writer
             self._reader = None
             self._writer = None
@@ -2556,6 +2589,17 @@ class MideaDevice:
             # Invalidate any cloud reply scheduled on the connection being torn
             # down, so it cannot dispatch into the next connection's state.
             self._cloud_send_generation += 1
+        try:
+            self._finish_socket_close(writer)
+        finally:
+            self._on_stream_detached(loop)
+        return True
+
+    def _on_stream_detached(self, loop: asyncio.AbstractEventLoop | None) -> None:
+        """Release device-specific waiters even when close callbacks raise."""
+
+    def _finish_socket_close(self, writer: asyncio.StreamWriter | None) -> None:
+        """Reset probe state and close a detached writer."""
         self._unsupported_protocol = []
         # Re-arm the appliance query too. It is cleared in pre_process_message
         # and was never set back, so a reconnected device would skip protocol
@@ -2578,7 +2622,6 @@ class MideaDevice:
             # keeps an explicit close() (which clears it first) silent.
             if self._is_run and self._available:
                 self.set_available(False)
-        return True
 
     def set_ip_address(self, ip_address: str) -> None:
         """Set IP address."""
@@ -2729,7 +2772,11 @@ class MideaDevice:
                     self._message_received()
                     # parse msg and update latest status
                     result = self.parse_message(msg)
-                    if result == MessageResult.SUCCESS:
+                    if result in (
+                        MessageResult.SUCCESS,
+                        MessageResult.MODULE_REPLY,
+                        MessageResult.TIMEOUT,
+                    ):
                         timeout_counter = 0
                     if result == MessageResult.ERROR:
                         _LOGGER.debug("[%s] Message 'ERROR' received", self._device_id)

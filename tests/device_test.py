@@ -5138,12 +5138,18 @@ class TestMideaDeviceLegacy:
         if not direct:
             self.device._loop = asyncio.get_running_loop()
             self.device._is_run = True
-        with patch.object(self.device, "_run_refresh") as refresh:
+        refreshed = asyncio.Event()
+        with patch.object(
+            self.device,
+            "_run_refresh",
+            side_effect=refreshed.set,
+        ) as refresh:
             self.device._previous_refresh = time.time() - 30
             self.device.send_heartbeat()
             refresh.assert_not_awaited()
             self.device._previous_refresh = time.time() - 61
             await asyncio.to_thread(self.device.send_heartbeat)
+            await asyncio.wait_for(refreshed.wait(), timeout=2)
             task = self.device._refresh_task
             assert task is not None
             await task

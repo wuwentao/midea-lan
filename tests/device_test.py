@@ -4552,8 +4552,10 @@ class TestMideaDeviceLegacy:
         return reader, writer
 
     @pytest.mark.asyncio
-    async def test_authenticate_legacy(self) -> None:
+    @pytest.mark.parametrize("model", ["DLFF2BV0", ""])
+    async def test_authenticate_legacy(self, model: str) -> None:
         """A successful login stores the session."""
+        self.device._model = model
         _, writer = self._install_login_streams(_login_reply())
         await self.device.authenticate_legacy()
         assert self.device._legacy_session == _LEGACY_SESSION
@@ -4923,6 +4925,49 @@ class TestMideaDeviceLegacy:
         with pytest.raises(SocketException):
             await self.device.authenticate_legacy()
         assert self.device._legacy_session is None
+
+    @pytest.mark.asyncio
+    async def test_superseded_login_preserves_availability(self) -> None:
+        """A newer checked connection finishes while the first login waits."""
+        first, second = MagicMock(), MagicMock()
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def login(reader: object, _request: bytes) -> None:
+            if reader is first:
+                started.set()
+                await resume.wait()
+
+        with (
+            patch(
+                "asyncio.open_connection",
+                side_effect=[(first, first), (second, second)],
+            ),
+            patch.object(self.device, "_read_legacy_session", side_effect=login),
+            patch.object(self.device, "refresh_status") as refresh,
+        ):
+            older = asyncio.create_task(self.device.connect(check_protocol=True))
+            await asyncio.wait_for(started.wait(), timeout=1)
+            assert await self.device.connect(check_protocol=True)
+            resume.set()
+            assert not await older
+        assert self.device.available
+        assert self.device._writer is second
+        first.close.assert_called_once()
+        second.close.assert_not_called()
+        refresh.assert_awaited_once_with(check_protocol=True)
+
+    @pytest.mark.asyncio
+    async def test_plain_v1_with_serial_skips_login(self) -> None:
+        """An ordinary V1 device can receive commands without answering a login."""
+        self.device._model = "OTHER"
+        self.device._serial_number = "K00OTHER00000000000000"
+        reader, writer = MagicMock(), MagicMock()
+        with patch("asyncio.open_connection", return_value=(reader, writer)):
+            assert await self.device.connect()
+        writer.write.assert_not_called()
+        reader.readexactly.assert_not_called()
+        self.device.build_send(MessageQueryAppliance(DeviceType.AC))
+        assert writer.write.call_args.args[0].startswith(b"\x5a\x5a\x01\x11")
 
     @pytest.mark.asyncio
     async def test_connect_logs_in(self) -> None:

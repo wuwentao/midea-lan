@@ -15,8 +15,7 @@ current modules. The module uses this protocol:
    result code and the appliance frame. Its signature is
    ``MD5(reply without signature + session key)``.
 
-The replies have the version byte 0x01, not 0x15, so the parsers do not check
-the version byte.
+The captured replies use version 0x01 while requests use 0x15.
 """
 
 from dataclasses import dataclass
@@ -39,6 +38,7 @@ LEGACY_MIN_FRAME_LENGTH = (
 
 LEGACY_MAGIC = b"\x5a\x5a"
 LEGACY_VERSION = 0x15
+LEGACY_REPLY_VERSION = 0x01
 LEGACY_DATA_FLAG = 0x01
 LEGACY_DATA_MARK = 0xC0
 LEGACY_LOGIN_TYPE = 0x0004
@@ -168,11 +168,25 @@ def _frame_type(frame: bytes) -> int:
     return int.from_bytes(frame[_TYPE_SLICE], "big")
 
 
+def is_login_reply_header(header: bytes) -> bool:
+    """Identify an SK-101 login reply in a discovery header."""
+    return (
+        header.startswith(LEGACY_MAGIC)
+        and len(header) > _VERSION_OFFSET
+        and header[_VERSION_OFFSET] == LEGACY_REPLY_VERSION
+        and _frame_type(header) == LEGACY_LOGIN_REPLY_TYPE
+    )
+
+
 def _check_reply_structure(frame: bytes, msg_type: int) -> None:
     if len(frame) < LEGACY_MIN_FRAME_LENGTH or frame_length(frame) != len(frame):
         msg = f"legacy reply of {len(frame)} bytes has a wrong length"
         raise MessageWrongFormat(msg)
-    if frame[: len(LEGACY_MAGIC)] != LEGACY_MAGIC or _frame_type(frame) != msg_type:
+    if (
+        not frame.startswith(LEGACY_MAGIC)
+        or frame[_VERSION_OFFSET] != LEGACY_REPLY_VERSION
+        or _frame_type(frame) != msg_type
+    ):
         msg = f"frame is not a legacy reply of type {msg_type:#06x}"
         raise MessageWrongFormat(msg)
 

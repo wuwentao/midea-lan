@@ -17,14 +17,13 @@ from defusedxml import ElementTree
 from .const import DeviceType, ProtocolVersion
 from .exceptions import ElementMissing, MideaLanError
 from .legacy import (
-    LEGACY_HEADER_LENGTH,
-    LEGACY_LOGIN_REPLY_TYPE,
     LEGACY_MAGIC,
-    LEGACY_RESULT_LENGTH,
+    LEGACY_MIN_FRAME_LENGTH,
     LEGACY_RESULT_OK,
-    LEGACY_SIGNATURE_LENGTH,
     build_login,
+    frame_length,
     frame_result,
+    is_login_reply_header,
 )
 from .security import LocalSecurity
 
@@ -32,6 +31,7 @@ _LOGGER = logging.getLogger(__name__)
 
 BYTES_2_PORT_LENGTH = 4
 DISCOVERY_LENGTH_HEADER = 8
+_DISCOVERY_LENGTH_SLICE = slice(4, 6)
 DEVICE_INFO_TIMEOUT = 8.0
 BROADCAST_MSG = bytearray(
     [
@@ -759,13 +759,12 @@ def get_device_info(
 
 
 def _module_rejected_login(response: bytearray) -> bool:
+    frame = bytes(response)
     return (
-        len(response)
-        >= LEGACY_HEADER_LENGTH + LEGACY_RESULT_LENGTH + LEGACY_SIGNATURE_LENGTH
-        and response[:2] == LEGACY_MAGIC
-        and int.from_bytes(response[6:8], "big") == LEGACY_LOGIN_REPLY_TYPE
-        and int.from_bytes(response[4:6], "big") == len(response)
-        and frame_result(bytes(response)) != LEGACY_RESULT_OK
+        len(frame) >= LEGACY_MIN_FRAME_LENGTH
+        and is_login_reply_header(frame)
+        and frame_length(frame) == len(frame)
+        and frame_result(frame) != LEGACY_RESULT_OK
     )
 
 
@@ -782,10 +781,9 @@ def _request_device_info(
             device_address = (device_ip, device_port)
             sock.connect(device_address)
             _LOGGER.debug(
-                "Sending to %s:%s %s",
+                "Sending device info request to %s:%s",
                 device_ip,
                 device_port,
-                request.hex(),
             )
             sock.sendall(request)
             response = bytearray()
@@ -806,10 +804,14 @@ def _request_device_info(
                     continue
                 # The SK-101 discovery rejection is a legacy 0x8004 reply with
                 # a big-endian length; normal V1 info uses the 5a5a envelope.
-                if int.from_bytes(response[6:8], "big") == LEGACY_LOGIN_REPLY_TYPE:
-                    declared_length = int.from_bytes(response[4:6], "big")
+                header = bytes(response[:DISCOVERY_LENGTH_HEADER])
+                if is_login_reply_header(header):
+                    declared_length = frame_length(header)
                 else:
-                    declared_length = int.from_bytes(response[4:6], "little")
+                    declared_length = int.from_bytes(
+                        header[_DISCOVERY_LENGTH_SLICE],
+                        "little",
+                    )
                 if declared_length <= len(response):
                     break
     except TimeoutError:

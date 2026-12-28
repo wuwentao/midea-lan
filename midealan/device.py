@@ -91,6 +91,9 @@ RESPONSE_TIMEOUT = 12  # main loop socket recv timeout, 12 * 10s = 120s
 # A V1 (SK-101) session gets a status query at least this often, well before
 # the RESPONSE_TIMEOUT read limit closes the connection.
 LEGACY_KEEPALIVE_INTERVAL = 60
+_SK101_MODEL = "DLFF2BV0"
+# XML discovery puts the model after the short or full serial prefix.
+_SERIAL_MODEL_OFFSETS = (3, 9)
 SOCKET_TIMEOUT = 10  # socket connection default timeout
 # fix https://github.com/wuwentao/midea_ac_lan/issues/658#issuecomment-4555804288
 QUERY_TIMEOUT = (
@@ -659,22 +662,25 @@ class MideaDevice:
             # Any failure path leaves connected False; release the stream once
             # here instead of repeating close_socket() in every handler.
             if not connected:
-                with self._stream_state_lock:
-                    owns_stream = (
-                        stream_writer is not None and self._writer is stream_writer
-                    )
-                    no_active_stream = self._writer is None
-                if owns_stream:
-                    self.close_socket()
-                elif stream_writer is not None:
-                    with contextlib.suppress(OSError):
-                        stream_writer.close()
-                elif no_active_stream:
-                    self.close_socket()
-        # enable/disable device in init connection
+                self._close_failed_connection(stream_writer)
         if check_protocol:
-            self.set_available(connected)
+            # A superseded login must not mark its successor unavailable.
+            with self._stream_state_lock:
+                current = self._writer is (stream_writer if connected else None)
+            if current:
+                self.set_available(connected)
         return connected
+
+    def _close_failed_connection(self, writer: asyncio.StreamWriter | None) -> None:
+        """Release only the failed attempt's stream after a reconnect."""
+        if writer is None:
+            with self._stream_state_lock:
+                no_active_stream = self._writer is None
+            if no_active_stream:
+                self.close_socket()
+        elif not self._close_socket(expected_writer=writer):
+            with contextlib.suppress(OSError):
+                writer.close()
 
     async def authenticate(self) -> None:
         """Authenticate to device. V3 only."""
@@ -740,8 +746,8 @@ class MideaDevice:
     async def authenticate_legacy(self) -> None:
         """Log in to an SK-101 (V1) module. See midealan.legacy.
 
-        Keep the plain V1 transport if there is no serial number or the module
-        rejects the login. Raise AuthException for all other failures.
+        Keep plain V1 for unrecognized models, missing serial numbers and
+        explicit login rejections. Raise AuthException for all other failures.
         """
         with self._stream_state_lock:
             writer, reader = self._writer, self._reader
@@ -752,9 +758,17 @@ class MideaDevice:
                 CLOUD_QUERY_TIMEOUT if self._cloud_only else QUERY_TIMEOUT
             )
             self._legacy_login_pending = True
-        if self._serial_number is None:
+        # Ordinary V1 modules may never answer an SK-101 login.
+        serial = self._serial_number
+        if not serial or not (
+            _SK101_MODEL in (self._model, self._sn8)
+            or any(
+                serial.startswith(_SK101_MODEL, offset)
+                for offset in _SERIAL_MODEL_OFFSETS
+            )
+        ):
             _LOGGER.warning(
-                "[%s] No serial number for the V1 login, use the plain V1 transport",
+                "[%s] No matching SK-101 identity, use the plain V1 transport",
                 self._device_id,
             )
             with self._stream_state_lock:
@@ -762,7 +776,7 @@ class MideaDevice:
                     raise SocketException("V1 login belongs to a stale stream")
                 self._legacy_login_pending = False
             return
-        login = build_login(self._serial_number)
+        login = build_login(serial)
         with self._stream_state_lock:
             if self._writer is not writer or self._reader is not reader:
                 raise SocketException("V1 login belongs to a stale stream")

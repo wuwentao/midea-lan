@@ -33,7 +33,7 @@ PAUSE_COMMAND = 0
 type ControlValue = bool | int | str | None
 
 
-# Only the DB v33 control profile is verified for writes. DB v41 is decoded
+# The v33 and TD100 control profiles have verified writes. DB v41 is decoded
 # read-only. Verify each profile before enabling commands for another model.
 # Protocol reference: wuwentao/midea-lua, lua/0xDB/T_0000_DB_33.lua and
 # T_0000_DB_41.lua.
@@ -144,6 +144,7 @@ class DBProfile(StrEnum):
     """Tag identifying which protocol profile a washer was recognized as."""
 
     legacy = "legacy"
+    td100 = "td100"
     v33_write = "v33-write"
     v41_readonly = "v41-readonly"
 
@@ -158,10 +159,14 @@ class ControlAttributes(StrEnum):
     spin_speed_control = "spin_speed_control"
     water_level_control = "water_level_control"
     detergent_control = "detergent_control"
+    softener_control = "softener_control"
+    drying_control = "drying_control"
+    stain_control = "stain_control"
     rinse_count = "rinse_count"
     wash_time_control = "wash_time_control"
     spin_time_control = "spin_time_control"
     forget_free = "forget_free"
+    fresh_air_time = "fresh_air_time"
     appointment_control_supported = "appointment_control_supported"
     appointment_controls_available = "appointment_controls_available"
     appointment = "appointment"
@@ -674,9 +679,10 @@ class MessageParameters(MessageDBBase):
 class DBControls:
     """Decode confirmed washer parameters and validate complete commands."""
 
+    reservations = True
     device_type = DeviceType.DB
     minimum_status_length = MINIMUM_STATUS_LENGTH
-    editable_statuses = (STATUS_IDLE, STATUS_STANDBY, STATUS_END)
+    editable_statuses: tuple[int, ...] = (STATUS_IDLE, STATUS_STANDBY, STATUS_END)
     appointment_statuses = (STATUS_DELAY, STATUS_DELAY_PAUSE)
     fields: ClassVar[dict[ControlAttributes, ParameterField]] = {
         ControlAttributes.program_control: ParameterField(PROGRAM_OFFSET, PROGRAMS),
@@ -716,13 +722,16 @@ class DBControls:
         )
         self.attributes[ControlAttributes.parameter_control_supported] = True
         self.attributes[ControlAttributes.parameter_controls_available] = False
-        self.attributes.update(dict.fromkeys(APPOINTMENT_ATTRIBUTES))
-        self.attributes[ControlAttributes.appointment_control_supported] = True
-        self.attributes[ControlAttributes.appointment_controls_available] = False
+        if self.reservations:
+            self.attributes.update(dict.fromkeys(APPOINTMENT_ATTRIBUTES))
+            self.attributes[ControlAttributes.appointment_control_supported] = True
+            self.attributes[ControlAttributes.appointment_controls_available] = False
 
     def supports(self, attr: str) -> bool:
         """Return whether an attribute is a writable parameter."""
-        return attr in (*self.attribute_keys, *APPOINTMENT_ATTRIBUTES)
+        return attr in self.attribute_keys or (
+            self.reservations and attr in APPOINTMENT_ATTRIBUTES
+        )
 
     def update(self, body: bytearray) -> dict[ControlAttributes, ControlValue]:
         """Replace the snapshot only from complete status/query bodies."""
@@ -734,10 +743,11 @@ class DBControls:
         self.attributes[ControlAttributes.parameter_controls_available] = (
             self.is_editable()
         )
-        self.attributes.update(self.decode_appointment())
-        self.attributes[ControlAttributes.appointment_controls_available] = (
-            self.appointment_available()
-        )
+        if self.reservations:
+            self.attributes.update(self.decode_appointment())
+            self.attributes[ControlAttributes.appointment_controls_available] = (
+                self.appointment_available()
+            )
         return dict(self.attributes)
 
     def _appointment_available(self) -> bool:
@@ -852,7 +862,7 @@ class DBControls:
     ) -> MessageParameters:
         """Validate current state and return a frame without optimistic updates."""
         key = ControlAttributes(attr)
-        if key in APPOINTMENT_ATTRIBUTES:
+        if self.reservations and key in APPOINTMENT_ATTRIBUTES:
             return MessageParameters(
                 protocol_version,
                 self.appointment_message(key, value),

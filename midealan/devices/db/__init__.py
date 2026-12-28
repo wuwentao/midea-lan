@@ -14,12 +14,12 @@ from midealan.exceptions import ValueWrongType
 from midealan.message import MessageRequest, MessageType, ToshibaFrame
 
 from .message import (
-    PROGRAMS,
     TOSHIBA_PROGRAMS,
     V33_PROFILES,
     V41_PROFILES,
     V41_PROGRAMS,
     V41_TEMPERATURES,
+    ControlAttributes,
     DBControls,
     DBProfile,
     MessageDBResponse,
@@ -30,8 +30,19 @@ from .message import (
     decode_v41_consumption,
     decode_v41_status,
 )
+from .td100 import TD100_MODEL, TD100_SUBTYPE, TD100Controls
 
 _LOGGER = logging.getLogger(__name__)
+
+# Only the common DB status fields observed on the TD100. The v41
+# consumption reports and additional wash flags are not assumed here.
+TD100_STATUS = (
+    V41Attributes.dryer,
+    V41Attributes.soak_count,
+    V41Attributes.error_code,
+    V41Attributes.lock,
+    V41Attributes.appointment_time,
+)
 
 TOSHIBA_MODE_OFFSET = 2
 TOSHIBA_PROGRAM_OFFSET = 3
@@ -69,10 +80,14 @@ class DeviceAttributes(StrEnum):
     spin_speed_control = "spin_speed_control"
     water_level_control = "water_level_control"
     detergent_control = "detergent_control"
+    softener_control = "softener_control"
+    drying_control = "drying_control"
+    stain_control = "stain_control"
     rinse_count = "rinse_count"
     wash_time_control = "wash_time_control"
     spin_time_control = "spin_time_control"
     forget_free = "forget_free"
+    fresh_air_time = "fresh_air_time"
     stains = "stains"
     dirty_degree = "dirty_degree"
     # Read-only v41 profile fields (see V41Attributes).
@@ -323,11 +338,24 @@ class MideaDBDevice(MideaDevice):
             self.subtype == subtype and model in (self.model, self.sn8)
             for model, subtype in V33_PROFILES
         )
-        self._controls = DBControls() if is_v33_write else None
+        is_td100 = (
+            not self.toshiba_protocol
+            and self.subtype == TD100_SUBTYPE
+            and TD100_MODEL in (self.model, self.sn8)
+        )
+        self._controls: DBControls | None = DBControls() if is_v33_write else None
+        if is_td100:
+            self._controls = TD100Controls()
+            self._attributes.update(dict.fromkeys(TD100_STATUS))
         if self._controls is not None:
             self._attributes.update(self._controls.attributes)
+            self._profile_programs = self._controls.fields[
+                ControlAttributes.program_control
+            ].options
         if is_v41:
             profile = DBProfile.v41_readonly
+        elif is_td100:
+            profile = DBProfile.td100
         elif is_v33_write:
             profile = DBProfile.v33_write
         else:
@@ -388,9 +416,7 @@ class MideaDBDevice(MideaDevice):
                 # parse program
                 elif attr == DeviceAttributes.program:
                     self._attributes[DeviceAttributes.program] = (
-                        self._program
-                        | self._profile_programs
-                        | (PROGRAMS if self._controls is not None else {})
+                        self._program | self._profile_programs
                     ).get(value, value)
                 # parse temperature
                 elif attr == DeviceAttributes.temperature:
@@ -410,6 +436,14 @@ class MideaDBDevice(MideaDevice):
             controls = self._controls.update(message.body)
             self._attributes.update(controls)
             new_status.update({str(attr): value for attr, value in controls.items()})
+            if ControlAttributes.program_control in controls and isinstance(
+                self._controls,
+                TD100Controls,
+            ):
+                report = decode_v41_status(message.body)
+                for field in TD100_STATUS:
+                    self._attributes[field] = report[field]
+                    new_status[str(field)] = report[field]
         if self._is_v41_profile:
             v41_status = (
                 decode_v41_status(message.body)
@@ -451,6 +485,11 @@ class MideaDBDevice(MideaDevice):
         }
         removed: dict[str, Any] = {}
         if self._controls is not None:
+            self._profile_programs = {}
+            if isinstance(self._controls, TD100Controls):
+                for field in TD100_STATUS:
+                    self._attributes.pop(field, None)
+                    removed[str(field)] = None
             for attr in self._controls.attributes:
                 self._attributes.pop(attr, None)
                 removed[str(attr)] = None
@@ -487,7 +526,10 @@ class MideaDBDevice(MideaDevice):
             message.power = value
             self.build_send(message)
         elif attr == DeviceAttributes.start:
-            if self._controls is not None:
+            if self._controls is not None and not isinstance(
+                self._controls,
+                TD100Controls,
+            ):
                 # Verified v33 profile: preserve the confirmed parameters
                 # instead of replaying a stale start snapshot.
                 self.build_send(

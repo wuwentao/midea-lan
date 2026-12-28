@@ -26,6 +26,7 @@ from midealan.discover import (
     get_id_from_response,
 )
 from midealan.exceptions import ElementMissing
+from midealan.legacy import build_login
 from midealan.security import LocalSecurity
 
 SSID = b"net_ac_XXXX"
@@ -491,7 +492,7 @@ class TestSupportVerdict:
             return_value=_build_id_response(),
         ) as mock_info:
             device_id, device = _parse_discover_response(sock, {})
-        mock_info.assert_called_once_with(DEVICE_IP, DEVICE_PORT, sn)
+        mock_info.assert_called_once_with(DEVICE_IP, DEVICE_PORT, sn, deadline=None)
         assert device_id == 0x78563412
         assert device == {
             "device_id": 0x78563412,
@@ -505,6 +506,13 @@ class TestSupportVerdict:
             "support": "supported",
             "support_reason": "",
         }
+
+    def test_parse_v1_missing_id(self) -> None:
+        """A failed discovery login must not register device ID zero."""
+        with patch("midealan.discover.get_device_info", return_value=bytearray()):
+            sock = _mock_sock_with(V1_XML % SN_TYPE1)
+            with pytest.raises(ElementMissing):
+                _parse_discover_response(sock, {})
 
     def test_parse_v1_missing_element(self) -> None:
         """Test a v1 XML response without a body/device element."""
@@ -814,6 +822,17 @@ def _legacy_device_info_reply(result: int) -> bytes:
     return bytes(reply)
 
 
+_LOGIN = build_login("SN")
+
+
+def _accepted_login() -> bytes:
+    reply = _build_id_response()
+    reply[:8] = _legacy_device_info_reply(0)[:8]
+    reply[4:6] = len(reply).to_bytes(2, "big")
+    reply[-16:] = _LOGIN[-16:]
+    return bytes(reply)
+
+
 class TestGetDeviceInfo:
     """get_device_info test case."""
 
@@ -826,7 +845,13 @@ class TestGetDeviceInfo:
         sock.recv.side_effect = replies
         mock_socket = MagicMock()
         mock_socket.__enter__.return_value = sock
-        with patch("midealan.discover.socket.socket", return_value=mock_socket):
+        with (
+            patch("midealan.discover.socket.socket", return_value=mock_socket),
+            patch(
+                "midealan.discover.build_login",
+                return_value=_LOGIN,
+            ),
+        ):
             response = get_device_info(DEVICE_IP, DEVICE_PORT, sn)
         return response, sock
 
@@ -842,14 +867,33 @@ class TestGetDeviceInfo:
     def test_get_device_info_sk101(self) -> None:
         """If the module rejects DEVICE_INFO_MSG, the serial number login follows."""
         rejected = _legacy_device_info_reply(11)
-        accepted = _legacy_device_info_reply(0)
+        accepted = _accepted_login()
         response, sock = self._get_device_info("SN", [rejected, accepted])
         assert response == bytearray(accepted)
+        assert get_id_from_response(response) == 0x78563412
         first, second = (call.args[0] for call in sock.sendall.call_args_list)
         assert first == bytes(DEVICE_INFO_MSG)
         # The login frame (type 0x0004) carries the MD5 proof of the serial.
         assert second[6:8] == b"\x00\x04"
         assert second != first
+
+    def test_get_device_info_rejects_unrelated_login(self) -> None:
+        """Even valid XML must belong to this request."""
+        unrelated = _accepted_login()[:-16] + bytes([1]) * 16
+        response, _ = self._get_device_info(
+            "SN",
+            [_legacy_device_info_reply(11), unrelated],
+        )
+        assert not response
+
+    def test_get_device_info_limits_retry(self) -> None:
+        """The retry cannot consume all remaining discovery time."""
+        with patch("midealan.discover.time.monotonic", return_value=10):
+            _, sock = self._get_device_info(
+                "SN",
+                [_legacy_device_info_reply(11), _accepted_login()],
+            )
+        assert sock.settimeout.call_args_list == [call(8)] * 3 + [call(4)] * 3
 
     def test_get_device_info_reads_split_legacy_reply(self) -> None:
         """A split legacy rejection is assembled before the fallback decision."""
@@ -859,8 +903,7 @@ class TestGetDeviceInfo:
         rejected[4:6] = (60).to_bytes(2, "big")
         rejected[6:8] = b"\x80\x04"
         rejected[40:44] = (11).to_bytes(4, "big")
-        accepted = bytearray(rejected)
-        accepted[40:44] = bytes(4)
+        accepted = _accepted_login()
         response, sock = self._get_device_info(
             "SN",
             [bytes(rejected[:4]), bytes(rejected[4:]), bytes(accepted)],
@@ -896,7 +939,10 @@ class TestGetDeviceInfo:
         mock_socket.__enter__.return_value = sock
         with (
             patch("midealan.discover.socket.socket", return_value=mock_socket),
-            patch("midealan.discover.time.monotonic", side_effect=[10, 11, 16, 19]),
+            patch(
+                "midealan.discover.time.monotonic",
+                side_effect=[10, 10, 10, 11, 16, 19],
+            ),
         ):
             response = get_device_info(DEVICE_IP, DEVICE_PORT, "SN")
         assert response == reply[:40]

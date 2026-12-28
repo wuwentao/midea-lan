@@ -24,6 +24,7 @@ from .legacy import (
     frame_length,
     frame_result,
     is_login_reply_header,
+    parse_login_reply,
 )
 from .security import LocalSecurity
 
@@ -458,6 +459,7 @@ def _decode_ascii_or_hex(raw: bytes | bytearray) -> str:
 def _parse_discover_response(
     sock: socket.socket,
     found_devices: dict[int, dict[str, Any]],
+    deadline: float | None = None,
 ) -> tuple[int, dict[str, Any] | None]:
     security = LocalSecurity()
     data, addr = sock.recvfrom(DISCOVERY_RECV_BUFFER)
@@ -539,8 +541,10 @@ def _parse_discover_response(
             m["apc_sn"],
             str(hex(int(m["apc_type"])))[2:],
         )
-        response = get_device_info(ip, int(port), sn)
+        response = get_device_info(ip, int(port), sn, deadline=deadline)
         device_id = get_id_from_response(response)
+        if not device_id:
+            raise ElementMissing
         if len(sn) == SERIAL_TYPE1_LENGTH:
             model = sn[9:17]
         elif len(sn) == SERIAL_TYPE2_LENGTH:
@@ -675,7 +679,11 @@ def _discover_receive_loop(
             break
         for sock in readable:
             try:
-                device_id, device = _parse_discover_response(sock, found_devices)
+                device_id, device = _parse_discover_response(
+                    sock,
+                    found_devices,
+                    deadline,
+                )
                 if device is None:
                     continue
                 if len(discover_type) != 0 and device.get("type") not in discover_type:
@@ -746,15 +754,33 @@ def get_device_info(
     device_ip: str,
     device_port: int,
     sn: str | None = None,
+    *,
+    deadline: float | None = None,
 ) -> bytearray:
     """Get device info.
 
     Send DEVICE_INFO_MSG first. If the module reads it and rejects the login
     in it, log in with the serial number, as an SK-101 module needs.
     """
-    response = _request_device_info(device_ip, device_port, bytes(DEVICE_INFO_MSG))
+    if deadline is None:
+        deadline = time.monotonic() + DEVICE_INFO_TIMEOUT
+    response = _request_device_info(
+        device_ip,
+        device_port,
+        bytes(DEVICE_INFO_MSG),
+        deadline,
+    )
     if sn and _module_rejected_login(response):
-        response = _request_device_info(device_ip, device_port, build_login(sn))
+        # Leave half the remaining scan time for other UDP responders.
+        now = time.monotonic()
+        retry_deadline = now + (deadline - now) / 2
+        login = build_login(sn)
+        response = _request_device_info(device_ip, device_port, login, retry_deadline)
+        try:
+            parse_login_reply(bytes(response), login)
+        except MideaLanError:
+            _LOGGER.debug("Invalid SK-101 discovery login reply from %s", device_ip)
+            return bytearray()
     return response
 
 
@@ -768,16 +794,23 @@ def _module_rejected_login(response: bytearray) -> bool:
     )
 
 
+def _remaining_timeout(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining
+
+
 def _request_device_info(
     device_ip: str,
     device_port: int,
     request: bytes,
+    deadline: float,
 ) -> bytearray:
     response = bytearray(0)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            deadline = time.monotonic() + DEVICE_INFO_TIMEOUT
-            sock.settimeout(DEVICE_INFO_TIMEOUT)
+            sock.settimeout(_remaining_timeout(deadline))
             device_address = (device_ip, device_port)
             sock.connect(device_address)
             _LOGGER.debug(
@@ -785,13 +818,10 @@ def _request_device_info(
                 device_ip,
                 device_port,
             )
+            sock.settimeout(_remaining_timeout(deadline))
             sock.sendall(request)
-            response = bytearray()
             while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                sock.settimeout(remaining)
+                sock.settimeout(_remaining_timeout(deadline))
                 chunk = sock.recv(512)
                 if not chunk:
                     break
@@ -816,8 +846,7 @@ def _request_device_info(
                     break
     except TimeoutError:
         _LOGGER.warning(
-            "Connect the device %s:%s timed out for 8s."
-            "Don't care about a small amount of this. if many maybe not support.",
+            "Device info request to %s:%s timed out",
             device_ip,
             device_port,
         )

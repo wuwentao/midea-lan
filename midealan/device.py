@@ -128,6 +128,12 @@ CLOUD_STALE_REFRESH_LIMIT = 3
 
 _LOGGER = logging.getLogger(__name__)
 
+type _V1TransportSnapshot = tuple[
+    asyncio.StreamWriter | None,
+    asyncio.AbstractEventLoop | None,
+    LegacySession | None,
+]
+
 
 def _running_loop() -> asyncio.AbstractEventLoop | None:
     """Return the loop running in this thread, or None when off-loop.
@@ -936,6 +942,8 @@ class MideaDevice:
         data: bytes,
         query: bool = False,
         on_sent: Callable[[], None] | None = None,
+        *,
+        _v1_snapshot: _V1TransportSnapshot | None = None,
     ) -> None:
         """Send message."""
         if self._tls_enabled:
@@ -957,10 +965,34 @@ class MideaDevice:
                     query=query,
                     on_sent=on_sent,
                 )
+        elif (
+            self._device_protocol_version == ProtocolVersion.V1
+            and _v1_snapshot is not None
+            and _v1_snapshot[2] is not None
+        ):
+            self.send_message_legacy(
+                data,
+                on_sent=on_sent,
+                _v1_snapshot=_v1_snapshot,
+            )
         elif on_sent is None:
-            self.send_message_v2(data, query=query)
-        else:
+            if _v1_snapshot is None:
+                self.send_message_v2(data, query=query)
+            else:
+                self.send_message_v2(
+                    data,
+                    query=query,
+                    _v1_snapshot=_v1_snapshot,
+                )
+        elif _v1_snapshot is None:
             self.send_message_v2(data, query=query, on_sent=on_sent)
+        else:
+            self.send_message_v2(
+                data,
+                query=query,
+                on_sent=on_sent,
+                _v1_snapshot=_v1_snapshot,
+            )
 
     def send_message_tls(
         self,
@@ -1013,6 +1045,8 @@ class MideaDevice:
         data: bytes,
         query: bool = False,
         on_sent: Callable[[], None] | None = None,
+        *,
+        _v1_snapshot: _V1TransportSnapshot | None = None,
     ) -> None:
         """Send message V2.
 
@@ -1035,6 +1069,14 @@ class MideaDevice:
                 session = self._legacy_session
                 writer = self._writer
                 loop = self._stream_loop
+                if _v1_snapshot is not None:
+                    expected_writer, expected_loop, expected_session = _v1_snapshot
+                    if (
+                        writer is not expected_writer
+                        or loop is not expected_loop
+                        or session is not expected_session
+                    ):
+                        raise SocketException("V1 transport changed before send")
             if login_pending:
                 raise SocketException("V1 login is still pending")
             if session is not None:
@@ -1064,6 +1106,8 @@ class MideaDevice:
         self,
         data: bytes,
         on_sent: Callable[[], None] | None = None,
+        *,
+        _v1_snapshot: _V1TransportSnapshot | None = None,
     ) -> None:
         """Sign one appliance frame for the SK-101 (V1) session and send it."""
         # Read the session with its writer, so that a scheduled send after a
@@ -1073,6 +1117,14 @@ class MideaDevice:
             session = self._legacy_session
             writer = self._writer
             loop = self._stream_loop
+            if _v1_snapshot is not None:
+                expected_writer, expected_loop, expected_session = _v1_snapshot
+                if (
+                    writer is not expected_writer
+                    or loop is not expected_loop
+                    or session is not expected_session
+                ):
+                    raise SocketException("V1 transport changed before send")
         if login_pending:
             raise SocketException("V1 login is still pending")
         if session is None or writer is None or loop is None:
@@ -1320,16 +1372,33 @@ class MideaDevice:
             with self._stream_state_lock:
                 login_pending = self._legacy_login_pending
                 session = self._legacy_session
+                writer = self._writer
+                loop = self._stream_loop
             if login_pending:
                 raise SocketException("V1 login is still pending")
+            snapshot = (writer, loop, session)
             if session is not None:
-                self.send_message_legacy(bytes(data), on_sent=on_sent)
+                self.send_message(
+                    bytes(data),
+                    query=query,
+                    on_sent=on_sent,
+                    _v1_snapshot=snapshot,
+                )
                 return
             msg = PacketBuilder(self._device_id, data).finalize()
             if on_sent is None:
-                self.send_message(msg, query=query)
+                self.send_message(
+                    msg,
+                    query=query,
+                    _v1_snapshot=snapshot,
+                )
             else:
-                self.send_message(msg, query=query, on_sent=on_sent)
+                self.send_message(
+                    msg,
+                    query=query,
+                    on_sent=on_sent,
+                    _v1_snapshot=snapshot,
+                )
             return
         msg = PacketBuilder(self._device_id, data).finalize()
         if on_sent is None:

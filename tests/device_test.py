@@ -27,7 +27,7 @@ from midealan.device import (
     NoSupportedProtocol,
 )
 from midealan.exceptions import MessageWrongFormat, SocketException
-from midealan.legacy import LEGACY_QUERY_TIMEOUT
+from midealan.legacy import LEGACY_QUERY_TIMEOUT, LegacySession
 from midealan.message import (
     MessageQueryAppliance,
     MessageRequest,
@@ -584,6 +584,16 @@ class TestMideaDevice:
             assert self.device.available is False
             assert self.device._writer is None
             assert self.device._buffer == b""
+
+    @pytest.mark.asyncio
+    async def test_failed_dial_does_not_close_replacement_stream(self) -> None:
+        """A dial failure cannot tear down a stream installed concurrently."""
+        replacement = self._stream_mocks()[1]
+        self.device._writer = replacement
+        with patch("asyncio.open_connection", AsyncMock(side_effect=TimeoutError)):
+            assert await self.device.connect() is False
+        assert self.device._writer is replacement
+        replacement.close.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_connect_v2_without_protocol_check(self) -> None:
@@ -4647,6 +4657,48 @@ class TestMideaDeviceLegacy:
         writer_a.write.assert_not_called()
         writer_b.write.assert_not_called()
 
+    @pytest.mark.parametrize("signed", [False, True], ids=["plain", "signed"])
+    def test_v1_build_send_binds_initial_transport_snapshot(
+        self,
+        signed: bool,
+    ) -> None:
+        """A reconnect between selection and helper dispatch rejects the send."""
+        writer_a, writer_b = MagicMock(), MagicMock()
+        loop_a, loop_b = MagicMock(), MagicMock()
+        session_a = _LEGACY_SESSION if signed else None
+        session_b = (
+            LegacySession(
+                session_id=_LEGACY_SESSION.session_id,
+                key=_LEGACY_SESSION.key,
+            )
+            if signed
+            else None
+        )
+        self.device._writer = writer_a
+        self.device._stream_loop = loop_a
+        self.device._legacy_session = session_a
+        helper_name = "send_message_legacy" if signed else "send_message_v2"
+        original_helper = getattr(self.device, helper_name)
+
+        def reconnect_before_helper(*args: object, **kwargs: object) -> None:
+            self.device._writer = writer_b
+            self.device._stream_loop = loop_b
+            self.device._legacy_session = session_b
+            original_helper(*args, **kwargs)
+
+        with (
+            patch.object(
+                self.device,
+                helper_name,
+                side_effect=reconnect_before_helper,
+            ),
+            pytest.raises(SocketException, match="transport changed before send"),
+        ):
+            self.device.build_send(MessageQueryAppliance(DeviceType.AC))
+
+        writer_a.write.assert_not_called()
+        writer_b.write.assert_not_called()
+
     def test_v1_send_callback_runs_outside_stream_lock(self) -> None:
         """A V1 send callback may safely re-enter stream-state operations."""
         writer = MagicMock()
@@ -4754,6 +4806,24 @@ class TestMideaDeviceLegacy:
             )
         send.assert_called_once()
         assert send.call_args.kwargs["on_sent"] is on_sent
+
+    def test_plain_v1_bound_send_forwards_callback(self) -> None:
+        """A real bound plain V1 send preserves its callback."""
+        writer = MagicMock()
+        loop = MagicMock()
+        on_sent = MagicMock()
+        self.device._writer = writer
+        self.device._stream_loop = loop
+
+        self.device.build_send(
+            MessageQueryAppliance(DeviceType.AC),
+            on_sent=on_sent,
+        )
+        callback, *args = loop.call_soon_threadsafe.call_args.args
+        callback(*args)
+
+        writer.write.assert_called_once()
+        on_sent.assert_called_once_with()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

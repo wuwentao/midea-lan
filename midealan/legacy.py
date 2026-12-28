@@ -47,6 +47,7 @@ LEGACY_REPLY_BIT = 0x8000
 LEGACY_LOGIN_REPLY_TYPE = LEGACY_LOGIN_TYPE | LEGACY_REPLY_BIT
 LEGACY_DATA_REPLY_TYPE = LEGACY_DATA_TYPE | LEGACY_REPLY_BIT
 LEGACY_RESULT_OK = 0
+LEGACY_NO_APPLIANCE_RESULT = 6044
 LEGACY_LOGIN_TIMEOUT_MS = 1000
 LEGACY_DATA_TIMEOUT_MS = 3000
 # The module sends an empty reply about 9.6 s after a query that the appliance
@@ -227,11 +228,15 @@ def frame_payload(frame: bytes, session: LegacySession) -> bytes | None:
     _check_reply_structure(frame, LEGACY_DATA_REPLY_TYPE)
     if frame[_MESSAGE_ID_SLICE] != session.session_id:
         raise MessageWrongFormat("legacy reply of another session")
-    if frame_result(frame) != LEGACY_RESULT_OK:
-        # shortcut: no capture shows the signature of an error reply, so only
-        # the session ID is checked; check it too when a capture shows it.
-        return b""
     body = frame[:-LEGACY_SIGNATURE_LENGTH]
+    result = frame_result(frame)
+    payload = body[_PAYLOAD_START:]
+    # The module's 6044 timeout reply has no payload and no known signature.
+    # Every other reply must be authenticated before its result is trusted.
+    if result == LEGACY_NO_APPLIANCE_RESULT and not payload:
+        return b""
     if _md5(body, session.key) != frame[-LEGACY_SIGNATURE_LENGTH:]:
         raise MessageWrongFormat("legacy reply with a wrong signature")
-    return bytes(body[_PAYLOAD_START:])
+    if result != LEGACY_RESULT_OK:
+        return b""
+    return bytes(payload)

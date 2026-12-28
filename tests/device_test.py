@@ -4590,6 +4590,12 @@ class TestMideaDeviceLegacy:
         await self.device.authenticate_legacy()
         assert self.device._query_timeout == QUERY_TIMEOUT
 
+    def test_build_send_rejects_legacy_login_pending(self) -> None:
+        """V1 commands cannot use plain framing while legacy login is pending."""
+        self.device._legacy_login_pending = True
+        with pytest.raises(SocketException, match="login is still pending"):
+            self.device.build_send(MessageQueryAppliance(DeviceType.AC))
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "read_result",

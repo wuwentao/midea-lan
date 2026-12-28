@@ -340,6 +340,7 @@ class MideaDevice:
         self._tls_enabled = False
         self._tls_codec: MSDatagram | None = None
         self._legacy_session: LegacySession | None = None
+        self._legacy_login_pending = False
         # Optional cloud control fallback: when the LAN socket is unavailable
         # (e.g. a udp_version>=4 "TLS" device whose data channel never answers),
         # ``device_selector`` can inject a coroutine factory via
@@ -572,6 +573,7 @@ class MideaDevice:
     async def connect(self, check_protocol: bool = False) -> bool:
         """Connect to device."""
         connected = False
+        stream_writer: asyncio.StreamWriter | None = None
         try:
             _LOGGER.debug(
                 "[%s] Connecting to %s:%s",
@@ -583,6 +585,7 @@ class MideaDevice:
                 asyncio.open_connection(self._ip_address, self._port),
                 timeout=SOCKET_TIMEOUT,
             )
+            stream_writer = writer
             # Record the loop that owns this stream so an off-loop write
             # (set_attribute from a Home Assistant executor thread) is routed
             # back here even when connect() runs without open() / a supervisor.
@@ -591,6 +594,12 @@ class MideaDevice:
                 self._reader = reader
                 self._writer = writer
                 self._stream_loop = stream_loop
+                if self._device_protocol_version == ProtocolVersion.V1:
+                    self._legacy_session = None
+                    self._query_timeout = (
+                        CLOUD_QUERY_TIMEOUT if self._cloud_only else QUERY_TIMEOUT
+                    )
+                    self._legacy_login_pending = True
             _LOGGER.debug("[%s] Connected", self._device_id)
             if self._tls_enabled:
                 await self.authenticate_tls()
@@ -632,6 +641,9 @@ class MideaDevice:
                 exc_info=e,
             )
         finally:
+            with self._stream_state_lock:
+                if self._writer is stream_writer:
+                    self._legacy_login_pending = False
             # Any failure path leaves connected False; release the stream once
             # here instead of repeating close_socket() in every handler.
             if not connected:
@@ -718,21 +730,28 @@ class MideaDevice:
             self._query_timeout = (
                 CLOUD_QUERY_TIMEOUT if self._cloud_only else QUERY_TIMEOUT
             )
+            self._legacy_login_pending = False
         if self._serial_number is None:
             _LOGGER.warning(
                 "[%s] No serial number for the V1 login, use the plain V1 transport",
                 self._device_id,
             )
+            with self._stream_state_lock:
+                self._legacy_login_pending = False
             return
         login = build_login(self._serial_number)
         writer.write(login)
         session = await self._read_legacy_session(reader, login)
         if session is None:
+            with self._stream_state_lock:
+                if self._writer is writer:
+                    self._legacy_login_pending = False
             return
         with self._stream_state_lock:
             if self._writer is not writer:
                 raise SocketException("V1 login belongs to a stale stream")
             self._legacy_session = session
+            self._legacy_login_pending = False
         self._query_timeout = LEGACY_QUERY_TIMEOUT
         _LOGGER.debug("[%s] V1 login success", self._device_id)
 
@@ -1221,6 +1240,10 @@ class MideaDevice:
             else:
                 self.send_message_tls(bytes(data), query=query, on_sent=on_sent)
             return
+        with self._stream_state_lock:
+            login_pending = self._legacy_login_pending
+        if login_pending:
+            raise SocketException("V1 login is still pending")
         if self._legacy_session is not None:
             self.send_message_legacy(bytes(data), on_sent=on_sent)
             return
@@ -2325,6 +2348,7 @@ class MideaDevice:
             self._stream_loop = None
             self._tls_codec = None
             self._legacy_session = None
+            self._legacy_login_pending = False
             # Keep session teardown atomic with endpoint detachment and with
             # authenticate() publishing a newly derived classic-V3 key.
             self._security.reset_8370_session()

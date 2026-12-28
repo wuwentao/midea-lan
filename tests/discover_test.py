@@ -841,6 +841,23 @@ class TestGetDeviceInfo:
         assert second[6:8] == b"\x00\x04"
         assert second != first
 
+    def test_get_device_info_reads_split_legacy_reply(self) -> None:
+        """A split legacy rejection is assembled before the fallback decision."""
+        rejected = bytearray(56)
+        rejected[:2] = b"\x5a\x5a"
+        rejected[2] = 0x15
+        rejected[4:6] = (56).to_bytes(2, "big")
+        rejected[6:8] = b"\x80\x04"
+        rejected[40:44] = (11).to_bytes(4, "big")
+        accepted = bytearray(rejected)
+        accepted[40:44] = bytes(4)
+        response, sock = self._get_device_info(
+            "SN",
+            [bytes(rejected[:20]), bytes(rejected[20:]), bytes(accepted)],
+        )
+        assert response == accepted
+        assert sock.sendall.call_count == 2
+
     @pytest.mark.parametrize(
         ("sn", "reply"),
         [(None, _device_info_reply(11)), ("SN", b"\x12\x34")],

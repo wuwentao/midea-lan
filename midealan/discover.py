@@ -18,8 +18,10 @@ from .const import DeviceType, ProtocolVersion
 from .exceptions import ElementMissing, MideaLanError
 from .legacy import (
     LEGACY_HEADER_LENGTH,
+    LEGACY_MAGIC,
     LEGACY_RESULT_LENGTH,
     LEGACY_RESULT_OK,
+    LEGACY_VERSION,
     build_login,
     frame_result,
 )
@@ -28,6 +30,7 @@ from .security import LocalSecurity
 _LOGGER = logging.getLogger(__name__)
 
 BYTES_2_PORT_LENGTH = 4
+DISCOVERY_LENGTH_HEADER = 6
 BROADCAST_MSG = bytearray(
     [
         0x5A,
@@ -778,7 +781,25 @@ def _request_device_info(
                 request.hex(),
             )
             sock.sendall(request)
-            response = bytearray(sock.recv(512))
+            response = bytearray()
+            while True:
+                chunk = sock.recv(512)
+                if not chunk:
+                    break
+                response.extend(chunk)
+                if (
+                    len(response) < DISCOVERY_LENGTH_HEADER
+                    or response[: len(LEGACY_MAGIC)] != LEGACY_MAGIC
+                ):
+                    break
+                # Legacy login frames use big-endian lengths and version 0x15;
+                # the ordinary device-info envelope uses little-endian.
+                if response[2] == LEGACY_VERSION:
+                    declared_length = int.from_bytes(response[4:6], "big")
+                else:
+                    declared_length = int.from_bytes(response[4:6], "little")
+                if declared_length <= len(response):
+                    break
     except TimeoutError:
         _LOGGER.warning(
             "Connect the device %s:%s timed out for 8s."

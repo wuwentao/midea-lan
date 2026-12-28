@@ -165,10 +165,11 @@ class TestLegacy:
         ("frame", "message"),
         [
             (_reply(0x8020, 0, b"\xaa\x22", bytes(16)), "wrong signature"),
+            (_reply(0x8020, 6044, b"\xaa\x22", bytes(16)), "wrong signature"),
             (_replace(_reply(0x8020, 0, b"\xaa\x22"), 8, bytes(4)), "another session"),
             (_reply(0x8020, 0, b"\xaa\x22")[:-1], "wrong length"),
         ],
-        ids=["wrong signature", "other session", "truncated"],
+        ids=["wrong signature", "wrong error signature", "other session", "truncated"],
     )
     def test_frame_payload_rejects(self, frame: bytes, message: str) -> None:
         """A data reply with a wrong signature, session or length raises."""

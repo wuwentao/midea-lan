@@ -36,6 +36,11 @@ BB_FRESH_AIR_INTAKE_STATUS_MASK = 0x01
 BB_FRESH_AIR_EXHAUST_STATUS_MASK = 0x02
 BB_FRESH_AIR_INTAKE_SPEED_INDEX = 46
 BB_FRESH_AIR_EXHAUST_SPEED_INDEX = 47
+BB_STANDARD_FRESH_AIR_MODE_INDEX = 15
+BB_STANDARD_FRESH_AIR_SPEED_INDEX = 16
+BB_STANDARD_FRESH_AIR_OFF = 0
+BB_STANDARD_FRESH_AIR_ON = 1
+BB_STANDARD_FRESH_AIR_DEFAULT_SPEED = 1
 BB_COMPRESSOR_TARGET_FREQUENCY_INDEX = 10
 BB_COMPRESSOR_FREQUENCY_INDEX = 11
 BB_BASIC_FAN_SPEED_INDEX = 7
@@ -53,18 +58,13 @@ BB_OUTDOOR_TEMPERATURE_HIGH_INDEX = 6
 
 A0_A1_C0_MIN_BODY_LENGTH = 18
 # The notify1/A5 layout was captured from 00000Q1A subtype 0 in issue #318.
-# It is decoded for every AC identity after the framing checks below: byte 1 is
-# the compressor frequency (byte 3 echoes it), bytes 8-9 little-endian are the
-# whole outdoor-unit input power in W, bytes 23-24 are the coil temperatures
-# T2/T3 as (byte - 50) / 2 and byte 25 is the discharge-pipe temperature. The
-# power field holds a ~470 W offset when the compressor is off, so it is
-# reported as 0 W when the frequency is 0. Add an identity restriction only if
-# a future device report demonstrates an incompatible A5 layout.
+# It is decoded for every AC identity after the minimum-length check below:
+# bytes 1 and 3 are the target and actual compressor frequencies; bytes 8-9
+# are compressor voltage/current, not power (issue #405). Bytes 23-24 are
+# T2/T3 as (byte - 50) / 2; byte 25 is discharge pipe.
 A5_MIN_BODY_LENGTH = 27
-A5_FREQUENCY_OFFSET = 1
-A5_FREQUENCY_ECHO_OFFSET = 3
-A5_POWER_OFFSET = 8
-A5_POWER_END = 10
+A5_TARGET_FREQUENCY_OFFSET = 1
+A5_FREQUENCY_OFFSET = 3
 A5_INDOOR_COIL_OFFSET = 23
 A5_OUTDOOR_COIL_OFFSET = 24
 A5_DISCHARGE_PIPE_OFFSET = 25
@@ -207,6 +207,23 @@ XC1_TEMP_DIVISOR = 2
 XC1_FAN_SPEED_FACTOR = 8
 # Bit 4 of group 2 byte 8 indicates the condensate water pump is running.
 XC1_WATER_PUMP_MASK = 0x10
+
+# 22396569 Lua: wind_swing_ud/lr share byte 1. The paired bits drive
+# both louvers on SET; the app reads swingLeftUDValue and swingUpLRValue.
+# https://github.com/wuwentao/midea-lua/blob/main/lua/0xAC/T_0000_AC_22396569_2025082101.lua
+BB_AIRFLOW_SWING_INDEX = 1
+BB_AIRFLOW_VERTICAL_MASK = 0x03
+BB_AIRFLOW_HORIZONTAL_MASK = 0x0C
+BB_AIRFLOW_VERTICAL_STATUS_MASK = 0x01
+BB_AIRFLOW_HORIZONTAL_STATUS_MASK = 0x04
+# Lua packs left_right_wind_direction and up_down_wind_direction in byte 29.
+BB_AIRFLOW_DIRECTION_INDEX = 29
+BB_AIRFLOW_HORIZONTAL_SHIFT = 4
+BB_AIRFLOW_DIRECTION_NIBBLE_MASK = 0x0F
+BB_AIRFLOW_DIRECTION_GRADES = {0: 0, 1: 1, 3: 25, 5: 50, 7: 75, 9: 100}
+BB_AIRFLOW_DIRECTION_CODES = {
+    grade: code for code, grade in BB_AIRFLOW_DIRECTION_GRADES.items()
+}
 
 BB_SINGLE_CONTROL_BODY_LENGTH = 96
 # The vendor single_control checksum starts at C0, excluding the BB prefix.
@@ -1231,6 +1248,14 @@ class MessageSubProtocolSet(MessageSubProtocol):
         self.prompt_tone = False
         self.follow_me = False
         self.wired_follow_me = False
+        self.bb_airflow = False
+        self.swing_vertical: bool | None = None
+        self.swing_horizontal: bool | None = None
+        self.wind_ud_angle: int | None = None
+        self.wind_lr_angle: int | None = None
+        self.fresh_air_mode = BB_STANDARD_FRESH_AIR_ON
+        self.fresh_air_fan_speed = BB_STANDARD_FRESH_AIR_DEFAULT_SPEED
+        self.standard_fresh_air_control = False
 
     @property
     def _subprotocol_body(self) -> bytearray:
@@ -1251,7 +1276,7 @@ class MessageSubProtocolSet(MessageSubProtocol):
 
         prompt_tone = 0x01 if self.prompt_tone else 0
         timer = 0x04 if (self.sn8_flag and self.timer) else 0
-        return bytearray(
+        body = bytearray(
             [
                 0x02 | boost_mode | power | dry,
                 aux_heating,
@@ -1268,8 +1293,9 @@ class MessageSubProtocolSet(MessageSubProtocol):
                 0x00,
                 0x00,
                 0x00,
-                0x01,
-                0x01,
+                # newWindModeValue/newWindSpeedValue in the full BB control.
+                self.fresh_air_mode,
+                self.fresh_air_fan_speed,
                 0x00,
                 0x01,
                 water_model_temperature_set,
@@ -1292,6 +1318,17 @@ class MessageSubProtocolSet(MessageSubProtocol):
                 0x08,
             ],
         )
+        if self.bb_airflow:
+            vertical = 0 if self.swing_vertical else (self.wind_ud_angle or 0)
+            horizontal = 0 if self.swing_horizontal else (self.wind_lr_angle or 0)
+            if self.swing_vertical:
+                body[BB_AIRFLOW_SWING_INDEX] |= BB_AIRFLOW_VERTICAL_MASK
+            if self.swing_horizontal:
+                body[BB_AIRFLOW_SWING_INDEX] |= BB_AIRFLOW_HORIZONTAL_MASK
+            body[BB_AIRFLOW_DIRECTION_INDEX] = (
+                horizontal << BB_AIRFLOW_HORIZONTAL_SHIFT | vertical
+            )
+        return body
 
 
 class _SubProtocolSingleControlSet(MessageSubProtocol):
@@ -1819,20 +1856,10 @@ class A5Body(MessageBody):
         super().__init__(body)
         if len(body) < A5_MIN_BODY_LENGTH:
             return
-        # The A5 frame repeats the compressor frequency at byte 3. Require the
-        # echo so an unrelated A5 body on another model is not misdecoded.
-        if body[A5_FREQUENCY_OFFSET] != body[A5_FREQUENCY_ECHO_OFFSET]:
-            return
-        frequency = body[A5_FREQUENCY_OFFSET]
-        self.compressor_frequency = frequency
-        # A5 carries the whole outdoor-unit input power. The field keeps a
-        # ~470 W offset when the compressor is off, so expose 0 W when the
-        # frequency is 0 instead of a phantom standby load.
-        self.realtime_power = (
-            int.from_bytes(body[A5_POWER_OFFSET:A5_POWER_END], "little")
-            if frequency > 0
-            else 0
-        )
+        self.target_compressor_frequency = body[A5_TARGET_FREQUENCY_OFFSET]
+        self.compressor_frequency = body[A5_FREQUENCY_OFFSET]
+        # Bytes 8-9 are compressor voltage/current, not power (issue #405);
+        # realtime_power is reported only by C1 group 0x44.
         self.indoor_coil_temperature = (
             body[A5_INDOOR_COIL_OFFSET] - A5_TEMPERATURE_BASE
         ) / A5_TEMPERATURE_DIVISOR
@@ -2750,7 +2777,13 @@ class GroupBody(MessageBody):
 class SubProtocolBody(MessageBody):
     """AC BB message body."""
 
-    def __init__(self, body: bytearray, *, wired_follow_me: bool = False) -> None:
+    def __init__(  # noqa: C901
+        self,
+        body: bytearray,
+        *,
+        wired_follow_me: bool = False,
+        standard_fresh_air: bool = False,
+    ) -> None:
         """Initialize AC BB message body."""
         super().__init__(body)
         subprotocol_head = body[:6]
@@ -2782,6 +2815,18 @@ class SubProtocolBody(MessageBody):
                 self.mode = 0
             self.target_temperature = (subprotocol_body[6] - 30) / 2
             self.fan_speed = subprotocol_body[7]
+            # The exact 22396713 Lua maps newWindModeValue/newWindSpeedValue
+            # to regular X11/X20 messageBytes 15 and 16 (zero-based here).
+            if (
+                standard_fresh_air
+                and subprotocol_body_len > BB_STANDARD_FRESH_AIR_SPEED_INDEX + 1
+            ):
+                self.fresh_air_power = (
+                    subprotocol_body[BB_STANDARD_FRESH_AIR_MODE_INDEX] > 0
+                )
+                self.fresh_air_fan_speed = subprotocol_body[
+                    BB_STANDARD_FRESH_AIR_SPEED_INDEX
+                ]
             # MessageResponse retains one BB trailer byte after stripping the
             # outer frame, so byte 8 is a payload field only beyond that tail.
             if (
@@ -2872,6 +2917,24 @@ class SubProtocolBody(MessageBody):
         elif data_type in (ListTypes.X13, ListTypes.X21):
             pass
 
+    def parse_airflow(self) -> None:
+        """Decode the central AC louver controls from a complete BB payload."""
+        data_type = self.data[5]
+        payload = self.data[6:]
+        if (
+            data_type not in (ListTypes.X11, ListTypes.X20, ListTypes.F1)
+            or len(payload) <= BB_AIRFLOW_DIRECTION_INDEX + 1
+        ):
+            return
+        swing = payload[BB_AIRFLOW_SWING_INDEX]
+        self.swing_vertical = bool(swing & BB_AIRFLOW_VERTICAL_STATUS_MASK)
+        self.swing_horizontal = bool(swing & BB_AIRFLOW_HORIZONTAL_STATUS_MASK)
+        direction = payload[BB_AIRFLOW_DIRECTION_INDEX]
+        self.bb_wind_ud_angle = direction & BB_AIRFLOW_DIRECTION_NIBBLE_MASK
+        self.bb_wind_lr_angle = direction >> BB_AIRFLOW_HORIZONTAL_SHIFT
+        self.wind_ud_angle = BB_AIRFLOW_DIRECTION_GRADES.get(self.bb_wind_ud_angle)
+        self.wind_lr_angle = BB_AIRFLOW_DIRECTION_GRADES.get(self.bb_wind_lr_angle)
+
 
 class MessageACResponse(MessageResponse):
     """AC message response."""
@@ -2886,9 +2949,11 @@ class MessageACResponse(MessageResponse):
     humidify: bool
     auxiliary_fan_speed: int
     air_records: dict[int, bytearray]
-    # Populated by A5Body for a validated notify1/A5 payload.
+    # Compressor frequency and coil temperatures populated by A5Body for a
+    # validated notify1/A5 payload; realtime_power comes only from C1 group 0x44.
     compressor_frequency: int
-    realtime_power: int
+    target_compressor_frequency: int
+    realtime_power: float
     indoor_coil_temperature: float
     outdoor_coil_temperature: float
     discharge_pipe_temperature: int
@@ -2899,6 +2964,8 @@ class MessageACResponse(MessageResponse):
     outdoor_fan_target_speed: int
     compressor_current_runtime: int
     outdoor_fan_actual_speed: int
+    fresh_air_power: bool
+    fresh_air_fan_speed: int
 
     def __init__(
         self,
@@ -2907,6 +2974,8 @@ class MessageACResponse(MessageResponse):
         new_protocol_temperature: bool = False,
         *,
         wired_follow_me: bool = False,
+        bb_airflow: bool = False,
+        standard_fresh_air: bool = False,
     ) -> None:
         """Initialize AC message response."""
         super().__init__(message)
@@ -2987,8 +3056,13 @@ class MessageACResponse(MessageResponse):
             and len(super().body) >= BB_MIN_BODY_LENGTH
         ):
             self.used_subprotocol = True
-            self.set_body(
-                SubProtocolBody(super().body, wired_follow_me=wired_follow_me),
+            subprotocol = SubProtocolBody(
+                super().body,
+                wired_follow_me=wired_follow_me,
+                standard_fresh_air=standard_fresh_air,
             )
+            if bb_airflow:
+                subprotocol.parse_airflow()
+            self.set_body(subprotocol)
 
         self.set_attr()

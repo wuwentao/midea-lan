@@ -1150,6 +1150,12 @@ class TestMessageSubProtocolSet:
         expected_body[31] = 0x40 | 0x04
         assert msg.body[:-2] == expected_body
 
+        msg.fresh_air_mode = 0
+        msg.fresh_air_fan_speed = 80
+        expected_body[21] = 0
+        expected_body[22] = 80
+        assert msg.body[:-2] == expected_body
+
     def test_sub_protocol_set_preserves_follow_me_flag(self) -> None:
         """Carry Follow Me in the BB basic-state byte 8 flag."""
         msg = MessageSubProtocolSet(protocol_version=ProtocolVersion.V1)
@@ -3503,6 +3509,40 @@ class TestMessageACResponse:
         assert hasattr(response, "outdoor_temperature")
         assert response.outdoor_temperature == 258.9
 
+    @pytest.mark.parametrize(("mode", "speed"), [(0, 20), (1, 80)])
+    def test_message_query_bb_standard_fresh_air(
+        self,
+        mode: int,
+        speed: int,
+    ) -> None:
+        """Parse the model-gated X11 fresh-air fields from the exact Lua."""
+        body = bytearray(24)
+        body[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[21] = mode
+        body[22] = speed
+
+        parsed = SubProtocolBody(body, standard_fresh_air=True)
+        unrelated = SubProtocolBody(body)
+
+        assert parsed.fresh_air_power is bool(mode)
+        assert parsed.fresh_air_fan_speed == speed
+        assert not hasattr(unrelated, "fresh_air_power")
+
+    def test_short_standard_fresh_air_response_excludes_trailer(self) -> None:
+        """Do not decode the retained BB trailer as fresh-air speed."""
+        body = bytearray(23)
+        body[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[21] = 1
+        body[22] = 77
+
+        response = MessageACResponse(
+            self.header + body,
+            standard_fresh_air=True,
+        )
+
+        assert not hasattr(response, "fresh_air_power")
+        assert not hasattr(response, "fresh_air_fan_speed")
+
     def test_short_subprotocol_bodies_skip_optional_fields(self) -> None:
         """Short indoor/outdoor and unknown BB groups parse without attributes."""
         indoor = bytearray(14)
@@ -4114,25 +4154,42 @@ class TestMessageACResponseA5:
         "c00085147f7f003f00000066410900730000000000000030fa",
     )
 
-    def test_a5_power_parsed(self) -> None:
-        """Test A5 power/temperature decoding on a live heating frame."""
+    def test_a5_telemetry_parsed_without_power(self) -> None:
+        """Test A5 frequency/temperature decoding never reports power."""
         response = MessageACResponse(self.a5_header + self.a5_heat)
         assert response.compressor_frequency == 57
-        assert response.realtime_power == 2010
+        assert response.target_compressor_frequency == 57
+        assert not hasattr(response, "realtime_power")
         assert response.indoor_coil_temperature == 33.5
         assert response.outdoor_coil_temperature == -7.5
         assert response.discharge_pipe_temperature == 25
 
-    def test_a5_power_off_is_zero(self) -> None:
-        """Test A5 reports 0 W while the compressor is off."""
+    def test_a5_frequency_fields_can_differ(self) -> None:
+        """Test differing target and actual frequencies remain valid telemetry."""
+        body = bytearray(self.a5_heat)
+        body[1] = 15
+        body[3] = 14
+        response = MessageACResponse(self.a5_header + body)
+        assert response.target_compressor_frequency == 15
+        assert response.compressor_frequency == 14
+        assert not hasattr(response, "realtime_power")
+
+    def test_a5_compressor_off_has_no_power(self) -> None:
+        """Test A5 compressor-off telemetry does not report power."""
         response = MessageACResponse(self.a5_header + self.a5_off)
         assert response.compressor_frequency == 0
-        assert response.realtime_power == 0
+        assert response.target_compressor_frequency == 0
+        assert not hasattr(response, "realtime_power")
 
     def test_a5_is_only_parsed_from_notify1(self) -> None:
         """Test A5 payloads on other message types are not interpreted."""
         response = MessageACResponse(self.query_header + self.a5_heat)
         assert not hasattr(response, "realtime_power")
+        assert not hasattr(response, "compressor_frequency")
+        assert not hasattr(response, "target_compressor_frequency")
+        assert not hasattr(response, "indoor_coil_temperature")
+        assert not hasattr(response, "outdoor_coil_temperature")
+        assert not hasattr(response, "discharge_pipe_temperature")
 
     def test_c1_group41_running_does_not_set_power(self) -> None:
         """Test C1 0x41 running status does not fabricate realtime power."""
@@ -4153,8 +4210,8 @@ class TestMessageACResponseA5:
         assert response.compressor_frequency == 0
         assert not hasattr(response, "realtime_power")
 
-    def test_c0_power_off_does_not_reset_a5_power(self) -> None:
-        """Test C0 indoor-unit power-off leaves the shared A5 power alone."""
+    def test_c0_power_off_does_not_report_realtime_power(self) -> None:
+        """Test C0 power-off does not synthesize realtime power."""
         response = MessageACResponse(self.query_header + self.c0_off)
         assert not hasattr(response, "realtime_power")
 
@@ -4176,18 +4233,7 @@ class TestMessageACResponseA5:
         a5 = A5Body(body)
         assert not hasattr(a5, "realtime_power")
         assert not hasattr(a5, "compressor_frequency")
+        assert not hasattr(a5, "target_compressor_frequency")
         assert not hasattr(a5, "indoor_coil_temperature")
         assert not hasattr(a5, "outdoor_coil_temperature")
         assert not hasattr(a5, "discharge_pipe_temperature")
-
-    def test_a5_frequency_echo_mismatch_rejected(self) -> None:
-        """Test A5Body rejects a frame whose frequency echo differs."""
-        body = bytearray(self.a5_heat)
-        body[1] = 57
-        body[3] = 58
-        response = MessageACResponse(self.a5_header + body)
-        assert not hasattr(response, "realtime_power")
-        assert not hasattr(response, "compressor_frequency")
-        assert not hasattr(response, "indoor_coil_temperature")
-        assert not hasattr(response, "outdoor_coil_temperature")
-        assert not hasattr(response, "discharge_pipe_temperature")

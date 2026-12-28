@@ -327,6 +327,7 @@ class MideaDBDevice(MideaDevice):
         # Only synchronous validation and send scheduling hold this lock.
         self._control_lock = RLock()
         self._control_epoch = 0
+        self._expected_program: str | None = None
         self._pending_write: tuple[int, object] | None = None
         is_v41 = any(
             self.subtype == subtype and model in (self.model, self.sn8)
@@ -374,6 +375,11 @@ class MideaDBDevice(MideaDevice):
     def get_parameter_options(self, attr: str) -> list[str]:
         """Return verified model options, including actual-minute time choices."""
         with self._control_lock:
+            if (
+                self._expected_program is not None
+                and attr != ControlAttributes.program_control
+            ):
+                return []
             return self._controls.options(attr) if self._controls is not None else []
 
     def build_query(self) -> list[MessageRequest]:
@@ -455,6 +461,12 @@ class MideaDBDevice(MideaDevice):
                 self._controls,
                 V41Controls,
             ):
+                if (
+                    not self._attributes[DeviceAttributes.power]
+                    or controls[ControlAttributes.program_control]
+                    == self._expected_program
+                ):
+                    self._expected_program = None
                 report = decode_v41_status(message.body)
                 for field in V41_STANDBY_STATUS:
                     self._attributes[field] = report[field]
@@ -500,6 +512,7 @@ class MideaDBDevice(MideaDevice):
         }
         removed: dict[str, Any] = {}
         if self._controls is not None:
+            self._expected_program = None
             self._profile_programs = {}
             if isinstance(self._controls, V41Controls):
                 for field in V41_STANDBY_STATUS:
@@ -567,12 +580,24 @@ class MideaDBDevice(MideaDevice):
             raise ValueWrongType("[db] v41 profile is read-only")
         self.reject_toshiba_write()
         if self._controls is not None and self._controls.supports(attr):
+            # A queued status can still describe the previous cycle. Let the
+            # caller retry selection, but never derive edits from that report.
+            if (
+                self._expected_program is not None
+                and attr != ControlAttributes.program_control
+            ):
+                raise ValueError("Wait for standby on the selected program")
             message_set = self._controls.make_message(
                 attr,
                 value,
                 self._message_protocol_version,
             )
             self._dispatch_control(message_set)
+            if (
+                isinstance(self._controls, V41Controls)
+                and attr == ControlAttributes.program_control
+            ):
+                self._expected_program = str(value)
             self.build_send(MessageQuery(self._message_protocol_version))
             return
         if not isinstance(value, bool):
@@ -600,7 +625,7 @@ class MideaDBDevice(MideaDevice):
             if (
                 value
                 and isinstance(self._controls, V41Controls)
-                and not self._controls.body
+                and (not self._controls.body or self._expected_program is not None)
             ):
                 raise ValueError("Wait for a confirmed washer status before start")
             message = MessageStart(self._message_protocol_version)

@@ -938,6 +938,14 @@ def test_v41_waits_for_confirmation_between_edits() -> None:
         device.set_attribute("start", False)
         assert send.call_count == 3
         device.process_message(frame(status))
+        assert device.get_parameter_options("wash_time_control") == []
+        assert "fast_wash" in device.get_parameter_options("program_control")
+        with pytest.raises(ValueError, match="selected program"):
+            device.set_attribute("fresh_air_time", "2")
+        with pytest.raises(ValueError, match="before start"):
+            device.set_attribute("start", True)
+        status[4] = 2
+        device.process_message(frame(status))
         device.set_attribute("fresh_air_time", "2")
         assert send.call_count == 5
 
@@ -1038,3 +1046,22 @@ def test_v41_reconnect_discards_unsent_write() -> None:
     device.process_message(frame(TD100_MIXED))
     sent()
     assert device.get_attribute("parameter_controls_available") is True
+
+
+def test_v41_unconfirmed_selection_can_be_retried_or_reset() -> None:
+    """An ignored program request must not lock out selection or a power cycle."""
+    device = MideaDBDevice(customize="", **device_args("38130798", 12376))
+    device.process_message(frame(TD100_MIXED))
+    with patch.object(device, "build_send"):
+        device.set_attribute("program_control", "air_down")
+        status = bytearray(TD100_MIXED)
+        status[4] = 21
+        status[36] = 94
+        device.process_message(frame(status))
+        with pytest.raises(ValueError, match="before start"):
+            device.set_attribute("start", True)
+        device.set_attribute("program_control", "fast_wash")
+        status[1] = 0
+        device.process_message(frame(status))
+        device.process_message(frame(TD100_MIXED))
+        device.set_attribute("softener_control", "l2")

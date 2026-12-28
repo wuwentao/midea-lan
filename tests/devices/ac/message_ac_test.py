@@ -1104,6 +1104,12 @@ class TestMessageSubProtocolSet:
         expected_body[31] = 0x40 | 0x04
         assert msg.body[:-2] == expected_body
 
+        msg.fresh_air_mode = 0
+        msg.fresh_air_fan_speed = 80
+        expected_body[21] = 0
+        expected_body[22] = 80
+        assert msg.body[:-2] == expected_body
+
     def test_sub_protocol_set_preserves_follow_me_flag(self) -> None:
         """Carry Follow Me in the BB basic-state byte 8 flag."""
         msg = MessageSubProtocolSet(protocol_version=ProtocolVersion.V1)
@@ -3456,6 +3462,40 @@ class TestMessageACResponse:
         response = MessageACResponse(self.header + body)
         assert hasattr(response, "outdoor_temperature")
         assert response.outdoor_temperature == 258.9
+
+    @pytest.mark.parametrize(("mode", "speed"), [(0, 20), (1, 80)])
+    def test_message_query_bb_standard_fresh_air(
+        self,
+        mode: int,
+        speed: int,
+    ) -> None:
+        """Parse the model-gated X11 fresh-air fields from the exact Lua."""
+        body = bytearray(24)
+        body[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[21] = mode
+        body[22] = speed
+
+        parsed = SubProtocolBody(body, standard_fresh_air=True)
+        unrelated = SubProtocolBody(body)
+
+        assert parsed.fresh_air_power is bool(mode)
+        assert parsed.fresh_air_fan_speed == speed
+        assert not hasattr(unrelated, "fresh_air_power")
+
+    def test_short_standard_fresh_air_response_excludes_trailer(self) -> None:
+        """Do not decode the retained BB trailer as fresh-air speed."""
+        body = bytearray(23)
+        body[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[21] = 1
+        body[22] = 77
+
+        response = MessageACResponse(
+            self.header + body,
+            standard_fresh_air=True,
+        )
+
+        assert not hasattr(response, "fresh_air_power")
+        assert not hasattr(response, "fresh_air_fan_speed")
 
     def test_short_subprotocol_bodies_skip_optional_fields(self) -> None:
         """Short indoor/outdoor and unknown BB groups parse without attributes."""

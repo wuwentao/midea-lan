@@ -36,6 +36,11 @@ BB_FRESH_AIR_INTAKE_STATUS_MASK = 0x01
 BB_FRESH_AIR_EXHAUST_STATUS_MASK = 0x02
 BB_FRESH_AIR_INTAKE_SPEED_INDEX = 46
 BB_FRESH_AIR_EXHAUST_SPEED_INDEX = 47
+BB_STANDARD_FRESH_AIR_MODE_INDEX = 15
+BB_STANDARD_FRESH_AIR_SPEED_INDEX = 16
+BB_STANDARD_FRESH_AIR_OFF = 0
+BB_STANDARD_FRESH_AIR_ON = 1
+BB_STANDARD_FRESH_AIR_DEFAULT_SPEED = 1
 BB_COMPRESSOR_TARGET_FREQUENCY_INDEX = 10
 BB_COMPRESSOR_FREQUENCY_INDEX = 11
 BB_BASIC_FAN_SPEED_INDEX = 7
@@ -1201,6 +1206,9 @@ class MessageSubProtocolSet(MessageSubProtocol):
         self.swing_horizontal: bool | None = None
         self.wind_ud_angle: int | None = None
         self.wind_lr_angle: int | None = None
+        self.fresh_air_mode = BB_STANDARD_FRESH_AIR_ON
+        self.fresh_air_fan_speed = BB_STANDARD_FRESH_AIR_DEFAULT_SPEED
+        self.standard_fresh_air_control = False
 
     @property
     def _subprotocol_body(self) -> bytearray:
@@ -1238,8 +1246,9 @@ class MessageSubProtocolSet(MessageSubProtocol):
                 0x00,
                 0x00,
                 0x00,
-                0x01,
-                0x01,
+                # newWindModeValue/newWindSpeedValue in the full BB control.
+                self.fresh_air_mode,
+                self.fresh_air_fan_speed,
                 0x00,
                 0x01,
                 water_model_temperature_set,
@@ -2671,7 +2680,13 @@ class GroupBody(MessageBody):
 class SubProtocolBody(MessageBody):
     """AC BB message body."""
 
-    def __init__(self, body: bytearray, *, wired_follow_me: bool = False) -> None:
+    def __init__(  # noqa: C901
+        self,
+        body: bytearray,
+        *,
+        wired_follow_me: bool = False,
+        standard_fresh_air: bool = False,
+    ) -> None:
         """Initialize AC BB message body."""
         super().__init__(body)
         subprotocol_head = body[:6]
@@ -2703,6 +2718,18 @@ class SubProtocolBody(MessageBody):
                 self.mode = 0
             self.target_temperature = (subprotocol_body[6] - 30) / 2
             self.fan_speed = subprotocol_body[7]
+            # The exact 22396713 Lua maps newWindModeValue/newWindSpeedValue
+            # to regular X11/X20 messageBytes 15 and 16 (zero-based here).
+            if (
+                standard_fresh_air
+                and subprotocol_body_len > BB_STANDARD_FRESH_AIR_SPEED_INDEX + 1
+            ):
+                self.fresh_air_power = (
+                    subprotocol_body[BB_STANDARD_FRESH_AIR_MODE_INDEX] > 0
+                )
+                self.fresh_air_fan_speed = subprotocol_body[
+                    BB_STANDARD_FRESH_AIR_SPEED_INDEX
+                ]
             # MessageResponse retains one BB trailer byte after stripping the
             # outer frame, so byte 8 is a payload field only beyond that tail.
             if (
@@ -2836,6 +2863,8 @@ class MessageACResponse(MessageResponse):
     outdoor_fan_target_speed: int
     compressor_current_runtime: int
     outdoor_fan_actual_speed: int
+    fresh_air_power: bool
+    fresh_air_fan_speed: int
 
     def __init__(
         self,
@@ -2845,6 +2874,7 @@ class MessageACResponse(MessageResponse):
         *,
         wired_follow_me: bool = False,
         bb_airflow: bool = False,
+        standard_fresh_air: bool = False,
     ) -> None:
         """Initialize AC message response."""
         super().__init__(message)
@@ -2928,6 +2958,7 @@ class MessageACResponse(MessageResponse):
             subprotocol = SubProtocolBody(
                 super().body,
                 wired_follow_me=wired_follow_me,
+                standard_fresh_air=standard_fresh_air,
             )
             if bb_airflow:
                 subprotocol.parse_airflow()

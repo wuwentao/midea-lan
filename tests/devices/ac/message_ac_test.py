@@ -2150,6 +2150,31 @@ class TestMessageACResponse:
         response = MessageACResponse(self.header + body)
         assert vars(response)["cool_power_saving"] is expected
 
+    @pytest.mark.parametrize(
+        ("message_type", "prefix", "tail", "expected"),
+        [
+            (0x03, "b1017e000022", "80", True),
+            (0x03, "b1017e000022", "7f", False),
+            (0x05, "b5017e0022", "80", True),
+            (0x05, "b502890001017e0022", "00", False),
+            (0x02, "b00289000001007e000022", "80", False),
+            (0x03, "b10289000001017e000022", "00", True),
+            (0x05, "b5017e0021", "", None),
+        ],
+    )
+    def test_cool_power_saving_extended_state(
+        self,
+        message_type: int,
+        prefix: str,
+        tail: str,
+        expected: bool | None,
+    ) -> None:
+        """Read 0x7e byte 33 unless a direct live property takes precedence."""
+        self.header[9] = message_type
+        body = bytearray.fromhex(prefix + "00" * 33 + tail + "00")
+        response = MessageACResponse(self.header + body)
+        assert vars(response).get("cool_power_saving") is expected
+
     def test_message_notify2_b5_cool_power_saving_is_capability_only(self) -> None:
         """Test B5 support does not overwrite the live cool saving state."""
         body = bytearray(

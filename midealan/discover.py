@@ -10,6 +10,7 @@ from collections.abc import Callable
 from importlib import util as importlib_util
 from ipaddress import IPv4Network
 from typing import Any, NamedTuple
+from xml.etree.ElementTree import ParseError
 
 import ifaddr
 from defusedxml import ElementTree
@@ -714,7 +715,7 @@ def _discover_receive_loop(
                     )
             except OSError:
                 _LOGGER.exception("Socket error")
-            except (MideaLanError, ValueError, IndexError, KeyError):
+            except (MideaLanError, ValueError, IndexError, KeyError, ParseError):
                 # A single malformed or unknown reply must not abort the whole
                 # scan: skip just this packet so the remaining devices on the
                 # LAN are still discovered. Mirrors the official app, which

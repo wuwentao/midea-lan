@@ -633,11 +633,14 @@ class TestDiscover:
             result = discover(discover_type=[0xFF], ip_address=["192.168.1.255"])
         assert result == {}
 
+    @pytest.mark.parametrize("bad_xml", [False, True])
     def test_discover_skips_unparsable_response(
         self,
         caplog: pytest.LogCaptureFixture,
+        *,
+        bad_xml: bool,
     ) -> None:
-        """Test a malformed reply is skipped without aborting the scan.
+        """Skip both invalid device types and malformed device-info XML.
 
         A V1 XML reply whose ``apc_type`` is not an integer makes
         ``int(m["apc_type"])`` raise ValueError. The scan must swallow it
@@ -648,6 +651,8 @@ class TestDiscover:
             b'<device port="6444" apc_sn="0000AC00" apc_type="xyz"><pad/></device>'
             b"</body></root>"
         )
+        if bad_xml:
+            bad_reply = V1_XML % SN_TYPE1
         good_device_id = DEVICE_ID + 1
         send_sock = MagicMock()
         send_sock.recvfrom.side_effect = [
@@ -656,6 +661,10 @@ class TestDiscover:
         ]
         with (
             _patch_discover_sockets(send_sock),
+            patch(
+                "midealan.discover.get_device_info",
+                return_value=_build_id_response(b'<?xml version="1.0"?><broken>'),
+            ),
             patch(
                 "midealan.discover.select.select",
                 side_effect=[

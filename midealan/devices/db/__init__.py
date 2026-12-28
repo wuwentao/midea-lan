@@ -19,6 +19,7 @@ from .message import (
     V41_PROFILES,
     V41_PROGRAMS,
     V41_TEMPERATURES,
+    V41_WRITE_PROFILES,
     ControlAttributes,
     DBControls,
     DBProfile,
@@ -27,16 +28,16 @@ from .message import (
     MessageQuery,
     MessageStart,
     V41Attributes,
+    V41Controls,
     decode_v41_consumption,
     decode_v41_status,
 )
-from .td100 import TD100_MODEL, TD100_SUBTYPE, TD100Controls
 
 _LOGGER = logging.getLogger(__name__)
 
 # Only the common DB status fields observed on the TD100. The v41
 # consumption reports and additional wash flags are not assumed here.
-TD100_STATUS = (
+V41_STANDBY_STATUS = (
     V41Attributes.dryer,
     V41Attributes.soak_count,
     V41Attributes.error_code,
@@ -325,37 +326,31 @@ class MideaDBDevice(MideaDevice):
             self.subtype == subtype and model in (self.model, self.sn8)
             for model, subtype in V41_PROFILES
         )
-        self._is_v41_profile = is_v41
+        is_v41_write = not self.toshiba_protocol and any(
+            self.subtype == subtype and model in (self.model, self.sn8)
+            for model, subtype in V41_WRITE_PROFILES
+        )
+        self._v41_readonly = is_v41 and not is_v41_write
         self._profile_programs = V41_PROGRAMS if is_v41 else {}
         self._profile_temperatures = V41_TEMPERATURES if is_v41 else {}
-        if is_v41:
+        if self._v41_readonly:
             self._attributes.update(dict.fromkeys(V41Attributes))
-        # Verified v33 write identities live in V33_PROFILES (same (model/sn8,
-        # subtype) shape as V41_PROFILES). Both profiles are matched by explicit
-        # identity only: v33 enables writes and the v41 frame is indistinguishable
-        # from legacy, so neither is ever auto-detected from a response.
+        # Frame shape alone is insufficient to authorize writes.
         is_v33_write = not self.toshiba_protocol and any(
             self.subtype == subtype and model in (self.model, self.sn8)
             for model, subtype in V33_PROFILES
         )
-        is_td100 = (
-            not self.toshiba_protocol
-            and self.subtype == TD100_SUBTYPE
-            and TD100_MODEL in (self.model, self.sn8)
-        )
         self._controls: DBControls | None = DBControls() if is_v33_write else None
-        if is_td100:
-            self._controls = TD100Controls()
-            self._attributes.update(dict.fromkeys(TD100_STATUS))
+        if is_v41_write:
+            self._controls = V41Controls()
+            self._attributes.update(dict.fromkeys(V41_STANDBY_STATUS))
         if self._controls is not None:
             self._attributes.update(self._controls.attributes)
             self._profile_programs = self._controls.fields[
                 ControlAttributes.program_control
             ].options
         if is_v41:
-            profile = DBProfile.v41_readonly
-        elif is_td100:
-            profile = DBProfile.td100
+            profile = DBProfile.v41_readonly if self._v41_readonly else DBProfile.v41
         elif is_v33_write:
             profile = DBProfile.v33_write
         else:
@@ -438,13 +433,13 @@ class MideaDBDevice(MideaDevice):
             new_status.update({str(attr): value for attr, value in controls.items()})
             if ControlAttributes.program_control in controls and isinstance(
                 self._controls,
-                TD100Controls,
+                V41Controls,
             ):
                 report = decode_v41_status(message.body)
-                for field in TD100_STATUS:
+                for field in V41_STANDBY_STATUS:
                     self._attributes[field] = report[field]
                     new_status[str(field)] = report[field]
-        if self._is_v41_profile:
+        if self._v41_readonly:
             v41_status = (
                 decode_v41_status(message.body)
                 if hasattr(message, "washing_data")
@@ -486,8 +481,8 @@ class MideaDBDevice(MideaDevice):
         removed: dict[str, Any] = {}
         if self._controls is not None:
             self._profile_programs = {}
-            if isinstance(self._controls, TD100Controls):
-                for field in TD100_STATUS:
+            if isinstance(self._controls, V41Controls):
+                for field in V41_STANDBY_STATUS:
                     self._attributes.pop(field, None)
                     removed[str(field)] = None
             for attr in self._controls.attributes:
@@ -503,7 +498,7 @@ class MideaDBDevice(MideaDevice):
 
     def set_attribute(self, attr: str, value: bool | float | str) -> None:
         """Midea DB device set attribute."""
-        if self._is_v41_profile and attr in (
+        if self._v41_readonly and attr in (
             DeviceAttributes.power,
             DeviceAttributes.start,
         ):
@@ -515,6 +510,8 @@ class MideaDBDevice(MideaDevice):
                 value,
                 self._message_protocol_version,
             )
+            if isinstance(self._controls, V41Controls):
+                self._attributes.update(self._controls.suspend_edits())
             self.build_send(message_set)
             self.build_send(MessageQuery(self._message_protocol_version))
             return
@@ -528,7 +525,7 @@ class MideaDBDevice(MideaDevice):
         elif attr == DeviceAttributes.start:
             if self._controls is not None and not isinstance(
                 self._controls,
-                TD100Controls,
+                V41Controls,
             ):
                 # Verified v33 profile: preserve the confirmed parameters
                 # instead of replaying a stale start snapshot.
@@ -540,6 +537,12 @@ class MideaDBDevice(MideaDevice):
                 )
                 self.build_send(MessageQuery(self._message_protocol_version))
                 return
+            if (
+                value
+                and isinstance(self._controls, V41Controls)
+                and not self._controls.body
+            ):
+                raise ValueError("Wait for a confirmed washer status before start")
             message = MessageStart(self._message_protocol_version)
             message.start = value
             message.washing_data = self._attributes[DeviceAttributes.washing_data]

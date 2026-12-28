@@ -158,6 +158,7 @@ class TestLegacy:
             frame_payload(_reply(reply_type, 6044, signature=bytes(16)), _SESSION)
             == b""
         )
+        assert frame_payload(_reply(reply_type, 11, b"\xaa", None), _SESSION) == b""
         assert frame_payload(_reply(0x8004, 0, b"\xaa\x22"), _SESSION) is None
         assert frame_result(_reply(reply_type, 11)) == 11
 

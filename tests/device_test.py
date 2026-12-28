@@ -4554,15 +4554,143 @@ class TestMideaDeviceLegacy:
         assert self.device._legacy_session is None
 
     @pytest.mark.asyncio
+    async def test_authenticate_legacy_no_serial_rejects_stale_stream(self) -> None:
+        """The no-login fallback cannot publish mode on a replacement stream."""
+        self.device._serial_number = None
+        self._install_login_streams(b"")
+        replacement = MagicMock()
+
+        def replace_stream(*_args: object) -> None:
+            self.device._writer = replacement
+
+        with (
+            patch("midealan.device._LOGGER.warning", side_effect=replace_stream),
+            pytest.raises(SocketException, match="stale stream"),
+        ):
+            await self.device.authenticate_legacy()
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_rejects_stale_stream_before_write(self) -> None:
+        """A reconnect between login construction and write drops the old login."""
+        _, writer = self._install_login_streams(b"")
+        replacement = MagicMock()
+
+        def replace_stream(_serial: str) -> bytes:
+            self.device._writer = replacement
+            return _LOGIN
+
+        with (
+            patch("midealan.device.build_login", side_effect=replace_stream),
+            pytest.raises(SocketException, match="stale stream"),
+        ):
+            await self.device.authenticate_legacy()
+        writer.write.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_rejection_keeps_reconnect_pending(self) -> None:
+        """An old rejected login cannot select plain mode for a reconnect."""
+        self._install_login_streams(b"")
+        replacement = MagicMock()
+
+        async def replace_stream(*_args: object) -> None:
+            self.device._writer = replacement
+            self.device._legacy_login_pending = True
+
+        with patch.object(
+            self.device,
+            "_read_legacy_session",
+            side_effect=replace_stream,
+        ):
+            await self.device.authenticate_legacy()
+        assert self.device._writer is replacement
+        assert self.device._legacy_login_pending is True
+
+    @pytest.mark.asyncio
+    async def test_v1_send_is_rejected_while_login_waits_for_reply(self) -> None:
+        """A command during the actual login await cannot use plain framing."""
+        reader = MagicMock()
+        writer = MagicMock()
+        started = asyncio.Event()
+        never = asyncio.Event()
+
+        async def wait_for_reply(size: int) -> bytes:
+            started.set()
+            await never.wait()
+            return bytes(size)
+
+        reader.readexactly = AsyncMock(side_effect=wait_for_reply)
+        self.device._reader = reader
+        self.device._writer = writer
+        self.device._stream_loop = asyncio.get_running_loop()
+        task = asyncio.create_task(self.device.authenticate_legacy())
+        await started.wait()
+        with pytest.raises(SocketException, match="login is still pending"):
+            self.device.build_send(MessageQueryAppliance(DeviceType.AC))
+        writer.write.assert_called_once()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    def test_v1_queued_send_drops_after_reconnect(self) -> None:
+        """A snapshot-selected plain send cannot target a replacement stream."""
+        writer_a = MagicMock()
+        writer_b = MagicMock()
+        loop = MagicMock()
+        self.device._writer = writer_a
+        self.device._stream_loop = loop
+        with patch("midealan.device._running_loop", return_value=None):
+            self.device._send_v1_snapshot(b"payload", writer_a, loop, None, None)
+        callback, *args = loop.call_soon_threadsafe.call_args.args
+        self.device._writer = writer_b
+        self.device._legacy_login_pending = True
+        callback(*args)
+        writer_a.write.assert_not_called()
+        writer_b.write.assert_not_called()
+
+    def test_v1_send_callback_runs_outside_stream_lock(self) -> None:
+        """A V1 send callback may safely re-enter stream-state operations."""
+        writer = MagicMock()
+        loop = MagicMock()
+        self.device._writer = writer
+        self.device._stream_loop = loop
+
+        def on_sent() -> None:
+            acquired = self.device._stream_state_lock.acquire(blocking=False)
+            assert acquired
+            self.device._stream_state_lock.release()
+
+        self.device._run_scheduled_v1_send(writer, loop, None, b"frame", on_sent)
+        writer.write.assert_called_once_with(b"frame")
+
+    def test_v1_send_failure_does_not_close_replacement_stream(self) -> None:
+        """A failed stale write closes its writer without closing a reconnect."""
+        writer_a = MagicMock()
+        writer_b = MagicMock()
+        loop = MagicMock()
+        self.device._writer = writer_a
+        self.device._stream_loop = loop
+
+        def replace_then_fail(_frame: bytes) -> None:
+            self.device._writer = writer_b
+            raise OSError
+
+        writer_a.write.side_effect = replace_then_fail
+        self.device._run_scheduled_v1_send(writer_a, loop, None, b"frame", None)
+
+        assert self.device._writer is writer_b
+        writer_a.close.assert_called_once_with()
+        writer_b.close.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_authenticate_legacy_fallback(self) -> None:
         """A whole login reply that rejects the login keeps the plain V1 transport."""
-        self._install_login_streams(_login_reply(11))
+        _, writer = self._install_login_streams(_login_reply(11))
         await self.device.authenticate_legacy()
         assert self.device._legacy_session is None
-        with patch.object(self.device, "send_message") as send:
-            self.device.build_send(MessageQueryAppliance(DeviceType.AC))
+        self.device._stream_loop = asyncio.get_running_loop()
+        self.device.build_send(MessageQueryAppliance(DeviceType.AC))
         # The plain V1 frame: little-endian 5a5a0111 envelope.
-        assert send.call_args.args[0][:4] == b"\x5a\x5a\x01\x11"
+        assert writer.write.call_args.args[0][:4] == b"\x5a\x5a\x01\x11"
 
     @pytest.mark.asyncio
     async def test_authenticate_legacy_rejects_malformed_rejection(self) -> None:
@@ -4595,6 +4723,37 @@ class TestMideaDeviceLegacy:
         self.device._legacy_login_pending = True
         with pytest.raises(SocketException, match="login is still pending"):
             self.device.build_send(MessageQueryAppliance(DeviceType.AC))
+
+    def test_v1_send_helpers_revalidate_transport_mode(self) -> None:
+        """Direct V1 helpers reject a pending login or changed session mode."""
+        self.device._writer = MagicMock()
+        self.device._stream_loop = MagicMock()
+        self.device._legacy_login_pending = True
+        with pytest.raises(SocketException, match="login is still pending"):
+            self.device.send_message_v2(b"frame")
+        with pytest.raises(SocketException, match="login is still pending"):
+            self.device.send_message_legacy(b"payload")
+
+        self.device._legacy_login_pending = False
+        self.device._legacy_session = _LEGACY_SESSION
+        with pytest.raises(SocketException, match="transport mode changed"):
+            self.device.send_message_v2(b"frame")
+
+        self.device._legacy_session = None
+        self.device._writer = None
+        with pytest.raises(SocketException, match="stream is not connected"):
+            self.device.send_message_v2(b"frame")
+
+    def test_plain_v1_build_send_forwards_callback(self) -> None:
+        """Plain V1 framing preserves the normal send callback contract."""
+        on_sent = MagicMock()
+        with patch.object(self.device, "send_message") as send:
+            self.device.build_send(
+                MessageQueryAppliance(DeviceType.AC),
+                on_sent=on_sent,
+            )
+        send.assert_called_once()
+        assert send.call_args.kwargs["on_sent"] is on_sent
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -4689,14 +4848,10 @@ class TestMideaDeviceLegacy:
         self.device._stream_loop = loop
         self.device._legacy_session = _LEGACY_SESSION
         self.device.send_message_legacy(b"\xaa")
-        callback, expected_writer, build_frame, _ = (
-            loop.call_soon_threadsafe.call_args.args
-        )
-        assert expected_writer is writer
-        assert build_frame()[8:12] == _LEGACY_SESSION.session_id
+        callback, *args = loop.call_soon_threadsafe.call_args.args
         # A reconnect installs a new stream before the loop runs the send.
         self.device._writer = MagicMock()
-        callback(expected_writer, build_frame, None)
+        callback(*args)
         writer.write.assert_not_called()
         self.device._writer.write.assert_not_called()
 

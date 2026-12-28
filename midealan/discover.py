@@ -18,10 +18,11 @@ from .const import DeviceType, ProtocolVersion
 from .exceptions import ElementMissing, MideaLanError
 from .legacy import (
     LEGACY_HEADER_LENGTH,
+    LEGACY_LOGIN_REPLY_TYPE,
     LEGACY_MAGIC,
     LEGACY_RESULT_LENGTH,
     LEGACY_RESULT_OK,
-    LEGACY_VERSION,
+    LEGACY_SIGNATURE_LENGTH,
     build_login,
     frame_result,
 )
@@ -30,7 +31,8 @@ from .security import LocalSecurity
 _LOGGER = logging.getLogger(__name__)
 
 BYTES_2_PORT_LENGTH = 4
-DISCOVERY_LENGTH_HEADER = 6
+DISCOVERY_LENGTH_HEADER = 8
+DEVICE_INFO_TIMEOUT = 8.0
 BROADCAST_MSG = bytearray(
     [
         0x5A,
@@ -758,7 +760,11 @@ def get_device_info(
 
 def _module_rejected_login(response: bytearray) -> bool:
     return (
-        len(response) >= LEGACY_HEADER_LENGTH + LEGACY_RESULT_LENGTH
+        len(response)
+        >= LEGACY_HEADER_LENGTH + LEGACY_RESULT_LENGTH + LEGACY_SIGNATURE_LENGTH
+        and response[:2] == LEGACY_MAGIC
+        and int.from_bytes(response[6:8], "big") == LEGACY_LOGIN_REPLY_TYPE
+        and int.from_bytes(response[4:6], "big") == len(response)
         and frame_result(bytes(response)) != LEGACY_RESULT_OK
     )
 
@@ -771,7 +777,8 @@ def _request_device_info(
     response = bytearray(0)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(8)
+            deadline = time.monotonic() + DEVICE_INFO_TIMEOUT
+            sock.settimeout(DEVICE_INFO_TIMEOUT)
             device_address = (device_ip, device_port)
             sock.connect(device_address)
             _LOGGER.debug(
@@ -783,18 +790,23 @@ def _request_device_info(
             sock.sendall(request)
             response = bytearray()
             while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                sock.settimeout(remaining)
                 chunk = sock.recv(512)
                 if not chunk:
                     break
                 response.extend(chunk)
-                if (
-                    len(response) < DISCOVERY_LENGTH_HEADER
-                    or response[: len(LEGACY_MAGIC)] != LEGACY_MAGIC
+                if len(response) >= len(LEGACY_MAGIC) and (
+                    response[: len(LEGACY_MAGIC)] != LEGACY_MAGIC
                 ):
                     break
-                # Legacy login frames use big-endian lengths and version 0x15;
-                # the ordinary device-info envelope uses little-endian.
-                if response[2] == LEGACY_VERSION:
+                if len(response) < DISCOVERY_LENGTH_HEADER:
+                    continue
+                # The SK-101 discovery rejection is a legacy 0x8004 reply with
+                # a big-endian length; normal V1 info uses the 5a5a envelope.
+                if int.from_bytes(response[6:8], "big") == LEGACY_LOGIN_REPLY_TYPE:
                     declared_length = int.from_bytes(response[4:6], "big")
                 else:
                     declared_length = int.from_bytes(response[4:6], "little")

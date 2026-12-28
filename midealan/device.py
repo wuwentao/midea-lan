@@ -570,6 +570,16 @@ class MideaDevice:
                 break
         return result, msg
 
+    def _require_current_stream(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        """Reject setup work after another connection replaced its stream."""
+        with self._stream_state_lock:
+            if self._reader is not reader or self._writer is not writer:
+                raise SocketException("connection changed during setup")
+
     async def connect(self, check_protocol: bool = False) -> bool:
         """Connect to device."""
         connected = False
@@ -607,6 +617,7 @@ class MideaDevice:
                 await self.authenticate()
             elif self._device_protocol_version == ProtocolVersion.V1:
                 await self.authenticate_legacy()
+            self._require_current_stream(reader, writer)
             # 1. midea_ac_lan add device verify token with connect and auth
             # 2. init connection, check_protocol
             if check_protocol:
@@ -614,13 +625,8 @@ class MideaDevice:
             # Authentication and protocol probing may overlap an off-thread
             # close. Report success only if this exact stream is still the
             # active connection at the success linearization point.
-            with self._stream_state_lock:
-                connected = self._reader is reader and self._writer is writer
-            if not connected:
-                _LOGGER.debug(
-                    "[%s] Connection closed during setup",
-                    self._device_id,
-                )
+            self._require_current_stream(reader, writer)
+            connected = True
         except TimeoutError:
             _LOGGER.debug("[%s] Connection timed out", self._device_id)
         except OSError:  # refresh_status exception
@@ -647,7 +653,18 @@ class MideaDevice:
             # Any failure path leaves connected False; release the stream once
             # here instead of repeating close_socket() in every handler.
             if not connected:
-                self.close_socket()
+                with self._stream_state_lock:
+                    owns_stream = (
+                        stream_writer is not None and self._writer is stream_writer
+                    )
+                    no_active_stream = self._writer is None
+                if owns_stream:
+                    self.close_socket()
+                elif stream_writer is not None:
+                    with contextlib.suppress(OSError):
+                        stream_writer.close()
+                elif no_active_stream:
+                    self.close_socket()
         # enable/disable device in init connection
         if check_protocol:
             self.set_available(connected)
@@ -720,27 +737,30 @@ class MideaDevice:
         Keep the plain V1 transport if there is no serial number or the module
         rejects the login. Raise AuthException for all other failures.
         """
-        writer, reader = self._writer, self._reader
-        if writer is None or reader is None:
-            raise SocketException
-        # A reconnect must never retain the session from the previous stream,
-        # including when the new module explicitly rejects legacy login.
         with self._stream_state_lock:
+            writer, reader = self._writer, self._reader
+            if writer is None or reader is None:
+                raise SocketException
             self._legacy_session = None
             self._query_timeout = (
                 CLOUD_QUERY_TIMEOUT if self._cloud_only else QUERY_TIMEOUT
             )
-            self._legacy_login_pending = False
+            self._legacy_login_pending = True
         if self._serial_number is None:
             _LOGGER.warning(
                 "[%s] No serial number for the V1 login, use the plain V1 transport",
                 self._device_id,
             )
             with self._stream_state_lock:
+                if self._writer is not writer or self._reader is not reader:
+                    raise SocketException("V1 login belongs to a stale stream")
                 self._legacy_login_pending = False
             return
         login = build_login(self._serial_number)
-        writer.write(login)
+        with self._stream_state_lock:
+            if self._writer is not writer or self._reader is not reader:
+                raise SocketException("V1 login belongs to a stale stream")
+            writer.write(login)
         session = await self._read_legacy_session(reader, login)
         if session is None:
             with self._stream_state_lock:
@@ -752,7 +772,7 @@ class MideaDevice:
                 raise SocketException("V1 login belongs to a stale stream")
             self._legacy_session = session
             self._legacy_login_pending = False
-        self._query_timeout = LEGACY_QUERY_TIMEOUT
+            self._query_timeout = LEGACY_QUERY_TIMEOUT
         _LOGGER.debug("[%s] V1 login success", self._device_id)
 
     async def _read_legacy_session(
@@ -1009,6 +1029,20 @@ class MideaDevice:
         stability across the send helpers.
         """
         _ = query
+        if self._device_protocol_version == ProtocolVersion.V1:
+            with self._stream_state_lock:
+                login_pending = self._legacy_login_pending
+                session = self._legacy_session
+                writer = self._writer
+                loop = self._stream_loop
+            if login_pending:
+                raise SocketException("V1 login is still pending")
+            if session is not None:
+                raise SocketException("V1 transport mode changed")
+            if writer is None or loop is None:
+                raise SocketException("V1 stream is not connected")
+            self._send_v1_snapshot(data, writer, loop, None, on_sent)
+            return
         writer, loop = self._require_stream_connection(data)
         if _running_loop() is not loop:
             # Off the stream's owning loop (executor thread): asyncio transports
@@ -1035,22 +1069,63 @@ class MideaDevice:
         # Read the session with its writer, so that a scheduled send after a
         # reconnect is dropped and cannot use the old session.
         with self._stream_state_lock:
+            login_pending = self._legacy_login_pending
             session = self._legacy_session
             writer = self._writer
             loop = self._stream_loop
+        if login_pending:
+            raise SocketException("V1 login is still pending")
         if session is None or writer is None or loop is None:
             raise SocketException("the V1 session is closed")
+        self._send_v1_snapshot(data, writer, loop, session, on_sent)
+
+    def _send_v1_snapshot(
+        self,
+        data: bytes,
+        writer: asyncio.StreamWriter,
+        loop: asyncio.AbstractEventLoop,
+        session: LegacySession | None,
+        on_sent: Callable[[], None] | None,
+    ) -> None:
+        """Write one V1 frame only while its captured transport is current."""
         if _running_loop() is not loop:
             loop.call_soon_threadsafe(
-                self._run_scheduled_send,
+                self._run_scheduled_v1_send,
                 writer,
-                lambda: build_data(session, data),
+                loop,
+                session,
+                data,
                 on_sent,
             )
             return
-        writer.write(build_data(session, data))
-        if on_sent is not None:
-            on_sent()
+        self._run_scheduled_v1_send(writer, loop, session, data, on_sent)
+
+    def _run_scheduled_v1_send(
+        self,
+        expected_writer: asyncio.StreamWriter,
+        expected_loop: asyncio.AbstractEventLoop,
+        expected_session: LegacySession | None,
+        data: bytes,
+        on_sent: Callable[[], None] | None,
+    ) -> None:
+        """Revalidate the captured V1 mode and stream before writing."""
+        with self._stream_state_lock:
+            if (
+                self._writer is not expected_writer
+                or self._stream_loop is not expected_loop
+                or self._legacy_login_pending
+                or self._legacy_session is not expected_session
+            ):
+                _LOGGER.debug("[%s] Dropping stale V1 send", self._device_id)
+                return
+            frame = (
+                build_data(expected_session, data)
+                if expected_session is not None
+                else data
+            )
+        # Reuse the normal scheduled-send failure handling. In particular,
+        # invoke on_sent outside the non-reentrant stream-state lock.
+        self._run_scheduled_send(expected_writer, lambda: frame, on_sent)
 
     def send_message_v3(
         self,
@@ -1132,15 +1207,16 @@ class MideaDevice:
                 on_sent()
         except (MideaLanError, OSError, RuntimeError, ValueError):
             # A fire-and-forget executor send cannot return an exception to its
-            # caller. The callback is synchronous on the stream loop, so the
-            # captured writer is still current here; tear it down and let the
-            # supervisor reconnect.
+            # caller. Tear down only the captured connection and let the
+            # supervisor reconnect; a concurrent replacement must stay open.
             _LOGGER.debug(
                 "[%s] Scheduled send failed",
                 self._device_id,
                 exc_info=True,
             )
-            self.close_socket()
+            if not self._close_socket(expected_writer=expected_writer):
+                with contextlib.suppress(OSError):
+                    expected_writer.close()
 
     def build_send(
         self,
@@ -1240,12 +1316,20 @@ class MideaDevice:
             else:
                 self.send_message_tls(bytes(data), query=query, on_sent=on_sent)
             return
-        with self._stream_state_lock:
-            login_pending = self._legacy_login_pending
-        if login_pending:
-            raise SocketException("V1 login is still pending")
-        if self._legacy_session is not None:
-            self.send_message_legacy(bytes(data), on_sent=on_sent)
+        if self._device_protocol_version == ProtocolVersion.V1:
+            with self._stream_state_lock:
+                login_pending = self._legacy_login_pending
+                session = self._legacy_session
+            if login_pending:
+                raise SocketException("V1 login is still pending")
+            if session is not None:
+                self.send_message_legacy(bytes(data), on_sent=on_sent)
+                return
+            msg = PacketBuilder(self._device_id, data).finalize()
+            if on_sent is None:
+                self.send_message(msg, query=query)
+            else:
+                self.send_message(msg, query=query, on_sent=on_sent)
             return
         msg = PacketBuilder(self._device_id, data).finalize()
         if on_sent is None:
@@ -2337,11 +2421,21 @@ class MideaDevice:
                 await task
 
     def close_socket(self) -> None:
-        """Close the stream and re-arm per-connection probe state."""
+        """Close the active stream and re-arm per-connection probe state."""
+        self._close_socket()
+
+    def _close_socket(
+        self,
+        *,
+        expected_writer: asyncio.StreamWriter | None = None,
+    ) -> bool:
+        """Close the expected stream and re-arm per-connection probe state."""
         # Detach the connection first. A synchronous setter may be running in
         # an executor while the loop tears down; it must fail before recording
         # new pending state or scheduling work on this obsolete connection.
         with self._stream_state_lock:
+            if expected_writer is not None and self._writer is not expected_writer:
+                return False
             writer = self._writer
             self._reader = None
             self._writer = None
@@ -2377,6 +2471,7 @@ class MideaDevice:
             # keeps an explicit close() (which clears it first) silent.
             if self._is_run and self._available:
                 self.set_available(False)
+        return True
 
     def set_ip_address(self, ip_address: str) -> None:
         """Set IP address."""

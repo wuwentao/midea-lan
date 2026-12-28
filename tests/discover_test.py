@@ -2,7 +2,7 @@
 
 import logging
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
@@ -805,6 +805,15 @@ def _device_info_reply(result: int) -> bytes:
     return bytes(40) + result.to_bytes(4, "big") + bytes(16)
 
 
+def _legacy_device_info_reply(result: int) -> bytes:
+    reply = bytearray(60)
+    reply[:4] = b"\x5a\x5a\x01\x01"
+    reply[4:6] = (60).to_bytes(2, "big")
+    reply[6:8] = b"\x80\x04"
+    reply[40:44] = result.to_bytes(4, "big")
+    return bytes(reply)
+
+
 class TestGetDeviceInfo:
     """get_device_info test case."""
 
@@ -832,7 +841,8 @@ class TestGetDeviceInfo:
 
     def test_get_device_info_sk101(self) -> None:
         """If the module rejects DEVICE_INFO_MSG, the serial number login follows."""
-        rejected, accepted = _device_info_reply(11), _device_info_reply(0)
+        rejected = _legacy_device_info_reply(11)
+        accepted = _legacy_device_info_reply(0)
         response, sock = self._get_device_info("SN", [rejected, accepted])
         assert response == bytearray(accepted)
         first, second = (call.args[0] for call in sock.sendall.call_args_list)
@@ -843,24 +853,59 @@ class TestGetDeviceInfo:
 
     def test_get_device_info_reads_split_legacy_reply(self) -> None:
         """A split legacy rejection is assembled before the fallback decision."""
-        rejected = bytearray(56)
+        rejected = bytearray(60)
         rejected[:2] = b"\x5a\x5a"
-        rejected[2] = 0x15
-        rejected[4:6] = (56).to_bytes(2, "big")
+        rejected[2] = 0x01
+        rejected[4:6] = (60).to_bytes(2, "big")
         rejected[6:8] = b"\x80\x04"
         rejected[40:44] = (11).to_bytes(4, "big")
         accepted = bytearray(rejected)
         accepted[40:44] = bytes(4)
         response, sock = self._get_device_info(
             "SN",
-            [bytes(rejected[:20]), bytes(rejected[20:]), bytes(accepted)],
+            [bytes(rejected[:4]), bytes(rejected[4:]), bytes(accepted)],
         )
         assert response == accepted
         assert sock.sendall.call_count == 2
 
+    def test_get_device_info_reads_split_plain_v1_reply(self) -> None:
+        """A split normal V1 envelope uses its little-endian declared length."""
+        reply = bytearray(60)
+        reply[:4] = b"\x5a\x5a\x01\x11"
+        reply[4:6] = len(reply).to_bytes(2, "little")
+        response, sock = self._get_device_info(
+            "SN",
+            [bytes(reply[:8]), bytes(reply[8:])],
+        )
+        assert response == reply
+        sock.sendall.assert_called_once_with(bytes(DEVICE_INFO_MSG))
+
+    def test_get_device_info_does_not_retry_incomplete_rejection(self) -> None:
+        """A declared but incomplete rejection cannot trigger another login."""
+        reply = bytearray(_legacy_device_info_reply(11))[:44]
+        response, sock = self._get_device_info("SN", [bytes(reply), b""])
+        assert response == reply
+        sock.sendall.assert_called_once_with(bytes(DEVICE_INFO_MSG))
+
+    def test_get_device_info_uses_one_read_deadline(self) -> None:
+        """Repeated partial reads share one eight-second exchange deadline."""
+        reply = _legacy_device_info_reply(11)
+        sock = MagicMock()
+        sock.recv.side_effect = [reply[:20], reply[20:40]]
+        mock_socket = MagicMock()
+        mock_socket.__enter__.return_value = sock
+        with (
+            patch("midealan.discover.socket.socket", return_value=mock_socket),
+            patch("midealan.discover.time.monotonic", side_effect=[10, 11, 16, 19]),
+        ):
+            response = get_device_info(DEVICE_IP, DEVICE_PORT, "SN")
+        assert response == reply[:40]
+        assert sock.recv.call_count == 2
+        assert sock.settimeout.call_args_list[-2:] == [call(7), call(2)]
+
     @pytest.mark.parametrize(
         ("sn", "reply"),
-        [(None, _device_info_reply(11)), ("SN", b"\x12\x34")],
+        [(None, _legacy_device_info_reply(11)), ("SN", b"\x12\x34")],
         ids=["no serial number", "no result code"],
     )
     def test_get_device_info_no_fallback(self, sn: str | None, reply: bytes) -> None:

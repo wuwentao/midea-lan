@@ -1,5 +1,6 @@
 """Midea Lan cloud."""
 
+import asyncio
 import base64
 import json
 import logging
@@ -7,12 +8,14 @@ import re
 import time
 from asyncio import Lock
 from collections.abc import Mapping
+from contextlib import suppress
 from datetime import UTC, datetime
 from hashlib import sha256
 from http import HTTPStatus
 from pathlib import Path
-from secrets import token_hex
+from secrets import SystemRandom, token_hex
 from typing import Any, cast
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import aiofiles
 from aiohttp import ClientConnectionError, ClientError, ClientSession, ClientTimeout
@@ -29,8 +32,23 @@ from .security import (
 from .tls import CertBundle, build_csr, generate_ec_keypair
 
 SN8_MIN_SERIAL_LENGTH = 17
+# IoLIFE SstKeyManager.deviceIdToUdpKeyId uses an eight-byte little-endian ID.
+# Keep the existing six-byte candidates first when collecting setup credentials.
 PRIMARY_UDP_ID_METHODS = (1, 2)
 UDP_ID_METHODS = (*PRIMARY_UDP_ID_METHODS, 0)
+
+# Login failures are commonly caused by a temporary cloud or account-side
+# rejection. Retrying immediately can trigger account security controls,
+# especially when several appliances share one account. Keep the retry schedule
+# bounded and add a small jitter so concurrent devices do not synchronize.
+CLOUD_LOGIN_BACKOFF_SECONDS = (30, 60, 120, 300, 900)
+CLOUD_LOGIN_BACKOFF_JITTER = 0.1
+_LOGIN_RANDOM = SystemRandom()
+_LOGIN_BACKOFF_STATE: dict[tuple[str, str, str], tuple[int, float]] = {}
+_LOGIN_LOCKS: WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    WeakValueDictionary[tuple[str, str, str], Lock],
+] = WeakKeyDictionary()
 
 
 def _normalize_model_number(value: object) -> int | str:
@@ -418,9 +436,22 @@ class MideaCloud:
         self._access_token: str | None = None
         self._uid: str | None = None
         self._login_id = ""
+        self._login_valid = False
+        self._session_generation = 0
+        self._last_api_code: int | None = None
 
     def _make_general_data(self) -> dict[Any, Any]:
         return {}
+
+    @property
+    def last_api_code(self) -> int | None:
+        """Return the business code from the most recent API response."""
+        return self._last_api_code
+
+    @property
+    def session_generation(self) -> int:
+        """Return the generation of the currently installed login session."""
+        return self._session_generation
 
     async def _api_request(
         self,
@@ -428,6 +459,7 @@ class MideaCloud:
         data: dict[str, Any],
         header: dict[str, Any] | None = None,
     ) -> dict | None:
+        self._last_api_code = None
         header = header or {}
         if not data.get("reqId"):
             data.update({"reqId": token_hex(16)})
@@ -451,7 +483,6 @@ class MideaCloud:
             header.update({"uid": self._uid})
         if self._access_token is not None:
             header.update({"accessToken": self._access_token})
-        response: dict = {"code": -1}
         for _ in range(3):
             try:
                 async with self._api_lock:
@@ -463,16 +494,6 @@ class MideaCloud:
                         timeout=ClientTimeout(10),
                     )
                     raw = await r.read()
-                    if endpoint in SENSITIVE_AUTH_ENDPOINTS:
-                        # Login replies contain identifiers and session credentials.
-                        _LOGGER.debug("Midea cloud authentication response received")
-                    else:
-                        _LOGGER.debug(
-                            "Midea cloud API url: %s, \n data: %s, \n response: %s",
-                            url,
-                            _redact_data(str(data)),
-                            _redact_data(str(raw)),
-                        )
                     response = json.loads(raw)
                     break
             except (TimeoutError, ClientConnectionError, json.JSONDecodeError) as e:
@@ -481,9 +502,47 @@ class MideaCloud:
                     url,
                     repr(e),
                 )
-        if int(response["code"]) == 0 and "data" in response:
-            return cast("dict", response["data"])
-        return None
+        else:
+            return None
+
+        if not isinstance(response, dict):
+            _LOGGER.warning(
+                "Invalid Midea cloud response for %s: expected a JSON object",
+                endpoint,
+            )
+            return None
+        raw_code = response.get("code")
+        code = None
+        if isinstance(raw_code, (int, str)) and not isinstance(raw_code, bool):
+            with suppress(ValueError):
+                code = int(raw_code)
+        if code is None:
+            _LOGGER.warning(
+                "Invalid Midea cloud response for %s: 'code' must be an integer",
+                endpoint,
+            )
+            return None
+        self._last_api_code = code
+
+        payload = response.get("data")
+        if code == 0 and not isinstance(payload, dict):
+            _LOGGER.warning(
+                "Invalid Midea cloud response for %s: 'data' must be an object",
+                endpoint,
+            )
+            return None
+
+        if endpoint in SENSITIVE_AUTH_ENDPOINTS:
+            # Login replies contain identifiers and session credentials.
+            _LOGGER.debug("Midea cloud authentication response received")
+        else:
+            _LOGGER.debug(
+                "Midea cloud API url: %s, \n data: %s, \n response: %s",
+                url,
+                _redact_data(str(data)),
+                _redact_data(str(raw)),
+            )
+        return payload if code == 0 else None
 
     async def _get_login_id(self) -> str | None:
         data = self._make_general_data()
@@ -498,6 +557,60 @@ class MideaCloud:
     async def login(self) -> bool:
         """Authenticate."""
         raise NotImplementedError
+
+    async def login_with_backoff(self) -> bool:
+        """Authenticate once, with account-safe backoff after failures.
+
+        A cloud sender may ask for authentication from several appliance
+        refresh tasks at once. Serialize those calls and suppress attempts
+        during the capped backoff window so one rejected account cannot cause a
+        tight login loop or a notification storm.
+        """
+        key = (type(self).__name__, self._account, self._password)
+        loop_locks = _LOGIN_LOCKS.setdefault(
+            asyncio.get_running_loop(),
+            WeakValueDictionary(),
+        )
+        lock = loop_locks.setdefault(key, Lock())
+        async with lock:
+            if self._login_valid:
+                return True
+            failures, retry_at = _LOGIN_BACKOFF_STATE.get(key, (0, 0.0))
+            remaining = retry_at - time.monotonic()
+            if remaining > 0:
+                _LOGGER.debug(
+                    "Cloud login backoff active for %.1f seconds",
+                    remaining,
+                )
+                return False
+            success = await self.login()
+            if success:
+                self._login_valid = True
+                self._session_generation += 1
+                _LOGIN_BACKOFF_STATE.pop(key, None)
+                return True
+            index = min(
+                failures,
+                len(CLOUD_LOGIN_BACKOFF_SECONDS) - 1,
+            )
+            delay = CLOUD_LOGIN_BACKOFF_SECONDS[index]
+            jitter = _LOGIN_RANDOM.uniform(0.0, delay * CLOUD_LOGIN_BACKOFF_JITTER)
+            retry_at = time.monotonic() + delay + jitter
+            _LOGIN_BACKOFF_STATE[key] = (
+                failures + 1,
+                retry_at,
+            )
+            return False
+
+    def invalidate_login(self, expected_generation: int | None = None) -> bool:
+        """Forget a session if it is still the one used by a failed request."""
+        if (
+            expected_generation is not None
+            and expected_generation != self._session_generation
+        ):
+            return False
+        self._login_valid = False
+        return True
 
     @staticmethod
     async def get_default_keys() -> dict[int, dict[str, Any]]:
@@ -704,22 +817,6 @@ class MideaCloud:
         ):
             return cast("dict", response[device_id])
         return None
-
-    async def get_account_device_info(
-        self,
-        device_id: int,
-    ) -> dict[str, Any] | None:
-        """Get an account-owned device, distinguishing lookup failure.
-
-        Returns ``None`` only after a successful appliance-list request proves
-        the device is absent. A failed request raises ``CloudError`` so callers
-        do not misreport a transient cloud failure as missing account binding.
-        """
-        appliances = await self.list_appliances(home_id=None)
-        if appliances is None:
-            msg = "Unable to verify appliance ownership"
-            raise CloudError(msg)
-        return appliances.get(int(device_id))
 
     def set_access_token(self, access_token: str) -> None:
         """Use an externally obtained access token instead of logging in."""
@@ -1036,17 +1133,16 @@ class MeijuCloud(MideaCloud):
                 )
                 if keys := _parse_token_list(response, udp_id):
                     result[method] = keys
-            if result:
-                break
-        if not any(method in result for method in PRIMARY_UDP_ID_METHODS):
-            _LOGGER.debug(
-                "v2 getToken returned no primary keys for appliance_id %s, "
-                "falling back to the v1 endpoint",
-                appliance_id,
-            )
-            fallback = await super().get_cloud_keys(appliance_id)
-            return fallback | result
-        return result
+            # A method 0 match alone must not hide another home's primary IDs.
+            if any(method in result for method in PRIMARY_UDP_ID_METHODS):
+                return {m: result[m] for m in UDP_ID_METHODS if m in result}
+        _LOGGER.debug(
+            "v2 getToken returned no primary keys for appliance_id %s, "
+            "falling back to the v1 endpoint",
+            appliance_id,
+        )
+        fallback = await super().get_cloud_keys(appliance_id)
+        return fallback | result
 
     async def list_appliances(
         self,
@@ -1421,6 +1517,22 @@ class SmartHomeCloud(MideaCloud):
                 return True
         _LOGGER.warning("SmartHome Cloud login failed for device %s", self._device_id)
         return False
+
+    async def get_account_device_info(
+        self,
+        device_id: int,
+    ) -> dict[str, Any] | None:
+        """Get an account-owned device, distinguishing lookup failure.
+
+        Returns ``None`` only after a successful appliance-list request proves
+        the device is absent. A failed request raises ``CloudError`` so callers
+        do not misreport a transient cloud failure as missing account binding.
+        """
+        appliances = await self.list_appliances(home_id=None)
+        if appliances is None:
+            msg = "Unable to verify appliance ownership"
+            raise CloudError(msg)
+        return appliances.get(int(device_id))
 
     async def list_appliances(
         self,

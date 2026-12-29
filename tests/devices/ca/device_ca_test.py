@@ -42,6 +42,11 @@ DIAGNOSTIC_FLAGS = (
     (DeviceAttributes.flood_light, 7, 0x10),
     (DeviceAttributes.freezing_ice_machine_power, 8, 0x80),
 )
+READ_ONLY_DIAGNOSTIC_FLAGS = tuple(
+    flag
+    for flag in DIAGNOSTIC_FLAGS
+    if flag[0] not in (DeviceAttributes.freezing_mode, DeviceAttributes.holiday_mode)
+)
 
 
 def _build_message(message_type: MessageType, body: bytearray) -> bytes:
@@ -432,7 +437,10 @@ class TestMideaCADevice:
             assert self.device.attributes[attribute] == value
             assert attribute.value not in new_status
 
-    @pytest.mark.parametrize(("attribute", "offset", "mask"), DIAGNOSTIC_FLAGS)
+    @pytest.mark.parametrize(
+        ("attribute", "offset", "mask"),
+        READ_ONLY_DIAGNOSTIC_FLAGS,
+    )
     def test_diagnostic_flags_are_read_only(
         self,
         attribute: DeviceAttributes,
@@ -440,14 +448,16 @@ class TestMideaCADevice:
         mask: int,
     ) -> None:
         """Setting a diagnostic attribute leaves its parsed value unchanged."""
-        body = _general_body(25)
+        body = _general_body(31)
         body[offset] = mask
         self.device.process_message(_build_message(MessageType.query, body))
         previous = self.device.attributes[attribute]
 
-        self.device.set_attribute(attribute.value, False)
+        with patch.object(self.device, "build_send") as send:
+            self.device.set_attribute(attribute.value, False)
 
         assert self.device.attributes[attribute] == previous
+        send.assert_not_called()
 
     def test_process_message_notify00(self) -> None:
         """Test process message with a notify00 body."""
@@ -460,6 +470,63 @@ class TestMideaCADevice:
         assert self.device.attributes[DeviceAttributes.bar_door] is True
         assert self.device.attributes[DeviceAttributes.flex_zone_door] is True
         assert new_status[DeviceAttributes.refrigerator_door.value] is True
+
+    def test_310z999z_notify02_updates_refrigerator_and_freezer_doors(self) -> None:
+        """310Z999Z subtype 56 maps X02 door flags to binary sensor states."""
+        device = MideaCADevice(
+            name="Test Device",
+            device_id=1,
+            ip_address="192.168.1.1",
+            port=12345,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V1,
+            model="310Z999Z",
+            subtype=56,
+            customize="",
+        )
+        body = _general_body(25)
+        body[0] = 0x02
+
+        body[15] = 0x01
+        refrigerator_open = device.process_message(
+            _build_message(MessageType.notify1, body),
+        )
+        assert refrigerator_open[DeviceAttributes.refrigerator_door.value] is True
+        assert refrigerator_open[DeviceAttributes.freezer_door.value] is False
+
+        body[15] = 0x02
+        freezer_open = device.process_message(_build_message(MessageType.notify1, body))
+        assert freezer_open[DeviceAttributes.refrigerator_door.value] is False
+        assert freezer_open[DeviceAttributes.freezer_door.value] is True
+
+        body[15] = 0x00
+        both_closed = device.process_message(
+            _build_message(MessageType.notify1, body),
+        )
+        assert both_closed[DeviceAttributes.refrigerator_door.value] is False
+        assert both_closed[DeviceAttributes.freezer_door.value] is False
+
+        short_notification = device.process_message(
+            _build_message(MessageType.notify1, bytearray([0x02])),
+        )
+        assert DeviceAttributes.refrigerator_door.value not in short_notification
+        assert DeviceAttributes.freezer_door.value not in short_notification
+        assert device.attributes[DeviceAttributes.refrigerator_door] is False
+        assert device.attributes[DeviceAttributes.freezer_door] is False
+
+    def test_other_ca_models_do_not_map_x02_door_flags(self) -> None:
+        """Keep the X02 mapping limited to the physically verified model."""
+        body = _general_body(25)
+        body[0] = 0x02
+        body[15] = 0x03
+
+        status = self.device.process_message(
+            _build_message(MessageType.notify1, body),
+        )
+
+        assert DeviceAttributes.refrigerator_door.value not in status
+        assert DeviceAttributes.freezer_door.value not in status
 
     def test_process_message_exception(self) -> None:
         """Test process message with an exception body."""

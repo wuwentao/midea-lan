@@ -62,6 +62,93 @@ _TOSHIBA_ENCRYPTED_SN = (
 _TOSHIBA_EXPECTED_SN = "0008AC0000000000000000000000BEEF"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud_name", ["SmartHome", "美的美居", "TSmartLife"])
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (b"null", "expected a JSON object"),
+        (b"[]", "expected a JSON object"),
+        (b"{}", "'code' must be an integer"),
+        (b'{"code": null}', "'code' must be an integer"),
+        (b'{"code": true}', "'code' must be an integer"),
+        (b'{"code": 0.5}', "'code' must be an integer"),
+        (b'{"code": "private-response-value"}', "'code' must be an integer"),
+        (b'{"code": 0}', "'data' must be an object"),
+        (b'{"code": 0, "data": null}', "'data' must be an object"),
+        (
+            b'{"code": 0, "data": ["private-response-value"]}',
+            "'data' must be an object",
+        ),
+    ],
+)
+async def test_cloud_rejects_malformed_login_response(
+    cloud_name: str,
+    payload: bytes,
+    message: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Return no login ID for malformed replies without exposing their contents."""
+    response = Mock(read=AsyncMock(return_value=payload))
+    session = Mock(request=AsyncMock(return_value=response))
+    cloud = get_midea_cloud(
+        cloud_name,
+        session=session,
+        account="test-account",
+        password="test-password",
+    )
+    assert cloud is not None
+
+    with caplog.at_level(logging.DEBUG, logger="midealan.cloud"):
+        assert await cloud._get_login_id() is None
+
+    session.request.assert_awaited_once()
+    assert "/v1/user/login/id/get" in caplog.text
+    assert message in caplog.text
+    for private_value in ("test-account", "test-password", "private-response-value"):
+        assert private_value not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud_name", ["SmartHome", "美的美居", "TSmartLife"])
+@pytest.mark.parametrize(
+    ("code", "data", "expected"),
+    [
+        (0, {"loginId": "test-login-id"}, {"loginId": "test-login-id"}),
+        ("0", {"loginId": "test-login-id"}, {"loginId": "test-login-id"}),
+        (0, {}, {}),
+        (3004, {"loginId": "test-login-id"}, None),
+        ("3004", {"loginId": "test-login-id"}, None),
+    ],
+)
+async def test_cloud_accepts_valid_response_envelopes(
+    cloud_name: str,
+    code: int | str,
+    data: dict[str, str],
+    expected: dict[str, str] | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Handle valid success and error envelopes without a schema warning."""
+    payload = json.dumps({"code": code, "data": data})
+    response = Mock(read=AsyncMock(return_value=payload.encode()))
+    session = Mock(request=AsyncMock(return_value=response))
+    cloud = get_midea_cloud(
+        cloud_name,
+        session=session,
+        account="test-account",
+        password="test-password",
+    )
+    assert cloud is not None
+    with caplog.at_level(logging.WARNING, logger="midealan.cloud"):
+        assert (
+            await cloud._api_request(endpoint="/v1/user/login/id/get", data={})
+            == expected
+        )
+
+    session.request.assert_awaited_once()
+    assert not caplog.records
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
@@ -94,6 +181,52 @@ def _token_requests(session: Mock) -> list[tuple[str, dict]]:
             continue
         out.append((url, json.loads(call.kwargs["data"])))
     return out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cloud_name",
+    ["SmartHome", "Midea Air", "NetHome Plus", "Ariston Clima", "Toshiba Iolife"],
+)
+async def test_v1_get_cloud_keys_includes_method0(cloud_name: str) -> None:
+    """All v1 clouds accept a method 0 match after trying both primary IDs."""
+    cloud = get_midea_cloud(
+        cloud_name,
+        session=Mock(),
+        account="account",
+        password="password",
+    )
+    assert isinstance(cloud, (SmartHomeCloud, MideaAirCloud))
+    method0_udp_id = UDP_IDS[0]
+    with patch.object(
+        cloud,
+        "_api_request",
+        AsyncMock(
+            side_effect=[
+                None,
+                None,
+                {
+                    "tokenlist": [
+                        {
+                            "udpId": method0_udp_id,
+                            "token": "method0_token",
+                            "key": "method0_key",
+                        },
+                    ],
+                },
+            ],
+        ),
+    ) as api_request:
+        result = await cloud.get_cloud_keys(100)
+
+    assert result == {
+        0: {"token": "method0_token", "key": "method0_key"},
+    }
+    assert [call.kwargs["data"]["udpid"] for call in api_request.await_args_list] == [
+        UDP_IDS[1],
+        UDP_IDS[2],
+        UDP_IDS[0],
+    ]
 
 
 class CloudTest(IsolatedAsyncioTestCase):
@@ -191,44 +324,6 @@ class CloudTest(IsolatedAsyncioTestCase):
             TSmartLifeCloud,
         )
 
-    async def test_smarthome_get_cloud_keys_includes_method0(self) -> None:
-        """SmartHome requests and returns the legacy UDP-ID method 0."""
-        cloud = get_midea_cloud(
-            "SmartHome",
-            session=Mock(),
-            account="account",
-            password="password",
-        )
-        assert isinstance(cloud, SmartHomeCloud)
-        method0_udp_id = UDP_IDS[0]
-        with patch.object(
-            cloud,
-            "_api_request",
-            AsyncMock(
-                side_effect=[
-                    None,
-                    None,
-                    {
-                        "tokenlist": [
-                            {
-                                "udpId": method0_udp_id,
-                                "token": "method0_token",
-                                "key": "method0_key",
-                            },
-                        ],
-                    },
-                ],
-            ),
-        ) as api_request:
-            result = await cloud.get_cloud_keys(100)
-
-        assert result == {
-            0: {"token": "method0_token", "key": "method0_key"},
-        }
-        assert [
-            call.kwargs["data"]["udpid"] for call in api_request.await_args_list
-        ] == [UDP_IDS[1], UDP_IDS[2], UDP_IDS[0]]
-
     async def test_tsmartlife_get_cloud_keys_includes_method0(self) -> None:
         """TSmartLife requests and returns the legacy UDP-ID method 0."""
         cloud = get_midea_cloud(
@@ -244,7 +339,7 @@ class CloudTest(IsolatedAsyncioTestCase):
             "_api_request",
             AsyncMock(
                 side_effect=[
-                    None,
+                    ValueError("Malformed v2 response"),
                     None,
                     {
                         "tokenlist": [
@@ -279,6 +374,7 @@ class CloudTest(IsolatedAsyncioTestCase):
         ) as api_request:
             result = await cloud.get_cloud_keys(100)
 
+        assert list(result) == [1, 2, 0]
         assert result == {
             1: {"token": "method1_token", "key": "method1_key"},
             2: {"token": "method2_token", "key": "method2_key"},
@@ -434,6 +530,24 @@ class CloudTest(IsolatedAsyncioTestCase):
         with self.assertLogs("midealan.cloud", level="WARNING") as logs:
             assert await cloud._api_request(endpoint="/endpoint", data={}) is None
         assert len(logs.output) == 3
+        assert session.request.await_count == 3
+
+    async def test_midea_cloud_api_request_records_business_code(self) -> None:
+        """Retain the business result code when a nonzero response has no data."""
+        cloud = TransparentSendTest._cloud()
+        response = Mock()
+        response.read = AsyncMock(return_value=b'{"code": 1306, "msg": "async"}')
+        cloud._session.request = AsyncMock(return_value=response)
+        assert (
+            await cloud._api_request(endpoint=TRANSPARENT_SEND_ALIAS, data={}) is None
+        )
+        assert cloud.last_api_code == 1306
+
+        response.read = AsyncMock(return_value=b'{"code": 40002, "msg": "expired"}')
+        assert (
+            await cloud._api_request(endpoint=TRANSPARENT_SEND_ALIAS, data={}) is None
+        )
+        assert cloud.last_api_code == 40002
 
     async def test_get_preset_account_cloud(self) -> None:
         """Test get preset cloud account."""
@@ -463,6 +577,80 @@ class CloudTest(IsolatedAsyncioTestCase):
             await cloud.download_lua("path", 10, "0000AC000ABCD1234000")
         with pytest.raises(NotImplementedError):
             await cloud.download_plugin("path", 10, "0000AC000ABCD1234000")
+
+    async def test_cloud_login_backoff_suppresses_repeated_failures(self) -> None:
+        """A rejected login is not retried until its backoff has elapsed."""
+        cloud = get_midea_cloud(
+            "美的美居",
+            session=Mock(),
+            account="account",
+            password="password",
+        )
+        assert cloud is not None
+        login = AsyncMock(side_effect=[False, True])
+        with (
+            patch.object(cloud, "login", login),
+            patch("midealan.cloud._LOGIN_RANDOM.uniform", return_value=0.0),
+            patch("midealan.cloud.time.monotonic", side_effect=[0.0, 0.0, 1.0, 30.0]),
+        ):
+            assert not await cloud.login_with_backoff()
+            assert not await cloud.login_with_backoff()
+            assert await cloud.login_with_backoff()
+            assert await cloud.login_with_backoff()
+            cloud.invalidate_login()
+        assert login.await_count == 2
+
+    async def test_cloud_login_backoff_reset_is_shared(self) -> None:
+        """A successful shared-account login clears another client's retry window."""
+        first = get_midea_cloud(
+            "美的美居",
+            session=Mock(),
+            account="shared-account",
+            password="password",
+        )
+        second = get_midea_cloud(
+            "美的美居",
+            session=Mock(),
+            account="shared-account",
+            password="password",
+        )
+        assert first is not None
+        assert second is not None
+        first_login = AsyncMock(side_effect=[False, False, True])
+        second_login = AsyncMock(return_value=True)
+        with (
+            patch.object(first, "login", first_login),
+            patch.object(second, "login", second_login),
+            patch("midealan.cloud._LOGIN_RANDOM.uniform", return_value=0.0),
+            patch(
+                "midealan.cloud.time.monotonic",
+                side_effect=[0.0, 0.0, 30.0, 31.0, 31.0, 60.0, 61.0],
+            ),
+        ):
+            assert not await first.login_with_backoff()
+            assert await second.login_with_backoff()
+            assert not await first.login_with_backoff()
+            assert not await first.login_with_backoff()
+            assert await first.login_with_backoff()
+        assert first_login.await_count == 3
+        assert second_login.await_count == 1
+
+    async def test_invalidate_login_preserves_replacement_session(self) -> None:
+        """An old request must not invalidate a newer successful login."""
+        cloud = get_midea_cloud(
+            "美的美居",
+            session=Mock(),
+            account="account",
+            password="password",
+        )
+        assert cloud is not None
+        cloud._login_valid = True
+        cloud._session_generation = 2
+        assert cloud.session_generation == 2
+        assert not cloud.invalidate_login(expected_generation=1)
+        assert cloud._login_valid
+        assert cloud.invalidate_login(expected_generation=2)
+        assert not cloud._login_valid
 
     async def test_meijucloud_login_success(self) -> None:
         """Test MeijuCloud login."""
@@ -749,6 +937,44 @@ class CloudTest(IsolatedAsyncioTestCase):
             "/v1/iot/secure/getToken",
         ]
 
+    async def test_meijucloud_method0_does_not_hide_later_home(self) -> None:
+        """Keep an earlier method 0 last when another home supplies primary IDs."""
+        cloud = get_midea_cloud("美的美居", Mock(), "account", "password")
+        assert isinstance(cloud, MeijuCloud)
+
+        def token_response(method: int) -> dict:
+            return {
+                "tokenlist": [
+                    {"udpId": UDP_IDS[method], "token": f"token{method}", "key": "key"},
+                ],
+            }
+
+        with (
+            patch.object(cloud, "list_home", AsyncMock(return_value={1: "A", 2: "B"})),
+            patch.object(
+                cloud,
+                "_api_request",
+                AsyncMock(
+                    side_effect=[
+                        None,
+                        None,
+                        token_response(0),
+                        token_response(1),
+                        token_response(2),
+                        None,
+                    ],
+                ),
+            ) as request,
+        ):
+            result = await cloud.get_cloud_keys(100)
+
+        assert list(result) == [1, 2, 0]
+        assert result[0]["token"] == "token0"
+        assert [
+            (call.kwargs["data"]["homegroupId"], call.kwargs["data"]["udpid"])
+            for call in request.await_args_list
+        ] == [(home, UDP_IDS[method]) for home in ("1", "2") for method in (1, 2, 0)]
+
     async def test_meijucloud_get_keys_no_home(self) -> None:
         """Test MeijuCloud get_cloud_keys when the home list is unavailable."""
         session = Mock()
@@ -972,6 +1198,7 @@ class CloudTest(IsolatedAsyncioTestCase):
             account="account",
             password="password",
         )
+        assert isinstance(cloud, MeijuCloud)
         with (
             patch.object(
                 cloud,
@@ -1017,6 +1244,7 @@ class CloudTest(IsolatedAsyncioTestCase):
             account="account",
             password="password",
         )
+        assert isinstance(cloud, SmartHomeCloud)
         with patch.object(
             cloud,
             "list_appliances",

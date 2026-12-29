@@ -10,17 +10,33 @@ from collections.abc import Callable
 from importlib import util as importlib_util
 from ipaddress import IPv4Network
 from typing import Any, NamedTuple
+from xml.etree.ElementTree import ParseError
 
 import ifaddr
 from defusedxml import ElementTree
 
 from .const import DeviceType, ProtocolVersion
 from .exceptions import ElementMissing, MideaLanError
+from .legacy import (
+    LEGACY_MAGIC,
+    LEGACY_MIN_FRAME_LENGTH,
+    build_login,
+    frame_length,
+    frame_result,
+    is_login_reply_header,
+    parse_login_reply,
+)
 from .security import LocalSecurity
 
 _LOGGER = logging.getLogger(__name__)
 
 BYTES_2_PORT_LENGTH = 4
+DISCOVERY_LENGTH_HEADER = 8
+_DISCOVERY_LENGTH_SLICE = slice(4, 6)
+DEVICE_INFO_TIMEOUT = 8.0
+_V1_PROBE_TIMEOUT = 2.0
+# Only result 11 was observed when SK-101 rejected DEVICE_INFO_MSG.
+_SK101_DISCOVERY_REJECTION = 11
 BROADCAST_MSG = bytearray(
     [
         0x5A,
@@ -446,16 +462,18 @@ def _decode_ascii_or_hex(raw: bytes | bytearray) -> str:
 def _parse_discover_response(
     sock: socket.socket,
     found_devices: dict[int, dict[str, Any]],
+    deadline: float | None = None,
 ) -> tuple[int, dict[str, Any] | None]:
     security = LocalSecurity()
     data, addr = sock.recvfrom(DISCOVERY_RECV_BUFFER)
     ip = addr[0]
-    _LOGGER.debug("Received response from %s: %s", addr, data.hex())
+    _LOGGER.debug("Received discovery response from %s (%d bytes)", addr, len(data))
     if len(data) >= DISCOVERY_MIN_RESPONSE_LENGTH and (
         data[:2].hex() == "5a5a"
         or data[:2].hex() == "8370"
         or data[8:10].hex() == "5a5a"
     ):
+        # Binary discovery uses bare 5a5a for V2 and an 8370 wrapper for classic V3.
         if data[:2].hex() == "5a5a":
             protocol = ProtocolVersion.V2
         elif data[:2].hex() == "8370":
@@ -514,6 +532,7 @@ def _parse_discover_response(
             # not a decode failure: the real serial must come from the cloud.
             extended["sn_encrypted"] = True
     elif data[:6].hex() == "3c3f786d6c20":
+        # XML identifies V1, but does not distinguish plain and legacy control.
         protocol = ProtocolVersion.V1
         root = ElementTree.fromstring(
             data.decode(encoding="utf-8", errors="replace"),
@@ -527,8 +546,11 @@ def _parse_discover_response(
             m["apc_sn"],
             str(hex(int(m["apc_type"])))[2:],
         )
-        response = get_device_info(ip, int(port))
+        response = get_device_info(ip, int(port), sn, deadline=deadline)
         device_id = get_id_from_response(response)
+        # An unanswered ordinary V1 probe still supplies the serial via UDP.
+        if not device_id and is_login_reply_header(bytes(response)):
+            raise ElementMissing
         if len(sn) == SERIAL_TYPE1_LENGTH:
             model = sn[9:17]
         elif len(sn) == SERIAL_TYPE2_LENGTH:
@@ -663,7 +685,11 @@ def _discover_receive_loop(
             break
         for sock in readable:
             try:
-                device_id, device = _parse_discover_response(sock, found_devices)
+                device_id, device = _parse_discover_response(
+                    sock,
+                    found_devices,
+                    deadline,
+                )
                 if device is None:
                     continue
                 if len(discover_type) != 0 and device.get("type") not in discover_type:
@@ -672,15 +698,18 @@ def _discover_receive_loop(
                     # request -- not a support problem.
                     _LOGGER.debug(
                         "Skipping device (type 0x%02x) not in the requested "
-                        "discover_type filter: %s",
+                        "discover_type filter",
                         device.get("type", 0),
-                        device,
                     )
                     continue
                 found_devices[device_id] = device
                 support = device.get("support", SUPPORT_SUPPORTED)
                 if support == SUPPORT_SUPPORTED:
-                    _LOGGER.debug("Found a supported device: %s", device)
+                    _LOGGER.debug(
+                        "Found supported device (type 0x%02x, protocol %s)",
+                        device.get("type", 0),
+                        device.get("protocol"),
+                    )
                 else:
                     # Surface the device anyway, but make the reason explicit so
                     # a user whose device "isn't found" can see why midealan
@@ -694,7 +723,7 @@ def _discover_receive_loop(
                     )
             except OSError:
                 _LOGGER.exception("Socket error")
-            except (MideaLanError, ValueError, IndexError, KeyError):
+            except (MideaLanError, ValueError, IndexError, KeyError, ParseError):
                 # A single malformed or unknown reply must not abort the whole
                 # scan: skip just this packet so the remaining devices on the
                 # LAN are still discovered. Mirrors the official app, which
@@ -730,26 +759,130 @@ def bytes2port(value_bytes: bytes | bytearray | None) -> int:
     return i
 
 
-def get_device_info(device_ip: str, device_port: int) -> bytearray:
-    """Get device info."""
+def get_device_info(
+    device_ip: str,
+    device_port: int,
+    sn: str | None = None,
+    *,
+    deadline: float | None = None,
+) -> bytearray:
+    """Get device info.
+
+    Send DEVICE_INFO_MSG first. If the module reads it and rejects the login
+    in it, log in with the serial number, as an SK-101 module needs.
+    """
+    if deadline is None:
+        deadline = time.monotonic() + DEVICE_INFO_TIMEOUT
+    response = _request_device_info(
+        device_ip,
+        device_port,
+        bytes(DEVICE_INFO_MSG),
+        deadline,
+    )
+    # A missing or partial reply is not evidence of SK-101 support.
+    if sn and _module_rejected_login(response):
+        _LOGGER.debug(
+            "V1 device-info request rejected (result %d), retrying V1 legacy login",
+            frame_result(bytes(response)),
+        )
+        # Leave half the remaining scan time for other UDP responders.
+        now = time.monotonic()
+        retry_deadline = now + (deadline - now) / 2
+        login = build_login(sn)
+        response = _request_device_info(device_ip, device_port, login, retry_deadline)
+        # Propagate failed retries so the scan skips this SK-101 announcement.
+        parse_login_reply(bytes(response), login)
+        _LOGGER.debug("V1 legacy discovery login verified")
+    return response
+
+
+def probe_legacy_login(device_ip: str, device_port: int) -> bool:
+    """Check a V1 endpoint on a short-lived connection, without sending a serial."""
+    response = get_device_info(
+        device_ip,
+        device_port,
+        deadline=time.monotonic() + _V1_PROBE_TIMEOUT,
+    )
+    if _module_rejected_login(response):
+        return True
+    # A successful fixed login must echo the proof and include session fields.
+    if is_login_reply_header(bytes(response)):
+        try:
+            parse_login_reply(bytes(response), bytes(DEVICE_INFO_MSG))
+        except MideaLanError:
+            _LOGGER.debug("Unverified V1 login reply, keeping plain 5a5a framing")
+        else:
+            return True
+    _LOGGER.debug("Using plain V1 framing (device-info reply: %d bytes)", len(response))
+    return False
+
+
+def _module_rejected_login(response: bytearray) -> bool:
+    frame = bytes(response)
+    return (
+        len(frame) >= LEGACY_MIN_FRAME_LENGTH
+        and is_login_reply_header(frame)
+        and frame_length(frame) == len(frame)
+        and frame_result(frame) == _SK101_DISCOVERY_REJECTION
+    )
+
+
+def _remaining_timeout(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining
+
+
+def _request_device_info(
+    device_ip: str,
+    device_port: int,
+    request: bytes,
+    deadline: float,
+) -> bytearray:
     response = bytearray(0)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(8)
+            sock.settimeout(_remaining_timeout(deadline))
             device_address = (device_ip, device_port)
             sock.connect(device_address)
             _LOGGER.debug(
-                "Sending to %s:%s %s",
+                "Sending device info request to %s:%s",
                 device_ip,
                 device_port,
-                DEVICE_INFO_MSG.hex(),
             )
-            sock.sendall(DEVICE_INFO_MSG)
-            response = bytearray(sock.recv(512))
+            sock.settimeout(_remaining_timeout(deadline))
+            sock.sendall(request)
+            while True:
+                sock.settimeout(_remaining_timeout(deadline))
+                chunk = sock.recv(512)
+                if not chunk:
+                    break
+                response.extend(chunk)
+                if len(response) >= len(LEGACY_MAGIC) and (
+                    response[: len(LEGACY_MAGIC)] != LEGACY_MAGIC
+                ):
+                    break
+                if len(response) < DISCOVERY_LENGTH_HEADER:
+                    continue
+                # The SK-101 discovery rejection is a legacy 0x8004 reply with
+                # a big-endian length; normal V1 info uses the 5a5a envelope.
+                header = bytes(response[:DISCOVERY_LENGTH_HEADER])
+                if is_login_reply_header(header):
+                    declared_length = frame_length(header)
+                    # A second TCP frame does not belong to this login reply.
+                    if LEGACY_MIN_FRAME_LENGTH <= declared_length <= len(response):
+                        return response[:declared_length]
+                else:
+                    declared_length = int.from_bytes(
+                        header[_DISCOVERY_LENGTH_SLICE],
+                        "little",
+                    )
+                if declared_length <= len(response):
+                    break
     except TimeoutError:
         _LOGGER.warning(
-            "Connect the device %s:%s timed out for 8s."
-            "Don't care about a small amount of this. if many maybe not support.",
+            "Device info request to %s:%s timed out",
             device_ip,
             device_port,
         )

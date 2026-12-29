@@ -5,6 +5,8 @@ import contextlib
 import logging
 import re
 import threading
+import time
+from collections.abc import Iterator
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -25,6 +27,7 @@ from midealan.device import (
     NoSupportedProtocol,
 )
 from midealan.exceptions import MessageWrongFormat, SocketException
+from midealan.legacy import LEGACY_QUERY_TIMEOUT, LegacySession
 from midealan.message import (
     MessageQueryAppliance,
     MessageRequest,
@@ -42,6 +45,9 @@ from midealan.tls import (
     CertBundle,
     MSDatagram,
 )
+from tests.legacy_test import _LOGIN, _login_reply
+from tests.legacy_test import _SESSION as _LEGACY_SESSION
+from tests.legacy_test import _reply as _legacy_reply
 from tests.tls_test import _DEVICE_ID, _make_bundle, _SimulatedDevice
 
 # A valid 72-byte V3 (8370) type-0x1 handshake reply. Its 64 bytes at [8:72]
@@ -580,6 +586,16 @@ class TestMideaDevice:
             assert self.device._buffer == b""
 
     @pytest.mark.asyncio
+    async def test_failed_dial_does_not_close_replacement_stream(self) -> None:
+        """A dial failure cannot tear down a stream installed concurrently."""
+        replacement = self._stream_mocks()[1]
+        self.device._writer = replacement
+        with patch("asyncio.open_connection", AsyncMock(side_effect=TimeoutError)):
+            assert await self.device.connect() is False
+        assert self.device._writer is replacement
+        replacement.close.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_connect_v2_without_protocol_check(self) -> None:
         """Test successful V2 connect skips auth and protocol checks."""
         reader, writer = self._stream_mocks()
@@ -815,8 +831,19 @@ class TestMideaDevice:
         self.device._stream_loop = asyncio.get_running_loop()
         await self.device.authenticate()
         self.device.send_message(bytes([0x0] * 20))
+        on_sent = MagicMock()
+        self.device.send_message(bytes([0x0] * 20), on_sent=on_sent)
+        on_sent.assert_called_once_with()
         self.device._device_protocol_version = ProtocolVersion.V2
         self.device.send_message(bytes([0x0] * 20))
+
+    def test_send_message_v2_forwards_on_sent(self) -> None:
+        """V2 transport receives the send acknowledgement callback."""
+        on_sent = MagicMock()
+        with patch.object(self.device, "send_message_v2") as send_v2:
+            self.device._device_protocol_version = ProtocolVersion.V2
+            self.device.send_message(b"frame", on_sent=on_sent)
+        send_v2.assert_called_once_with(b"frame", query=False, on_sent=on_sent)
 
     def test_send_message_v2_socket_none(self) -> None:
         """Test send_message_v2 raises SocketException when the stream is gone."""
@@ -842,8 +869,10 @@ class TestMideaDevice:
         self.device._writer = writer
         self.device._stream_loop = asyncio.get_running_loop()
         payload = bytes([0x0] * 20)
-        self.device.send_message_v2(payload, query=True)
+        on_sent = MagicMock()
+        self.device.send_message_v2(payload, query=True, on_sent=on_sent)
         writer.write.assert_called_once_with(payload)
+        on_sent.assert_called_once_with()
 
     def test_send_message_v2_marshals_off_loop_write(self) -> None:
         """A write from off the device loop is handed to the owning loop.
@@ -887,14 +916,29 @@ class TestMideaDevice:
             side_effect=encode_on_loop,
         ) as encode:
             writer.write.side_effect = lambda data: events.append(("write", data))
-            self.device.send_message_v3(payload)
+            on_sent = MagicMock(side_effect=lambda: events.append(("sent", b"")))
+            self.device.send_message_v3(payload, on_sent=on_sent)
 
             encode.assert_not_called()
             writer.write.assert_not_called()
             callback, *args = loop.call_soon_threadsafe.call_args.args
             callback(*args)
 
-        assert events == [("encode", payload), ("write", encoded)]
+        assert events == [("encode", payload), ("write", encoded), ("sent", b"")]
+        on_sent.assert_called_once_with()
+
+    def test_send_message_routes_callback_to_v3(self) -> None:
+        """send_message forwards acknowledgements through the V3 route."""
+        self.device._device_protocol_version = ProtocolVersion.V3
+        on_sent = MagicMock()
+        with patch.object(self.device, "send_message_v3") as v3_mock:
+            self.device.send_message(b"frame", query=True, on_sent=on_sent)
+        v3_mock.assert_called_once_with(
+            b"frame",
+            msg_type=0x6,
+            query=True,
+            on_sent=on_sent,
+        )
 
     def test_send_message_v3_drops_stale_scheduled_send(self) -> None:
         """A queued command cannot encode or write after its writer is replaced."""
@@ -950,6 +994,22 @@ class TestMideaDevice:
         cmd.serialize.assert_called_once()
         send_mock.assert_called_once()
         assert send_mock.call_args.kwargs["query"] is True
+
+    def test_build_send_forwards_on_sent(self) -> None:
+        """build_send passes acknowledgements through to the transport."""
+        cmd = MagicMock()
+        cmd.serialize.return_value = bytes([0x01, 0x02])
+        on_sent = MagicMock()
+        with patch.object(self.device, "send_message") as send_mock:
+            self.device.build_send(cmd, on_sent=on_sent)
+        assert send_mock.call_args.kwargs["on_sent"] is on_sent
+
+    @pytest.mark.asyncio
+    async def test_async_set_attribute_uses_default_sync_setter(self) -> None:
+        """The base async setter delegates legacy devices to an executor."""
+        with patch.object(self.device, "set_attribute") as setter:
+            await self.device.async_set_attribute("power", True)
+        setter.assert_called_once_with("power", True)
 
     def test_set_cloud_send_factory(self) -> None:
         """set_cloud_send_factory stores the coroutine factory."""
@@ -1815,6 +1875,190 @@ class TestMideaDevice:
         assert any("[cloud] no reply to" in m for m in messages)
 
     @pytest.mark.asyncio
+    async def test_refresh_status_power_save_quiet_on_all_failed(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A power-save all-failed probe logs quietly and does not raise (#307).
+
+        The silence is a reachable standby, so refresh_status returns instead of
+        raising NoSupportedProtocol -- connect() then reports success and keeps the
+        socket, so the device stays available until it wakes.
+        """
+        # A live LAN session (socket present) is required to accept standby.
+        self.device._reader = MagicMock()
+        self.device._writer = MagicMock()
+        self.device._appliance_query = False
+        real_cmd = MagicMock()
+        with (
+            patch.object(self.device, "build_query", return_value=[real_cmd]),
+            patch.object(self.device, "build_send", return_value=None),
+            patch.object(
+                self.device,
+                "_probe_query_reply",
+                # Genuine standby: every real query timed out (repeated_timeout).
+                new=AsyncMock(return_value=(1, True)),
+            ),
+            patch.object(
+                self.device,
+                "_power_save_silence_expected",
+                return_value=True,
+            ),
+            caplog.at_level(logging.DEBUG, logger="midealan.device"),
+        ):
+            await self.device.refresh_status(True)  # must not raise
+        messages = [r.message for r in caplog.records]
+        assert not [m for m in messages if "please report bug" in m]
+        assert any("power-save/standby" in m for m in messages)
+
+    @pytest.mark.asyncio
+    async def test_power_save_invalid_reply_still_raises(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A power-save device given ERROR/invalid replies is a real fault (#307).
+
+        Only an all-timeout silence is an expected standby. A non-timeout failure
+        (repeated_timeout False) must still raise NoSupportedProtocol and warn, so a
+        genuinely broken protocol is not hidden behind the power-save hook.
+        """
+        self.device._appliance_query = False
+        real_cmd = MagicMock()
+        with (
+            patch.object(self.device, "build_query", return_value=[real_cmd]),
+            patch.object(self.device, "build_send", return_value=None),
+            patch.object(
+                self.device,
+                "_probe_query_reply",
+                # Invalid/ERROR reply, not a timeout: repeated_timeout is False.
+                new=AsyncMock(return_value=(1, False)),
+            ),
+            patch.object(
+                self.device,
+                "_power_save_silence_expected",
+                return_value=True,
+            ),
+            caplog.at_level(logging.DEBUG, logger="midealan.device"),
+            pytest.raises(NoSupportedProtocol),
+        ):
+            await self.device.refresh_status(True)
+        messages = [r.message for r in caplog.records]
+        assert any("please report bug" in m for m in messages)
+        assert not [m for m in messages if "power-save/standby" in m]
+
+    @pytest.mark.asyncio
+    async def test_power_save_cloud_only_all_timeout_still_raises(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A socketless (cloud) probe is excluded from the standby return (#307).
+
+        Cloud-only has no LAN socket, so a None cloud reply that times out like LAN
+        silence is not proof of reachability; even with the power-save hook on, the
+        standby return requires a live LAN session, so it keeps raising to the cloud
+        retry/freshness path and logs the cloud line.
+        """
+        self.device._cloud_only = True
+        self.device._appliance_query = False
+        real_cmd = MagicMock()
+        with (
+            patch.object(self.device, "build_query", return_value=[real_cmd]),
+            patch.object(self.device, "build_send", return_value=None),
+            patch.object(
+                self.device,
+                "_probe_query_reply",
+                # Realistic cloud silence: the None reply becomes a timeout.
+                new=AsyncMock(return_value=(1, True)),
+            ),
+            patch.object(
+                self.device,
+                "_power_save_silence_expected",
+                return_value=True,
+            ),
+            caplog.at_level(logging.DEBUG, logger="midealan.device"),
+            pytest.raises(NoSupportedProtocol),
+        ):
+            await self.device.refresh_status(True)
+        messages = [r.message for r in caplog.records]
+        assert any("[cloud] no reply to" in m for m in messages)
+        assert not [m for m in messages if "please report bug" in m]
+
+    @pytest.mark.asyncio
+    async def test_power_save_probe_timeout_keeps_queries_armed(self) -> None:
+        """A power-save probe timeout must not blacklist the query (#307).
+
+        A blacklisted query is SKIP'd on every later refresh, so a woken oven would
+        never be re-probed. Keeping _unsupported_protocol empty lets the periodic
+        refresh keep probing until the device answers.
+        """
+        primary = [type("PrimaryA", (), {})(), type("PrimaryB", (), {})()]
+        # A live LAN session (reader + writer) is required to accept standby.
+        self.device._reader = MagicMock()
+        self.device._writer = MagicMock()
+        self.device._appliance_query = False
+        with (
+            patch.object(self.device, "build_query", return_value=primary),
+            patch.object(self.device, "build_send", return_value=None),
+            patch.object(
+                self.device,
+                "_power_save_silence_expected",
+                return_value=True,
+            ),
+            patch.object(
+                self.device,
+                "_await_query_reply",
+                # QUERY_PROBE_RETRIES silent waits per query (two each).
+                side_effect=[TimeoutError()] * 4,
+            ),
+        ):
+            await self.device.refresh_status(True)  # must not raise
+        # Power-save keeps the silent queries armed instead of blacklisting them.
+        assert self.device._unsupported_protocol == []
+
+    @pytest.mark.asyncio
+    async def test_connect_power_save_stays_available_when_all_probes_silent(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A power-save oven with every probe silent still comes up available (#307).
+
+        TCP + auth are up, so connect() reports success and keeps the socket open
+        (heartbeats hold the serve loop); the device is marked available with no data
+        and recovers on the first reply after it wakes, instead of churning through
+        close + reconnect.
+        """
+        reader, writer = self._stream_mocks()
+        real_cmd = MagicMock()
+        self.device._appliance_query = False
+        with (
+            patch("asyncio.open_connection", AsyncMock(return_value=(reader, writer))),
+            patch.object(self.device, "authenticate", new_callable=AsyncMock),
+            patch.object(self.device, "build_query", return_value=[real_cmd]),
+            patch.object(self.device, "build_send", return_value=None),
+            patch.object(
+                self.device,
+                "_power_save_silence_expected",
+                return_value=True,
+            ),
+            patch.object(
+                self.device,
+                "_await_query_reply",
+                # QUERY_PROBE_RETRIES silent waits for the one status query.
+                side_effect=[TimeoutError()] * 2,
+            ),
+            caplog.at_level(logging.DEBUG, logger="midealan.device"),
+        ):
+            assert await self.device.connect(check_protocol=True) is True
+        # Available with the socket kept open, nothing blacklisted, no bug warning.
+        assert self.device.available is True
+        assert self.device._writer is writer
+        writer.close.assert_not_called()
+        assert self.device._unsupported_protocol == []
+        messages = [r.message for r in caplog.records]
+        assert not [m for m in messages if "No supported query protocol" in m]
+        assert any("power-save/standby" in m for m in messages)
+
+    @pytest.mark.asyncio
     async def test_appliance_query_success_does_not_mask_failed_status_queries(
         self,
     ) -> None:
@@ -2032,7 +2276,11 @@ class TestMideaDevice:
             patch.object(
                 self.device,
                 "parse_message",
-                side_effect=[MessageResult.SUCCESS, MessageResult.SUCCESS],
+                side_effect=[
+                    MessageResult.SUCCESS,
+                    MessageResult.SUCCESS,
+                    MessageResult.SUCCESS,
+                ],
             ),
         ):
             self.device._reader = reader
@@ -2070,7 +2318,10 @@ class TestMideaDevice:
             patch.object(
                 self.device,
                 "parse_message",
-                side_effect=[MessageResult.SUCCESS, MessageResult.SUCCESS],
+                side_effect=[
+                    MessageResult.SUCCESS,
+                    MessageResult.SUCCESS,
+                ],
             ),
         ):
             self.device._reader = reader
@@ -2147,6 +2398,7 @@ class TestMideaDevice:
                 bytearray([0x0]),
                 TimeoutError(),
                 bytearray([0x0]),
+                bytearray([0x0]),
             ],
         )
         self.device._appliance_query = False
@@ -2188,10 +2440,8 @@ class TestMideaDevice:
             # must not raise (real query answered)
             await self.device.refresh_status(True)
 
-        assert "_Additional" in self.device._unsupported_protocol
-        # The basic probe already answered in this pass, so a later timeout is
-        # treated as unsupported without another wait.
-        assert sum(isinstance(c, _Additional) for c in sent) == 1
+        assert self.device._unsupported_protocol == []
+        assert sum(isinstance(c, _Additional) for c in sent) == 2
 
     @pytest.mark.asyncio
     async def test_blacklisted_init_query_still_advances_stage_in_checked_pass(
@@ -2321,6 +2571,7 @@ class TestMideaDevice:
                 bytearray([0x0]),
                 bytearray([0x0]),
                 TimeoutError(),
+                bytearray([0x0]),
             ],
         )
         # Distinct classes on purpose: _unsupported_protocol keys off
@@ -2339,13 +2590,17 @@ class TestMideaDevice:
             patch.object(
                 self.device,
                 "parse_message",
-                side_effect=[MessageResult.SUCCESS, MessageResult.SUCCESS],
+                side_effect=[
+                    MessageResult.SUCCESS,
+                    MessageResult.SUCCESS,
+                    MessageResult.SUCCESS,
+                ],
             ),
         ):
             self.device._reader = reader
             self.device._writer = writer
             await self.device.refresh_status(True)  # must not raise
-            assert reader.read.call_count == 3
+            assert reader.read.call_count == 4
 
     @pytest.mark.asyncio
     async def test_all_queries_failing_among_several_raises(self) -> None:
@@ -2353,6 +2608,8 @@ class TestMideaDevice:
         reader, writer = self._stream_mocks(
             read_side_effect=[
                 bytearray([0x0]),
+                TimeoutError(),
+                TimeoutError(),
                 TimeoutError(),
                 TimeoutError(),
             ],
@@ -2372,10 +2629,9 @@ class TestMideaDevice:
             self.device._writer = writer
             with pytest.raises(NoSupportedProtocol):
                 await self.device.refresh_status(True)
-            # The appliance query answered, so both status timeouts are treated
-            # as unsupported without a second wait.
+            # Both status queries timed out twice before being classified.
             assert self.device._unsupported_protocol == ["QueryA", "QueryB"]
-            assert reader.read.call_count == 3
+            assert reader.read.call_count == 5
 
     @pytest.mark.asyncio
     async def test_refresh_status_probes_fallback_query_family(self) -> None:
@@ -2548,8 +2804,8 @@ class TestMideaDevice:
         ]
 
     @pytest.mark.asyncio
-    async def test_probe_success_disables_later_timeout_retries(self) -> None:
-        """Once this pass gets a reply, later timeouts are not retried."""
+    async def test_probe_success_does_not_disable_later_timeout_retries(self) -> None:
+        """A successful probe does not make a later timeout permanent."""
         init = type("InitQuery", (), {})()
         primary = [type("PrimaryA", (), {})(), type("PrimaryB", (), {})()]
         fallback = [type("FallbackA", (), {})()]
@@ -2572,6 +2828,7 @@ class TestMideaDevice:
                     TimeoutError(),
                     TimeoutError(),
                     None,
+                    None,
                 ],
             ),
         ):
@@ -2580,14 +2837,14 @@ class TestMideaDevice:
         assert [call.args[0] for call in build_send_mock.call_args_list] == [
             init,
             primary[0],
+            primary[0],
             primary[1],
-            fallback[0],
         ]
-        assert self.device._unsupported_protocol == ["PrimaryA", "PrimaryB"]
+        assert self.device._unsupported_protocol == ["PrimaryA"]
 
     @pytest.mark.asyncio
     async def test_probe_answered_state_resets_each_checked_pass(self) -> None:
-        """A later checked pass still retries before any reply is seen."""
+        """A later checked pass still retries before blacklisting a query."""
         first_cmd = type("FirstPassQuery", (), {})()
         second_cmd = type("SecondPassQuery", (), {})()
         self.device._writer = MagicMock()
@@ -2617,6 +2874,42 @@ class TestMideaDevice:
             second_cmd,
         ]
         assert self.device._unsupported_protocol == ["SecondPassQuery"]
+
+    @pytest.mark.asyncio
+    async def test_late_power_query_timeout_is_retried(self) -> None:
+        """A late PowerQuery timeout must not freeze periodic energy sensors.
+
+        The connect pass has already received an earlier status reply when the
+        device misses PowerQuery once. The retry must keep PowerQuery out of
+        ``_unsupported_protocol`` so subsequent refreshes can send it again.
+        """
+        first_cmd = type("StateQuery", (), {})()
+        power_cmd = type("PowerQuery", (), {})()
+        self.device._writer = MagicMock()
+        self.device._appliance_query = False
+        sent: list[object] = []
+
+        with (
+            patch.object(
+                self.device,
+                "build_query",
+                return_value=[first_cmd, power_cmd],
+            ),
+            patch.object(
+                self.device,
+                "build_send",
+                side_effect=lambda cmd, **_kwargs: sent.append(cmd),
+            ),
+            patch.object(
+                self.device,
+                "_await_query_reply",
+                side_effect=[None, TimeoutError(), None],
+            ),
+        ):
+            await self.device.refresh_status(True)
+
+        assert sent == [first_cmd, power_cmd, power_cmd]
+        assert self.device._unsupported_protocol == []
 
     @pytest.mark.asyncio
     async def test_refresh_status_fallback_is_probed_only_once(self) -> None:
@@ -2956,6 +3249,29 @@ class TestMideaDevice:
             self.device.send_command(MessageType.query, bytearray([0x1] * 10))
             self.device.send_command(MessageType.query, bytearray([0x1] * 10))
 
+    @pytest.mark.parametrize("protocol", list(ProtocolVersion))
+    def test_classic_framing_without_sk101(self, protocol: ProtocolVersion) -> None:
+        """Plain V1 uses V2 framing. V2 and V3 ignore stale V1 sessions."""
+        self.device._device_protocol_version = protocol
+        if protocol != ProtocolVersion.V1:
+            self.device._legacy_session = _LEGACY_SESSION
+        with (
+            patch.object(self.device, "send_message") as send,
+            patch.object(self.device, "_parse_legacy_message") as legacy,
+            patch.object(
+                self.device._security,
+                "decode_8370",
+                return_value=([], b""),
+            ) as v3,
+            patch.object(self.device, "fetch_v2_message", return_value=([], b"")) as v2,
+        ):
+            self.device.send_heartbeat()
+            assert self.device.parse_message(b"partial") == MessageResult.PADDING
+        send.assert_called_once()
+        legacy.assert_not_called()
+        assert v2.called == (protocol != ProtocolVersion.V3)
+        assert v3.called == (protocol == ProtocolVersion.V3)
+
     def test_send_heartbeat(self) -> None:
         """Test send heartbeat."""
         with patch.object(self.device, "send_message"):
@@ -3092,6 +3408,61 @@ class TestMideaDevice:
             await asyncio.sleep(0)
         assert self.device._refresh_task is None
         refresh_mock.assert_not_called()
+
+    def test_queue_refresh_marshals_from_an_executor_thread(self) -> None:
+        """An off-loop recovery refresh is handed to the owning loop."""
+        loop = MagicMock()
+        self.device._loop = loop
+        self.device._is_run = True
+
+        with patch.object(self.device, "_queue_refresh_on_loop") as queue_on_loop:
+            self.device.queue_refresh()
+
+        loop.call_soon_threadsafe.assert_called_once_with(queue_on_loop, loop)
+        queue_on_loop.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_queue_refresh_runs_after_real_executor_dispatch(self) -> None:
+        """A real worker thread safely creates the task on the owner loop."""
+        self.device._loop = asyncio.get_running_loop()
+        self.device._is_run = True
+        with patch.object(
+            self.device,
+            "refresh_status",
+            new_callable=AsyncMock,
+        ) as refresh_mock:
+            await asyncio.to_thread(self.device.queue_refresh)
+            await asyncio.sleep(0)
+            task = self.device._refresh_task
+            assert task is not None
+            await task
+        refresh_mock.assert_awaited_once_with()
+
+    def test_queue_refresh_ignores_closed_loop(self) -> None:
+        """Shutdown may close the owner loop before thread-safe dispatch."""
+        loop = MagicMock()
+        loop.call_soon_threadsafe.side_effect = RuntimeError("closed")
+        self.device._loop = loop
+        self.device._is_run = True
+
+        self.device.queue_refresh()
+
+        assert self.device._refresh_task is None
+
+    def test_queue_refresh_callback_ignores_replaced_loop(self) -> None:
+        """A callback queued for an old lifecycle cannot create a new task."""
+        old_loop = MagicMock()
+        new_loop = MagicMock()
+        self.device._loop = old_loop
+        self.device._is_run = True
+        self.device.queue_refresh()
+        callback, expected_loop = old_loop.call_soon_threadsafe.call_args.args
+        self.device._loop = new_loop
+
+        callback(expected_loop)
+
+        old_loop.create_task.assert_not_called()
+        new_loop.create_task.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_queue_refresh_skips_when_stopped(self) -> None:
@@ -3580,6 +3951,7 @@ class TestMideaDevice:
         sn8: str | None = None,
         manufacturer_code: str | None = None,
         cloud_name: str | None = None,
+        protocol_code: int | str | None = None,
     ) -> MideaDevice:
         return MideaDevice(
             name="Test Device",
@@ -3598,6 +3970,7 @@ class TestMideaDevice:
             sn8=sn8,
             manufacturer_code=manufacturer_code,
             cloud_name=cloud_name,
+            protocol_code=protocol_code,
         )
 
     def test_serial_number_normalization(self) -> None:
@@ -3642,6 +4015,13 @@ class TestMideaDevice:
         # Empty or None cloud names normalize to None.
         assert self._make_device(None, cloud_name="").cloud_name is None
         assert self._make_device(None, cloud_name=None).cloud_name is None
+
+    def test_protocol_code_normalization(self) -> None:
+        """Normalize discovered and persisted Lua revision identifiers."""
+        assert self._make_device(None, protocol_code=16).protocol_code == 16
+        assert self._make_device(None, protocol_code="21").protocol_code == 21
+        assert self._make_device(None, protocol_code="invalid").protocol_code is None
+        assert self._make_device(None, protocol_code=None).protocol_code is None
 
 
 class _FakeTLSStream:
@@ -3887,10 +4267,31 @@ class TestMideaDeviceTLS:
         writer = MagicMock()
         device._writer = writer
         device._stream_loop = asyncio.get_running_loop()
-        device.send_message_tls(b"\xaa\x1e\xac\x00")
+        on_sent = MagicMock()
+        device.send_message_tls(b"\xaa\x1e\xac\x00", on_sent=on_sent)
         writer.write.assert_called_once()
+        on_sent.assert_called_once_with()
         sent = writer.write.call_args.args[0]
         assert sent[0:2] == b"\x5a\x5a"
+
+    def test_send_message_tls_deferred_ack_runs_after_write(self) -> None:
+        """Off-loop TLS acknowledgement runs after the scheduled wire write."""
+        bundle = _make_bundle()
+        device = self._tls_device(bundle)
+        self._install_codec(device, bundle)
+        writer = MagicMock()
+        device._writer = writer
+        loop = MagicMock()
+        device._stream_loop = loop
+        events: list[str] = []
+        writer.write.side_effect = lambda _frame: events.append("write")
+        on_sent = MagicMock(side_effect=lambda: events.append("sent"))
+
+        device.send_message_tls(b"frame", on_sent=on_sent)
+        callback, *args = loop.call_soon_threadsafe.call_args.args
+        callback(*args)
+
+        assert events == ["write", "sent"]
 
     def test_send_message_tls_encodes_and_writes_on_device_loop(self) -> None:
         """An off-loop TLS send advances its session counters on the loop."""
@@ -3944,6 +4345,31 @@ class TestMideaDeviceTLS:
         with patch.object(device, "send_message_tls") as tls_mock:
             device.send_message(b"\xaa\x1e\xac\x00", query=True)
         tls_mock.assert_called_once_with(b"\xaa\x1e\xac\x00", query=True)
+        on_sent = MagicMock()
+        with patch.object(device, "send_message_tls") as tls_mock:
+            device.send_message(
+                b"\xaa\x1e\xac\x00",
+                query=True,
+                on_sent=on_sent,
+            )
+        tls_mock.assert_called_once_with(
+            b"\xaa\x1e\xac\x00",
+            query=True,
+            on_sent=on_sent,
+        )
+
+    def test_build_send_tls_forwards_on_sent(self) -> None:
+        """TLS build_send preserves the callback that acknowledges a wire write."""
+        device = self._tls_device(_make_bundle())
+        payload = b"\xaa\x1e\xe3\x00\x00\x00\x00\x00\x03\x03"
+        cmd = MagicMock()
+        cmd.serialize.return_value = payload
+        on_sent = MagicMock()
+
+        with patch.object(device, "send_message_tls") as tls_mock:
+            device.build_send(cmd, query=True, on_sent=on_sent)
+
+        tls_mock.assert_called_once_with(payload, query=True, on_sent=on_sent)
 
     @pytest.mark.asyncio
     async def test_build_send_tls_wraps_bare_frame(self) -> None:
@@ -4112,3 +4538,785 @@ class TestMideaDeviceTLS:
         self._install_codec(device, bundle)
         device.close_socket()
         assert device._tls_codec is None
+
+
+class TestMideaDeviceLegacy:
+    """SK-101 (V1) login, send, and receive."""
+
+    device: MideaDevice
+
+    @pytest.fixture(autouse=True)
+    def _setup_device(self) -> Iterator[None]:
+        """Midea V1 (SK-101) device setup."""
+        self.device = MideaDevice(
+            name="Legacy",
+            device_id=1,
+            device_type=DeviceType.AC,
+            ip_address="192.168.1.100",
+            port=20088,
+            token="",
+            key="",
+            device_protocol=ProtocolVersion.V1,
+            model="DLFF2BV0",
+            subtype=0,
+            attributes={},
+            serial_number="K00DLFF2BV01500000000000",
+        )
+        # The login reply repeats the proof, so the login must be known.
+        with patch("midealan.device.build_login", return_value=_LOGIN):
+            yield
+
+    def _install_login_streams(self, reply: bytes) -> tuple[MagicMock, MagicMock]:
+        reader = MagicMock()
+        reader.readexactly = AsyncMock(side_effect=[reply[:40], reply[40:]])
+        writer = MagicMock()
+        self.device._reader = reader
+        self.device._writer = writer
+        return reader, writer
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy(self) -> None:
+        """A valid login installs the stream-specific session and timeout."""
+        _, writer = self._install_login_streams(_login_reply())
+        await self.device.authenticate_legacy()
+        assert self.device._legacy_session == _LEGACY_SESSION
+        # The module needs 9.6 s to report that the appliance did not answer.
+        assert self.device._query_timeout == LEGACY_QUERY_TIMEOUT
+        writer.write.assert_called_once_with(_LOGIN)
+        self.device.close_socket()
+        assert self.device._legacy_session is None
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_no_serial_rejects_stale_stream(self) -> None:
+        """The no-login fallback cannot publish mode on a replacement stream."""
+        self.device._serial_number = None
+        self._install_login_streams(b"")
+        replacement = MagicMock()
+
+        def replace_stream(*_args: object) -> None:
+            self.device._writer = replacement
+
+        with (
+            patch("midealan.device._LOGGER.debug", side_effect=replace_stream),
+            pytest.raises(SocketException, match="stale stream"),
+        ):
+            await self.device.authenticate_legacy()
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_rejects_stale_stream_before_write(self) -> None:
+        """A reconnect between login construction and write drops the old login."""
+        _, writer = self._install_login_streams(b"")
+        replacement = MagicMock()
+
+        def replace_stream(_serial: str) -> bytes:
+            self.device._writer = replacement
+            return _LOGIN
+
+        with (
+            patch("midealan.device.build_login", side_effect=replace_stream),
+            pytest.raises(SocketException, match="stale stream"),
+        ):
+            await self.device.authenticate_legacy()
+        writer.write.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_rejection_keeps_reconnect_pending(self) -> None:
+        """An old rejected login cannot select plain mode for a reconnect."""
+        self._install_login_streams(b"")
+        replacement = MagicMock()
+
+        async def replace_stream(*_args: object) -> None:
+            self.device._writer = replacement
+            self.device._legacy_login_pending = True
+
+        with patch.object(
+            self.device,
+            "_read_legacy_session",
+            side_effect=replace_stream,
+        ):
+            await self.device.authenticate_legacy()
+        assert self.device._writer is replacement
+        assert self.device._legacy_login_pending is True
+
+    @pytest.mark.asyncio
+    async def test_v1_send_is_rejected_while_login_waits_for_reply(self) -> None:
+        """A command during the actual login await cannot use plain framing."""
+        reader = MagicMock()
+        writer = MagicMock()
+        started = asyncio.Event()
+        never = asyncio.Event()
+
+        async def wait_for_reply(size: int) -> bytes:
+            started.set()
+            await never.wait()
+            return bytes(size)
+
+        reader.readexactly = AsyncMock(side_effect=wait_for_reply)
+        self.device._reader = reader
+        self.device._writer = writer
+        self.device._stream_loop = asyncio.get_running_loop()
+        task = asyncio.create_task(self.device.authenticate_legacy())
+        await started.wait()
+        with pytest.raises(SocketException, match="login is still pending"):
+            self.device.build_send(MessageQueryAppliance(DeviceType.AC))
+        writer.write.assert_called_once()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    def test_v1_queued_send_drops_after_reconnect(self) -> None:
+        """A snapshot-selected plain send cannot target a replacement stream."""
+        writer_a = MagicMock()
+        writer_b = MagicMock()
+        loop = MagicMock()
+        self.device._writer = writer_a
+        self.device._stream_loop = loop
+        with patch("midealan.device._running_loop", return_value=None):
+            self.device._send_v1_snapshot(b"payload", writer_a, loop, None, None)
+        callback, *args = loop.call_soon_threadsafe.call_args.args
+        self.device._writer = writer_b
+        self.device._legacy_login_pending = True
+        callback(*args)
+        writer_a.write.assert_not_called()
+        writer_b.write.assert_not_called()
+
+    @pytest.mark.parametrize("signed", [False, True], ids=["plain", "signed"])
+    def test_v1_build_send_binds_initial_transport_snapshot(
+        self,
+        signed: bool,
+    ) -> None:
+        """A reconnect between selection and helper dispatch rejects the send."""
+        writer_a, writer_b = MagicMock(), MagicMock()
+        loop_a, loop_b = MagicMock(), MagicMock()
+        session_a = _LEGACY_SESSION if signed else None
+        session_b = (
+            LegacySession(
+                session_id=_LEGACY_SESSION.session_id,
+                key=_LEGACY_SESSION.key,
+            )
+            if signed
+            else None
+        )
+        self.device._writer = writer_a
+        self.device._stream_loop = loop_a
+        self.device._legacy_session = session_a
+        helper_name = "send_message_legacy" if signed else "send_message_v2"
+        original_helper = getattr(self.device, helper_name)
+
+        def reconnect_before_helper(*args: object, **kwargs: object) -> None:
+            self.device._writer = writer_b
+            self.device._stream_loop = loop_b
+            self.device._legacy_session = session_b
+            original_helper(*args, **kwargs)
+
+        with (
+            patch.object(
+                self.device,
+                helper_name,
+                side_effect=reconnect_before_helper,
+            ),
+            pytest.raises(SocketException, match="transport changed before send"),
+        ):
+            self.device.build_send(MessageQueryAppliance(DeviceType.AC))
+
+        writer_a.write.assert_not_called()
+        writer_b.write.assert_not_called()
+
+    def test_v1_send_callback_runs_outside_stream_lock(self) -> None:
+        """A V1 send callback may safely re-enter stream-state operations."""
+        writer = MagicMock()
+        loop = MagicMock()
+        self.device._writer = writer
+        self.device._stream_loop = loop
+
+        def on_sent() -> None:
+            acquired = self.device._stream_state_lock.acquire(blocking=False)
+            assert acquired
+            self.device._stream_state_lock.release()
+
+        self.device._run_scheduled_v1_send(writer, loop, None, b"frame", on_sent)
+        writer.write.assert_called_once_with(b"frame")
+
+    def test_v1_send_failure_does_not_close_replacement_stream(self) -> None:
+        """A failed stale write closes its writer without closing a reconnect."""
+        writer_a = MagicMock()
+        writer_b = MagicMock()
+        loop = MagicMock()
+        self.device._writer = writer_a
+        self.device._stream_loop = loop
+
+        def replace_then_fail(_frame: bytes) -> None:
+            self.device._writer = writer_b
+            raise OSError
+
+        writer_a.write.side_effect = replace_then_fail
+        self.device._run_scheduled_v1_send(writer_a, loop, None, b"frame", None)
+
+        assert self.device._writer is writer_b
+        writer_a.close.assert_called_once_with()
+        writer_b.close.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_v1_inline_write_failure_propagates(self) -> None:
+        """An on-loop V1 write failure remains visible to its caller."""
+        writer = MagicMock()
+        writer.write.side_effect = RuntimeError("transport closed")
+        self.device._writer = writer
+        self.device._stream_loop = asyncio.get_running_loop()
+
+        with pytest.raises(RuntimeError, match="transport closed"):
+            self.device.build_send(MessageQueryAppliance(DeviceType.AC))
+
+        assert self.device._writer is writer
+        writer.close.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_v1_inline_send_drops_replaced_stream(self) -> None:
+        """An inline send revalidates its snapshot immediately before writing."""
+        writer_a, writer_b = MagicMock(), MagicMock()
+        loop = asyncio.get_running_loop()
+        self.device._writer = writer_a
+        self.device._stream_loop = loop
+        build_frame = self.device._build_current_v1_frame
+
+        def replace_before_build(
+            expected_writer: asyncio.StreamWriter,
+            expected_loop: asyncio.AbstractEventLoop,
+            expected_session: LegacySession | None,
+            data: bytes,
+        ) -> bytes | None:
+            self.device._writer = writer_b
+            return build_frame(
+                expected_writer,
+                expected_loop,
+                expected_session,
+                data,
+            )
+
+        with patch.object(
+            self.device,
+            "_build_current_v1_frame",
+            side_effect=replace_before_build,
+        ):
+            self.device.send_message_v2(b"frame")
+
+        writer_a.write.assert_not_called()
+        writer_b.write.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_fallback(self) -> None:
+        """A whole login reply that rejects the login keeps the plain V1 transport."""
+        _, writer = self._install_login_streams(_login_reply(11))
+        await self.device.authenticate_legacy()
+        assert self.device._legacy_session is None
+        self.device._stream_loop = asyncio.get_running_loop()
+        self.device.build_send(MessageQueryAppliance(DeviceType.AC))
+        # The plain V1 frame: little-endian 5a5a0111 envelope.
+        assert writer.write.call_args.args[0][:4] == b"\x5a\x5a\x01\x11"
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_rejects_malformed_rejection(self) -> None:
+        """A malformed rejection cannot fall back on the partially read stream."""
+        reply = bytearray(_login_reply(11))
+        reply[:2] = b"\xaa\xaa"
+        self._install_login_streams(bytes(reply))
+        with pytest.raises(AuthException):
+            await self.device.authenticate_legacy()
+        assert self.device._legacy_session is None
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_rejects_incomplete_success(self) -> None:
+        """A successful result without session fields cannot fall back to plain V1."""
+        self._install_login_streams(_legacy_reply(0x8004, 0, signature=_LOGIN[-16:]))
+        with pytest.raises(AuthException):
+            await self.device.authenticate_legacy()
+        assert self.device._legacy_session is None
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_resets_query_timeout_on_fallback(self) -> None:
+        """Plain fallback restores the normal V1 query timeout."""
+        self.device._query_timeout = LEGACY_QUERY_TIMEOUT
+        self._install_login_streams(_login_reply(11))
+        await self.device.authenticate_legacy()
+        assert self.device._query_timeout == QUERY_TIMEOUT
+
+    def test_build_send_rejects_legacy_login_pending(self) -> None:
+        """V1 commands cannot use plain framing while legacy login is pending."""
+        self.device._legacy_login_pending = True
+        with pytest.raises(SocketException, match="login is still pending"):
+            self.device.build_send(MessageQueryAppliance(DeviceType.AC))
+
+    def test_v1_send_helpers_revalidate_transport_mode(self) -> None:
+        """Direct V1 helpers reject a pending login or changed session mode."""
+        self.device._writer = MagicMock()
+        self.device._stream_loop = MagicMock()
+        self.device._legacy_login_pending = True
+        with pytest.raises(SocketException, match="login is still pending"):
+            self.device.send_message_v2(b"frame")
+        with pytest.raises(SocketException, match="login is still pending"):
+            self.device.send_message_legacy(b"payload")
+
+        self.device._legacy_login_pending = False
+        self.device._legacy_session = _LEGACY_SESSION
+        with pytest.raises(SocketException, match="transport mode changed"):
+            self.device.send_message_v2(b"frame")
+
+        self.device._legacy_session = None
+        self.device._writer = None
+        with pytest.raises(SocketException, match="stream is not connected"):
+            self.device.send_message_v2(b"frame")
+
+    def test_plain_v1_build_send_forwards_callback(self) -> None:
+        """Plain V1 framing preserves the normal send callback contract."""
+        on_sent = MagicMock()
+        with patch.object(self.device, "send_message") as send:
+            self.device.build_send(
+                MessageQueryAppliance(DeviceType.AC),
+                on_sent=on_sent,
+            )
+        send.assert_called_once()
+        assert send.call_args.kwargs["on_sent"] is on_sent
+
+    def test_plain_v1_bound_send_forwards_callback(self) -> None:
+        """A real bound plain V1 send preserves its callback."""
+        writer = MagicMock()
+        loop = MagicMock()
+        on_sent = MagicMock()
+        self.device._writer = writer
+        self.device._stream_loop = loop
+
+        self.device.build_send(
+            MessageQueryAppliance(DeviceType.AC),
+            on_sent=on_sent,
+        )
+        callback, *args = loop.call_soon_threadsafe.call_args.args
+        callback(*args)
+
+        writer.write.assert_called_once()
+        on_sent.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "read_result",
+        [
+            TimeoutError,
+            asyncio.IncompleteReadError(b"", 40),
+            # A header that declares less than a header: readexactly(-40).
+            [bytes(40), ValueError],
+            # A reply to another login request.
+            [
+                _legacy_reply(0x8004, 0, bytes(30))[:40],
+                _legacy_reply(0x8004, 0, bytes(30))[40:],
+            ],
+        ],
+        ids=["timeout", "closed", "short length", "wrong proof"],
+    )
+    async def test_authenticate_legacy_fails(
+        self,
+        read_result: object,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A login that can leave bytes in the stream raises AuthException."""
+        reader, _ = self._install_login_streams(b"")
+        reader.readexactly = AsyncMock(side_effect=read_result)
+        with caplog.at_level(logging.DEBUG), pytest.raises(AuthException):
+            await self.device.authenticate_legacy()
+        assert "V1 legacy login failed" in caplog.text
+        assert _LOGIN[-16:].hex() not in caplog.text
+        assert self.device._legacy_session is None
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_no_socket_or_serial(self) -> None:
+        """No socket raises SocketException; no serial keeps plain V1."""
+        with pytest.raises(SocketException):
+            await self.device.authenticate_legacy()
+        _, writer = self._install_login_streams(b"")
+        self.device._serial_number = None
+        await self.device.authenticate_legacy()
+        assert self.device._legacy_session is None
+        writer.write.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_authenticate_legacy_stale_stream(self) -> None:
+        """A login reply for a closed stream does not install the session."""
+        reader, _ = self._install_login_streams(b"")
+        reply = _login_reply()
+
+        async def read_and_detach(size: int) -> bytes:
+            if size == 40:
+                return reply[:40]
+            self.device._writer = MagicMock()
+            return reply[40:]
+
+        reader.readexactly = AsyncMock(side_effect=read_and_detach)
+        with pytest.raises(SocketException):
+            await self.device.authenticate_legacy()
+        assert self.device._legacy_session is None
+
+    @pytest.mark.asyncio
+    async def test_probe_does_not_follow_ip_change(self) -> None:
+        """A different endpoint must make its own transport selection."""
+
+        def replace_ip(_ip: str, _port: int) -> bool:
+            self.device._ip_address = "192.0.2.2"
+            return True
+
+        with (
+            patch("midealan.device.probe_legacy_login", side_effect=replace_ip),
+            patch("asyncio.open_connection") as dial,
+        ):
+            assert not await self.device.connect()
+        dial.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_endpoint_change_during_dial_discards_stream(self) -> None:
+        """A V1 probe result cannot be reused after a concurrent IP update."""
+        endpoint = self.device._ip_address, self.device._port
+        reader, writer = MagicMock(), MagicMock()
+
+        async def change_address(*_args: object) -> tuple[MagicMock, MagicMock]:
+            self.device.set_ip_address("192.0.2.2")
+            return reader, writer
+
+        with (
+            patch("midealan.device.probe_legacy_login", return_value=True) as probe,
+            patch("asyncio.open_connection", side_effect=change_address) as dial,
+        ):
+            assert not await self.device.connect()
+        probe.assert_called_once_with(*endpoint)
+        dial.assert_awaited_once_with(*endpoint)
+        writer.write.assert_not_called()
+        writer.close.assert_called_once()
+        assert self.device._writer is None
+
+    @pytest.mark.asyncio
+    async def test_failed_login_blocks_plain_send_until_close(self) -> None:
+        """A failed handshake must never open a plain V1 send window."""
+        reader, writer = MagicMock(), MagicMock()
+        reader.readexactly = AsyncMock(side_effect=TimeoutError)
+        close = self.device._close_failed_connection
+
+        def check_pending(stream: asyncio.StreamWriter | None) -> None:
+            with pytest.raises(SocketException, match="login is still pending"):
+                self.device.build_send(MessageQueryAppliance(DeviceType.AC))
+            close(stream)
+
+        with (
+            patch("midealan.device.probe_legacy_login", return_value=True),
+            patch("asyncio.open_connection", return_value=(reader, writer)),
+            patch.object(
+                self.device,
+                "_close_failed_connection",
+                side_effect=check_pending,
+            ),
+        ):
+            assert not await self.device.connect()
+        writer.write.assert_called_once_with(_LOGIN)
+        writer.close.assert_called_once()
+        assert not self.device._legacy_login_pending
+
+    @pytest.mark.asyncio
+    async def test_superseded_login_preserves_availability(self) -> None:
+        """A newer checked connection finishes while the first login waits."""
+        first, second = MagicMock(), MagicMock()
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def login(reader: object, _request: bytes) -> None:
+            if reader is first:
+                started.set()
+                await resume.wait()
+
+        with (
+            patch("midealan.device.probe_legacy_login", return_value=True),
+            patch(
+                "asyncio.open_connection",
+                side_effect=[(first, first), (second, second)],
+            ),
+            patch.object(self.device, "_read_legacy_session", side_effect=login),
+            patch.object(self.device, "refresh_status") as refresh,
+        ):
+            older = asyncio.create_task(self.device.connect(check_protocol=True))
+            await asyncio.wait_for(started.wait(), timeout=1)
+            assert await self.device.connect(check_protocol=True)
+            resume.set()
+            assert not await older
+        assert self.device.available
+        assert self.device._writer is second
+        first.close.assert_called_once()
+        second.close.assert_not_called()
+        refresh.assert_awaited_once_with(check_protocol=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("device_type", "model", "serial"),
+        [
+            (DeviceType.AC, "OTHER", "K00OTHER00000000000000"),
+            (DeviceType.AC, "", "000DLFF2BV0" + "0" * 21),
+            (DeviceType.AC, "", "K00DLFF2BV0"),
+            (DeviceType.A1, "DLFF2BV0", "K00DLFF2BV01500000000000"),
+        ],
+    )
+    async def test_plain_v1_with_serial_skips_login(
+        self,
+        device_type: DeviceType,
+        model: str,
+        serial: str,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """An ordinary V1 device can receive commands without answering a login."""
+        self.device._device_type = device_type
+        self.device._model = model
+        self.device._serial_number = serial
+        caplog.set_level(logging.DEBUG, logger="midealan")
+        reader, writer = MagicMock(), MagicMock()
+        with (
+            patch("asyncio.open_connection", return_value=(reader, writer)),
+            patch(
+                "midealan.discover.get_device_info",
+                return_value=bytearray.fromhex("5a5a011108002000"),
+            ),
+        ):
+            assert await self.device.connect()
+        writer.write.assert_not_called()
+        reader.readexactly.assert_not_called()
+        assert "Using plain V1 framing" in caplog.text
+        assert serial not in caplog.text
+        self.device.build_send(MessageQueryAppliance(device_type))
+        assert writer.write.call_args.args[0].startswith(b"\x5a\x5a\x01\x11")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("device_type", [DeviceType.AC, DeviceType.A1])
+    async def test_connect_logs_in(self, device_type: DeviceType) -> None:
+        """A legacy reply selects signed framing regardless of type or model."""
+        self.device._model = "OTHER"
+        self.device._sn8 = None
+        self.device._serial_number = "UNKNOWN"
+        self.device._device_type = device_type
+        reader, writer = self._install_login_streams(_login_reply())
+        with (
+            patch("asyncio.open_connection", return_value=(reader, writer)),
+            patch(
+                "midealan.discover.get_device_info",
+                return_value=bytearray(_login_reply(11)),
+            ),
+        ):
+            assert await self.device.connect()
+        writer.write.assert_called_once_with(_LOGIN)
+        assert self.device._legacy_session == _LEGACY_SESSION
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("protocol", list(ProtocolVersion))
+    async def test_only_v1_with_serial_probes(self, protocol: ProtocolVersion) -> None:
+        """V2, V3, TLS and serial-less V1 keep their normal setup."""
+        self.device._device_protocol_version = protocol
+        with patch("midealan.device.probe_legacy_login") as probe:
+            self.device._tls_enabled = True
+            assert not await self.device._needs_legacy_login(
+                (self.device._ip_address, self.device._port),
+            )
+            self.device._tls_enabled = False
+            if protocol == ProtocolVersion.V1:
+                self.device._serial_number = None
+            assert not await self.device._needs_legacy_login(
+                (self.device._ip_address, self.device._port),
+            )
+        probe.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_build_send_wraps_frame(self) -> None:
+        """With a session, build_send wraps the frame in a signed data frame."""
+        writer = MagicMock()
+        self.device._writer = writer
+        self.device._stream_loop = asyncio.get_running_loop()
+        self.device._legacy_session = _LEGACY_SESSION
+        on_sent = MagicMock()
+        self.device.build_send(MessageQueryAppliance(DeviceType.AC), on_sent=on_sent)
+        frame = writer.write.call_args.args[0]
+        assert frame[6:8] == b"\x00\x20"
+        assert frame[8:12] == _LEGACY_SESSION.session_id
+        on_sent.assert_called_once()
+        self.device.send_message_legacy(b"\xaa")
+        assert writer.write.call_count == 2
+
+    def test_send_legacy_off_loop_drops_stale_session(self) -> None:
+        """A send from another thread never reaches the stream of a new session."""
+        writer, loop = MagicMock(), MagicMock()
+        self.device._writer = writer
+        self.device._stream_loop = loop
+        self.device._legacy_session = _LEGACY_SESSION
+        self.device.send_message_legacy(b"\xaa")
+        callback, *args = loop.call_soon_threadsafe.call_args.args
+        # A reconnect installs a new stream before the loop runs the send.
+        self.device._writer = MagicMock()
+        callback(*args)
+        writer.write.assert_not_called()
+        self.device._writer.write.assert_not_called()
+
+    def test_send_legacy_without_session(self) -> None:
+        """A send after close_socket raises SocketException."""
+        with pytest.raises(SocketException):
+            self.device.send_message_legacy(b"\xaa")
+
+    def test_parse_legacy_message(self) -> None:
+        """Data replies reach process_message; other frames are ignored."""
+        self.device._legacy_session = _LEGACY_SESSION
+        self.device._appliance_query = False
+        status_frame = bytes.fromhex("aa22ac00000000000303c0")
+        network_frame = bytes.fromhex("aa1eac0000000000030d01")
+        replies = (
+            _legacy_reply(0x8020, 0, status_frame)
+            + _legacy_reply(0x8020, 0, network_frame)
+            + _legacy_reply(0x8020, 0, b"\xaa\x01")
+            + _legacy_reply(0x8020, 0)
+            + _legacy_reply(0x8020, 6044)
+        )
+        with patch.object(
+            self.device,
+            "process_message",
+            return_value={"power": True},
+        ) as process:
+            assert self.device.parse_message(replies[:30]) == MessageResult.PADDING
+            assert self.device.parse_message(replies[30:]) == MessageResult.SUCCESS
+            empty = _legacy_reply(0x8020, 0)
+            timeout = _legacy_reply(0x8020, 6044)
+            assert self.device.parse_message(empty) == MessageResult.MODULE_REPLY
+            assert self.device.parse_message(empty + timeout) == MessageResult.TIMEOUT
+            assert self.device.parse_message(timeout + empty) == MessageResult.TIMEOUT
+            login = _legacy_reply(0x8004, 0)
+            assert self.device.parse_message(login) == MessageResult.PADDING
+        process.assert_called_once_with(status_frame)
+        assert self.device._buffer == b""
+
+    @pytest.mark.asyncio
+    async def test_probe_module_only_replies_allow_retry(self) -> None:
+        """Module-only replies neither complete a probe nor suppress its retry."""
+        self.device._legacy_session = _LEGACY_SESSION
+        self.device._reader = MagicMock()
+        status = bytes.fromhex("aa22ac00000000000303c0")
+        self.device._reader.read = AsyncMock(
+            side_effect=[
+                _legacy_reply(0x8020, 0),
+                _legacy_reply(0x8020, 11, status),
+                _legacy_reply(0x8020, 6044, status),
+                _legacy_reply(0x8020, 0, bytes.fromhex("aa1eac0000000000030d01")),
+                TimeoutError(),
+                _legacy_reply(0x8020, 0, status),
+            ],
+        )
+        cmd = MessageQueryAppliance(DeviceType.AC)
+        with (
+            patch.object(self.device, "build_send") as send,
+            patch.object(self.device, "_dispatch_appliance_frame") as dispatch,
+        ):
+            assert await self.device._probe_query_reply(cmd, []) == (0, False)
+        send.assert_called_once_with(cmd, query=True)
+        dispatch.assert_called_once_with(status)
+        assert not self.device._unsupported_protocol
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            _legacy_reply(0x8020, 6044),
+            _legacy_reply(0x8020, 0, bytes.fromhex("aa1eac0000000000030d01")),
+        ],
+    )
+    async def test_module_reply_keeps_stream_alive(self, reply: bytes) -> None:
+        """A module reply resets the consecutive read timeout count."""
+        self.device._legacy_session = _LEGACY_SESSION
+        self.device._is_run = True
+        self.device._reader = MagicMock()
+        reads = [TimeoutError()] * (RESPONSE_TIMEOUT - 1) + [reply, TimeoutError(), b""]
+        self.device._reader.read = AsyncMock(side_effect=reads)
+
+        def stop() -> None:
+            self.device._is_run = False
+
+        with (
+            patch.object(self.device, "_connect_loop"),
+            patch.object(self.device, "_check_refresh"),
+            patch.object(self.device, "_check_heartbeat"),
+            patch.object(self.device, "close_socket", side_effect=stop),
+        ):
+            await self.device._supervise()
+        assert self.device._reader.read.await_count == len(reads)
+
+    def test_parse_legacy_message_rejects_signature(self) -> None:
+        """A data reply with a wrong signature is not dispatched."""
+        self.device._legacy_session = _LEGACY_SESSION
+        reply = _legacy_reply(0x8020, 0, b"\xaa\x22", bytes(16))
+        with (
+            patch.object(self.device, "process_message") as process,
+            pytest.raises(MessageWrongFormat, match="signature"),
+        ):
+            self.device.parse_message(reply)
+        process.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_probe_no_appliance_reply_is_final(self) -> None:
+        """Only the module's explicit no-appliance report stops the probe."""
+        self.device._legacy_session = _LEGACY_SESSION
+        self.device._reader = MagicMock()
+        self.device._reader.read = AsyncMock(return_value=_legacy_reply(0x8020, 6044))
+        cmd = MessageQueryAppliance(DeviceType.AC)
+        with patch.object(self.device, "build_send") as send:
+            assert await self.device._probe_query_reply(cmd, []) == (0, True)
+        send.assert_not_called()
+        assert "MessageQueryAppliance" in self.device._unsupported_protocol
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("direct", [True, False])
+    async def test_send_heartbeat_legacy(self, *, direct: bool) -> None:
+        """Both direct and supervised connections schedule a due status query."""
+        self.device._legacy_session = _LEGACY_SESSION
+        self.device._stream_loop = asyncio.get_running_loop()
+        if not direct:
+            self.device._loop = asyncio.get_running_loop()
+            self.device._is_run = True
+        refreshed = asyncio.Event()
+        with patch.object(
+            self.device,
+            "_run_refresh",
+            side_effect=refreshed.set,
+        ) as refresh:
+            self.device._previous_refresh = time.time() - 30
+            self.device.send_heartbeat()
+            refresh.assert_not_awaited()
+            self.device._previous_refresh = time.time() - 61
+            await asyncio.to_thread(self.device.send_heartbeat)
+            await asyncio.wait_for(refreshed.wait(), timeout=2)
+            task = self.device._refresh_task
+            assert task is not None
+            await task
+            self.device.send_heartbeat()
+            assert self.device._refresh_task is task
+            refresh.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_legacy_keepalive_drops_stale_work(self) -> None:
+        """A queued refresh must not execute on a replacement connection."""
+        self.device._legacy_session = _LEGACY_SESSION
+        self.device._stream_loop = asyncio.get_running_loop()
+        with patch.object(self.device, "_run_refresh") as refresh:
+            self.device.send_heartbeat()
+            task = self.device._refresh_task
+            assert task is not None
+            self.device._previous_refresh = 0
+            self.device.send_heartbeat()
+            assert self.device._previous_refresh == 0
+            self.device._legacy_session = None
+            self.device._queue_legacy_keepalive(_LEGACY_SESSION)
+            await task
+            refresh.assert_not_awaited()
+
+    def test_direct_keepalive_closed_loop(self) -> None:
+        """Failed scheduling must not defer another keepalive."""
+        self.device._legacy_session = _LEGACY_SESSION
+        self.device.send_heartbeat()
+        assert self.device._previous_refresh == 0
+        loop = MagicMock()
+        loop.call_soon_threadsafe.side_effect = RuntimeError
+        self.device._stream_loop = loop
+        self.device.send_heartbeat()
+        loop.call_soon_threadsafe.assert_called_once()
+        assert self.device._previous_refresh == 0

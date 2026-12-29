@@ -24,8 +24,10 @@ class TestDeviceSelector:
             model="test_model",
             subtype=1,
             customize="",
+            protocol_code=16,
         )
         assert isinstance(device, MideaACDevice)
+        assert device.protocol_code == 16
 
     def test_device_selector_low_type(self) -> None:
         """Test device_selector with a device type < 0xA0 (x-prefixed module)."""

@@ -440,6 +440,46 @@ class TestMideaACDevice:
             device.set_attribute("auxiliary_fan_mode", "turbo")
         send.assert_not_called()
 
+    def test_humidify_control_requires_its_own_record(self) -> None:
+        """Shared speed, B5 flags and malformed records do not prove control."""
+        device = self._make_device("test_model", 1)
+        support = DeviceAttributes.humidify_control_supported
+        device.process_message(self._b5_capability_response(CapabilityTag.humidify))
+        purify = self._response(
+            bytearray.fromhex("b5013202090228001e001e001c000100"),
+            5,
+        )
+        device.process_message(purify)
+        device.process_message(
+            self._response(bytearray.fromhex("b501350202ff280100"), 5),
+        )
+        assert device.get_attribute("auxiliary_fan_mode") == "low"
+        assert device.get_attribute(support) is None
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("humidify", True)
+            device.set_attribute(support, True)
+            send.assert_not_called()
+
+        status = device.process_message(
+            self._response(bytearray.fromhex("b5013502070128002d2d46390100"), 5),
+        )
+        assert status["humidify"] is False
+        assert status[support.value] is True
+        device.process_message(purify)
+        assert device.get_attribute(support) is True
+
+    def test_bb_humidify_status_does_not_enable_writes(self) -> None:
+        """BB X11 can report humidification without a writable air record."""
+        device = self._make_device("22396945", 1)
+        device.process_message(
+            bytes.fromhex(
+                "aa3aac00000000000805bb3000ffff1101800000010453663200000000320001"
+                "010001652c53326600040000000000000000000000000200627c",
+            ),
+        )
+        assert device.get_attribute("humidify") is True
+        assert device.get_attribute("humidify_control_supported") is None
+
     def test_humidify_set_sends_air_frame_for_gated_model(self) -> None:
         """Humidify is settable through the air dispatch, not silently dropped.
 

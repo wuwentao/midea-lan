@@ -17,7 +17,7 @@ from midealan.devices.db.message import (
     MessagePower,
     MessageQuery,
     MessageStart,
-    V41Controls,
+    V66Controls,
     parameter_body,
 )
 from midealan.exceptions import SocketException, ValueWrongType
@@ -483,6 +483,9 @@ class TestMideaDBDevice:
         [
             ("38131140", 13145, None, None, "v33-write"),
             ("38132386", 0, None, None, "v41-readonly"),
+            ("38130798", 12376, None, None, "v66-write"),
+            ("unknown", 12376, "38130798", None, "v66-write"),
+            ("38130798", 12376, None, "0008", "legacy"),
             ("unknown", 99, None, None, "legacy"),
             ("toshiba", 0, None, "0008", "legacy"),
         ],
@@ -496,7 +499,7 @@ class TestMideaDBDevice:
         tag: str,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Log the recognized profile (v33-write/v41-readonly/legacy) at init."""
+        """Log the recognized DB profile at init."""
         args = device_args(model, subtype, sn8=sn8)
         if manufacturer_code is not None:
             args["manufacturer_code"] = manufacturer_code
@@ -802,7 +805,7 @@ def test_td100_identity_and_readback(model: str, sn8: str | None) -> None:
 )
 def test_td100_standby_edits(attr: str, label: str, offset: int, code: int) -> None:
     """Only one field changes. Power and start stay FF."""
-    controls = V41Controls()
+    controls = V66Controls()
     controls.update(bytearray(TD100_MIXED))
     expected = parameter_body()
     expected[offset] = code
@@ -811,7 +814,7 @@ def test_td100_standby_edits(attr: str, label: str, offset: int, code: int) -> N
 
 def test_td100_all_cycles() -> None:
     """Round-trip every program and verify the V2 air selector."""
-    controls = V41Controls()
+    controls = V66Controls()
     b = bytearray(TD100_MIXED)
     controls.update(b)
     for code in CYCLES:
@@ -836,7 +839,7 @@ def test_td100_all_cycles() -> None:
 
 def test_td100_program_restrictions() -> None:
     """Fail closed for incompatible controls, invalid time codes and faults."""
-    c = V41Controls()
+    c = V66Controls()
     b = bytearray(TD100_MIXED)
     b[4] = 2
     b[27] = 2
@@ -869,7 +872,7 @@ def test_td100_program_restrictions() -> None:
 
 def test_td100_forget_free_hours() -> None:
     """Enable duration edits only on a confirmed active forget-free setting."""
-    c = V41Controls()
+    c = V66Controls()
     b = bytearray(TD100_MIXED)
     c.update(b)
     assert c.options("fresh_air_time") == []
@@ -911,7 +914,7 @@ def test_td100_standby_snapshot_and_fallback() -> None:
     assert "stain_control" not in device.attributes
 
 
-def test_v41_waits_for_confirmation_between_edits() -> None:
+def test_v66_waits_for_confirmation_between_edits() -> None:
     """Reject rapid edits and starts until the washer reports fresh settings."""
     device = MideaDBDevice(customize="", **device_args("38130798", 12376))
     status = bytearray(TD100_MIXED)
@@ -951,7 +954,7 @@ def test_v41_waits_for_confirmation_between_edits() -> None:
 
 
 @pytest.mark.parametrize(("attribute", "value"), [("start", True), ("power", False)])
-def test_v41_transition_consumes_standby(attribute: str, value: bool) -> None:
+def test_v66_transition_consumes_standby(attribute: str, value: bool) -> None:
     """No edits may follow a start or power-off on the same standby report."""
     device = MideaDBDevice(customize="", **device_args("38130798", 12376))
     device.process_message(frame(TD100_MIXED))
@@ -962,7 +965,7 @@ def test_v41_transition_consumes_standby(attribute: str, value: bool) -> None:
         send.assert_called_once()
 
 
-def test_v41_failed_dispatch_and_failed_query() -> None:
+def test_v66_failed_dispatch_and_failed_query() -> None:
     """Only a synchronous pre-write failure can restore the consumed report."""
     device = MideaDBDevice(customize="", **device_args("38130798", 12376))
     device.process_message(frame(TD100_MIXED))
@@ -985,7 +988,7 @@ def test_v41_failed_dispatch_and_failed_query() -> None:
     assert device.get_parameter_options("wash_time_control") == []
 
 
-def test_v41_failed_dispatch_keeps_new_report() -> None:
+def test_v66_failed_dispatch_keeps_new_report() -> None:
     """A synchronous status callback during dispatch supersedes the old report."""
     device = MideaDBDevice(customize="", **device_args("38130798", 12376))
     device.process_message(frame(TD100_MIXED))
@@ -1006,7 +1009,7 @@ def test_v41_failed_dispatch_keeps_new_report() -> None:
         device.set_attribute("softener_control", "l2")
 
 
-def test_v41_reports_before_stream_write_cannot_confirm_edit() -> None:
+def test_v66_reports_before_stream_write_cannot_confirm_edit() -> None:
     """An earlier report or callback cannot reopen the gate for a queued write."""
     device = MideaDBDevice(customize="", **device_args("38130798", 12376))
     device.process_message(frame(TD100_MIXED))
@@ -1033,7 +1036,7 @@ def test_v41_reports_before_stream_write_cannot_confirm_edit() -> None:
         assert device.get_attribute("parameter_controls_available") is True
 
 
-def test_v41_reconnect_discards_unsent_write() -> None:
+def test_v66_reconnect_discards_unsent_write() -> None:
     """A new connection can establish a fresh snapshot after a dropped send."""
     device = MideaDBDevice(customize="", **device_args("38130798", 12376))
     device.process_message(frame(TD100_MIXED))
@@ -1048,7 +1051,7 @@ def test_v41_reconnect_discards_unsent_write() -> None:
     assert device.get_attribute("parameter_controls_available") is True
 
 
-def test_v41_unconfirmed_selection_can_be_retried_or_reset() -> None:
+def test_v66_unconfirmed_selection_can_be_retried_or_reset() -> None:
     """An ignored program request must not lock out selection or a power cycle."""
     device = MideaDBDevice(customize="", **device_args("38130798", 12376))
     device.process_message(frame(TD100_MIXED))

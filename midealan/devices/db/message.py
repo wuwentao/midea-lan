@@ -53,11 +53,10 @@ PROFILE_V41_WASHER_DRYER_SUBTYPE = 16695
 # T_0000_DB_41.lua, so it reuses the v41 read-only decode and program maps.
 PROFILE_V41_MD10L7PRO_MODEL = "38131780"
 PROFILE_V41_MD10L7PRO_SUBTYPE = 13914
-# TD100MS93ILZ: T_0000_DB_41.lua from the SmartHome model lookup.
-# The Meiju app uses the 12376-specific plugin. Only this identity has
-# confirmed standby controls, time steps and cloud_cycle selectors.
-V41_WRITE_PROFILES = frozenset({("38130798", 12376)})
-V41_PROFILES = V41_WRITE_PROFILES | frozenset(
+# TD100MS93ILZ uses Meiju T_0000_DB_12376_2023092001.lua (VALUE_VERSION 66).
+# The SmartHome v41 preset lacks the subcycle and fresh-air timer fields.
+V66_PROFILES = frozenset({("38130798", 12376)})
+V41_PROFILES = frozenset(
     {
         (PROFILE_V41_MODEL, PROFILE_V41_SUBTYPE),
         (PROFILE_V41_WASHER_DRYER_MODEL, PROFILE_V41_WASHER_DRYER_SUBTYPE),
@@ -149,7 +148,7 @@ class DBProfile(StrEnum):
 
     legacy = "legacy"
     v33_write = "v33-write"
-    v41 = "v41"
+    v66_write = "v66-write"
     v41_readonly = "v41-readonly"
 
 
@@ -338,6 +337,7 @@ V41_PROGRAMS = {
     0xFE: "love",
 }
 
+# Both v41 and v66 map 0x08 to 90 C and 0x09 to 50 C.
 V41_TEMPERATURES = {
     0x08: "90",
     0x09: "50",
@@ -1035,7 +1035,7 @@ class DBControls:
         return body
 
 
-# T_0000_DB_41.lua: bodyBytes[6] packs soakCount and dryer, [12] is
+# T_0000_DB_12376_2023092001.lua: bodyBytes[6] packs soakCount and dryer, [12] is
 # softener and [17] is stains (messageBytes[26] on status). The V2
 # cloud_cycle and fresh_air_time offsets below are model-specific and
 # verified by querying the TD100MS93ILZ after each standby command.
@@ -1341,7 +1341,7 @@ PROGRAM_OPTIONS = {n: (PROGRAMS | EXTRA_PROGRAMS)[n] for n in CYCLES}
 PROGRAM_OPTIONS[AIR_WASH] = "air_wash"
 
 
-class V41Controls(DBControls):
+class V66Controls(DBControls):
     """Expose the model-specific settings without enabling scheduled starts."""
 
     reservations = False

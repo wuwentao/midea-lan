@@ -20,7 +20,7 @@ from .message import (
     V41_PROFILES,
     V41_PROGRAMS,
     V41_TEMPERATURES,
-    V41_WRITE_PROFILES,
+    V66_PROFILES,
     ControlAttributes,
     DBControls,
     DBProfile,
@@ -29,7 +29,7 @@ from .message import (
     MessageQuery,
     MessageStart,
     V41Attributes,
-    V41Controls,
+    V66Controls,
     decode_v41_consumption,
     decode_v41_status,
 )
@@ -38,7 +38,7 @@ _LOGGER = logging.getLogger(__name__)
 
 # Only the common DB status fields observed on the TD100. The v41
 # consumption reports and additional wash flags are not assumed here.
-V41_STANDBY_STATUS = (
+V66_STANDBY_STATUS = (
     V41Attributes.dryer,
     V41Attributes.soak_count,
     V41Attributes.error_code,
@@ -333,13 +333,13 @@ class MideaDBDevice(MideaDevice):
             self.subtype == subtype and model in (self.model, self.sn8)
             for model, subtype in V41_PROFILES
         )
-        is_v41_write = not self.toshiba_protocol and any(
+        is_v66_write = not self.toshiba_protocol and any(
             self.subtype == subtype and model in (self.model, self.sn8)
-            for model, subtype in V41_WRITE_PROFILES
+            for model, subtype in V66_PROFILES
         )
-        self._v41_readonly = is_v41 and not is_v41_write
+        self._v41_readonly = is_v41
         self._profile_programs = V41_PROGRAMS if is_v41 else {}
-        self._profile_temperatures = V41_TEMPERATURES if is_v41 else {}
+        self._profile_temperatures = V41_TEMPERATURES if is_v41 or is_v66_write else {}
         if self._v41_readonly:
             self._attributes.update(dict.fromkeys(V41Attributes))
         # Frame shape alone is insufficient to authorize writes.
@@ -348,16 +348,18 @@ class MideaDBDevice(MideaDevice):
             for model, subtype in V33_PROFILES
         )
         self._controls: DBControls | None = DBControls() if is_v33_write else None
-        if is_v41_write:
-            self._controls = V41Controls()
-            self._attributes.update(dict.fromkeys(V41_STANDBY_STATUS))
+        if is_v66_write:
+            self._controls = V66Controls()
+            self._attributes.update(dict.fromkeys(V66_STANDBY_STATUS))
         if self._controls is not None:
             self._attributes.update(self._controls.attributes)
             self._profile_programs = self._controls.fields[
                 ControlAttributes.program_control
             ].options
         if is_v41:
-            profile = DBProfile.v41_readonly if self._v41_readonly else DBProfile.v41
+            profile = DBProfile.v41_readonly
+        elif is_v66_write:
+            profile = DBProfile.v66_write
         elif is_v33_write:
             profile = DBProfile.v33_write
         else:
@@ -459,7 +461,7 @@ class MideaDBDevice(MideaDevice):
             new_status.update({str(attr): value for attr, value in controls.items()})
             if ControlAttributes.program_control in controls and isinstance(
                 self._controls,
-                V41Controls,
+                V66Controls,
             ):
                 if (
                     not self._attributes[DeviceAttributes.power]
@@ -468,7 +470,7 @@ class MideaDBDevice(MideaDevice):
                 ):
                     self._expected_program = None
                 report = decode_v41_status(message.body)
-                for field in V41_STANDBY_STATUS:
+                for field in V66_STANDBY_STATUS:
                     self._attributes[field] = report[field]
                     new_status[str(field)] = report[field]
         if self._v41_readonly:
@@ -514,8 +516,8 @@ class MideaDBDevice(MideaDevice):
         if self._controls is not None:
             self._expected_program = None
             self._profile_programs = {}
-            if isinstance(self._controls, V41Controls):
-                for field in V41_STANDBY_STATUS:
+            if isinstance(self._controls, V66Controls):
+                for field in V66_STANDBY_STATUS:
                     self._attributes.pop(field, None)
                     removed[str(field)] = None
             for attr in self._controls.attributes:
@@ -535,9 +537,9 @@ class MideaDBDevice(MideaDevice):
             self._set_db_attribute(attr, value)
 
     def _dispatch_control(self, command: MessageRequest) -> None:
-        """Invalidate v41 standby state for edits and operational transitions."""
+        """Invalidate v66 standby state for edits and operational transitions."""
         controls = self._controls
-        if not isinstance(controls, V41Controls):
+        if not isinstance(controls, V66Controls):
             self.build_send(command)
             return
         key = ControlAttributes.parameter_controls_available
@@ -594,7 +596,7 @@ class MideaDBDevice(MideaDevice):
             )
             self._dispatch_control(message_set)
             if (
-                isinstance(self._controls, V41Controls)
+                isinstance(self._controls, V66Controls)
                 and attr == ControlAttributes.program_control
             ):
                 self._expected_program = str(value)
@@ -610,7 +612,7 @@ class MideaDBDevice(MideaDevice):
         elif attr == DeviceAttributes.start:
             if self._controls is not None and not isinstance(
                 self._controls,
-                V41Controls,
+                V66Controls,
             ):
                 # Verified v33 profile: preserve the confirmed parameters
                 # instead of replaying a stale start snapshot.
@@ -624,7 +626,7 @@ class MideaDBDevice(MideaDevice):
                 return
             if (
                 value
-                and isinstance(self._controls, V41Controls)
+                and isinstance(self._controls, V66Controls)
                 and (not self._controls.body or self._expected_program is not None)
             ):
                 raise ValueError("Wait for a confirmed washer status before start")

@@ -2971,6 +2971,88 @@ def test_sv3_estimate_ignores_set_and_missing_frames() -> None:
         assert d.attributes[A.sv3_current_command_duration] is None
 
 
+def ibh_frame(first: int, second: int, command: str = "2f10") -> bytes:
+    """Create distinct synthetic heater output observations."""
+    body = bytearray(155 if command == "2f10" else 92)
+    body[1:3] = bytes.fromhex(command)
+    if command == "2f10":
+        body[153:155] = bytes((first, second))
+    else:
+        body[90:92] = bytes((second, first))
+    return frame(bytes(body), MessageType.notify1)
+
+
+def test_ibh_accounting_uses_only_raw_2f10() -> None:
+    """Fallback 20B0 and merged IBH1 states must not manufacture runtime."""
+    d = device()
+    d.set_customize('{"ibh_runtime_enabled":true,"ibh1_power_kw":3}')
+    with patch("midealan.devices.c3.monotonic") as clock:
+        for now, first, second, command in (
+            (0, 0, 0, "2f10"),
+            (10, 1, 0, "2f10"),
+            (20, 1, 1, "20b0"),
+            (40, 1, 1, "2f10"),
+            (70, 0, 0, "2f10"),
+        ):
+            clock.return_value = now
+            d.process_message(ibh_frame(first, second, command))
+        assert d.attributes[A.ibh1_observed_runtime] == 60
+        assert d.attributes[A.ibh2_observed_runtime] == 30
+        assert d.attributes[A.ibh1_estimated_energy] == pytest.approx(0.05)
+        assert d.attributes[A.ibh2_estimated_energy] is None
+        assert d.attributes[A.ibh1_last_operation_duration] == 60
+        clock.return_value = 80
+        d.process_message(ibh_frame(1, 0, "20b0"))
+        d.process_message(ibh_frame(255, 0))
+        assert d.attributes[A.ibh1_on] is True
+        assert d.attributes[A.ibh1_runtime_fresh] is False
+        assert d.attributes[A.ibh1_observed_runtime] == 60
+
+
+def test_ibh_accounting_keeps_session_on_reconnect() -> None:
+    """Preserve settled totals on reconnect and identical configuration."""
+    d = device()
+    settings = '{"ibh_runtime_enabled":true,"ibh1_power_kw":3}'
+    d.set_customize(settings)
+    session = d.attributes[A.ibh_runtime_session]
+    with patch("midealan.devices.c3.monotonic") as clock:
+        for now in (0, 20):
+            clock.return_value = now
+            d.process_message(ibh_frame(1, 0))
+        d.reset_init_query()
+        assert d.attributes[A.ibh1_observed_runtime] == 20
+        assert d.attributes[A.ibh1_runtime_fresh] is False
+        d.set_customize(settings)
+        assert d.attributes[A.ibh_runtime_session] == session
+        clock.return_value = 100
+        d.process_message(ibh_frame(1, 0))
+        assert d.attributes[A.ibh1_observed_runtime] == 20
+        d.set_customize('{"ibh_runtime_enabled":true,"ibh1_power_kw":6}')
+        assert d.attributes[A.ibh_runtime_session] != session
+        assert d.attributes[A.ibh1_observed_runtime] is None
+        d.set_customize("{}")
+        assert d.attributes[A.ibh_runtime_session] is None
+
+
+@pytest.mark.parametrize(
+    "customize",
+    [
+        "{}",
+        '{"ibh_runtime_enabled":false,"ibh1_power_kw":3}',
+        '{"ibh_runtime_enabled":true,"ibh1_power_kw":true}',
+        '{"ibh_runtime_enabled":true,"ibh_max_gap_seconds":0}',
+    ],
+)
+def test_ibh_accounting_requires_valid_opt_in(customize: str) -> None:
+    """Do not enable accounting from an absent or invalid configuration."""
+    d = device()
+    d.set_customize(customize)
+    d.process_message(ibh_frame(1, 1))
+    assert d.attributes[A.ibh_runtime_session] is None
+    assert d.attributes[A.ibh1_observed_runtime] is None
+    assert d.attributes[A.ibh2_observed_runtime] is None
+
+
 def test_basic_query_matches_vendor_lua() -> None:
     """The tested UART query must remain byte-for-byte vendor compatible."""
     assert (

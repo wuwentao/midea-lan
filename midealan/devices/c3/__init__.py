@@ -8,11 +8,13 @@ from math import isfinite
 from threading import RLock
 from time import monotonic
 from typing import Any, ClassVar, Unpack
+from uuid import uuid4
 
 from midealan.const import DeviceType
 from midealan.device import MideaDevice, MideaDeviceInitKwargs
 from midealan.message import ListTypes, MessageQuestCustom, MessageRequest, MessageType
 
+from .ibh_runtime import IbhRuntimeTracker
 from .message import (
     C3_2F10_COMMAND,
     C3_20B0_COMMAND,
@@ -69,6 +71,7 @@ _LOGGER = logging.getLogger(__name__)
 C3_AUTO_MODE = 1
 C3_IBH1_FRESHNESS_SECONDS = 300.0
 C3_SV3_DEFAULT_MAX_GAP_SECONDS = 30.0
+C3_IBH_DEFAULT_MAX_GAP_SECONDS = 60.0
 C3_SHORT_PROTOCOL_MODELS = ("17100003", "171000AU")
 
 
@@ -148,6 +151,17 @@ class DeviceAttributes(StrEnum):
     pump_d_running = "pump_d_running"
     pump_c_running = "pump_c_running"
     sv3_open = "sv3_open"
+    ibh1_observed_runtime = "ibh1_observed_runtime"
+    ibh1_estimated_energy = "ibh1_estimated_energy"
+    ibh1_current_operation_duration = "ibh1_current_operation_duration"
+    ibh1_last_operation_duration = "ibh1_last_operation_duration"
+    ibh1_runtime_fresh = "ibh1_runtime_fresh"
+    ibh2_observed_runtime = "ibh2_observed_runtime"
+    ibh2_estimated_energy = "ibh2_estimated_energy"
+    ibh2_current_operation_duration = "ibh2_current_operation_duration"
+    ibh2_last_operation_duration = "ibh2_last_operation_duration"
+    ibh2_runtime_fresh = "ibh2_runtime_fresh"
+    ibh_runtime_session = "ibh_runtime_session"
     sv3_estimated_angle = "sv3_estimated_angle"
     sv3_estimated_percent = "sv3_estimated_percent"
     sv3_position_calibrated = "sv3_position_calibrated"
@@ -459,6 +473,9 @@ class MideaC3Device(MideaDevice):
         self._quintuple_protocol = str(self.model) == QUINTUPLE_MODEL
         self._quintuple_ready: bool = False
         self._ibh1_reports: dict[bytes, tuple[bool | None, float]] = {}
+        self._ibh_runtime_lock = RLock()
+        self._ibh_runtime_trackers: dict[int, IbhRuntimeTracker] = {}
+        self._ibh_runtime_config: tuple[float, float | None, float | None] | None = None
         self._sv3_lock = RLock()
         self._sv3_estimator: Sv3PositionEstimator | None = None
         self._room_sensor_enabled: bool | None = None
@@ -473,6 +490,17 @@ class MideaC3Device(MideaDevice):
             self._attributes.update(
                 dict.fromkeys(
                     (
+                        DeviceAttributes.ibh1_observed_runtime,
+                        DeviceAttributes.ibh1_estimated_energy,
+                        DeviceAttributes.ibh1_current_operation_duration,
+                        DeviceAttributes.ibh1_last_operation_duration,
+                        DeviceAttributes.ibh1_runtime_fresh,
+                        DeviceAttributes.ibh2_observed_runtime,
+                        DeviceAttributes.ibh2_estimated_energy,
+                        DeviceAttributes.ibh2_current_operation_duration,
+                        DeviceAttributes.ibh2_last_operation_duration,
+                        DeviceAttributes.ibh2_runtime_fresh,
+                        DeviceAttributes.ibh_runtime_session,
                         DeviceAttributes.sv3_estimated_angle,
                         DeviceAttributes.sv3_estimated_percent,
                         DeviceAttributes.sv3_position_calibrated,
@@ -571,6 +599,7 @@ class MideaC3Device(MideaDevice):
         """Reconfirm model-specific sensor capabilities after reconnecting."""
         super().reset_init_query()
         self._reset_sv3_estimate()
+        self._reset_ibh_runtime()
         self._room_sensor_enabled = None
         self._tbt1_probe_enabled = None
         self._tbt2_probe_enabled = None
@@ -739,11 +768,12 @@ class MideaC3Device(MideaDevice):
         if self._short_protocol:
             self._cache_short_x01_body(message)
             self._cache_171000au_bodies(message)
+        runtime_status = self._update_ibh_runtime(message)
         if self._quintuple_protocol:
             self._merge_quintuple_status(message)
             self._parse_features(message)
             self._merge_quintuple_ibh1(message)
-        new_status = {}
+        new_status = runtime_status
         for status in self._attributes:
             if (
                 self._quintuple_protocol
@@ -917,6 +947,106 @@ class MideaC3Device(MideaDevice):
                 self._attributes[attr] = value
                 changed[str(attr)] = value
         return changed
+
+    @staticmethod
+    def _ibh_power(params: dict[str, Any], key: str) -> float | None:
+        """Validate a configured electrical input without guessing a rating."""
+        value = params.get(key)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValueError("IBH power must be positive and finite")
+        if not isfinite(value) or value <= 0:
+            raise ValueError("IBH power must be positive and finite")
+        return float(value)
+
+    def _configure_ibh_runtime(self, params: object) -> None:
+        """Enable session accounting only by explicit opt-in."""
+        if not self._quintuple_protocol:
+            return
+        config = None
+        trackers: dict[int, IbhRuntimeTracker] = {}
+        if isinstance(params, dict) and params.get("ibh_runtime_enabled") is True:
+            try:
+                gap = params.get("ibh_max_gap_seconds", C3_IBH_DEFAULT_MAX_GAP_SECONDS)
+                if isinstance(gap, bool) or not isinstance(gap, int | float):
+                    raise ValueError("Invalid IBH telemetry gap")
+                first = self._ibh_power(params, "ibh1_power_kw")
+                second = self._ibh_power(params, "ibh2_power_kw")
+                trackers = {
+                    1: IbhRuntimeTracker(gap, first),
+                    2: IbhRuntimeTracker(gap, second),
+                }
+                config = (float(gap), first, second)
+            except (ValueError, OverflowError):
+                _LOGGER.warning(
+                    "Invalid IBH runtime configuration; accounting disabled",
+                )
+        with self._ibh_runtime_lock:
+            if config == self._ibh_runtime_config:
+                return
+            self._ibh_runtime_config = config
+            self._ibh_runtime_trackers = trackers
+            self._attributes[DeviceAttributes.ibh_runtime_session] = (
+                uuid4().hex if trackers else None
+            )
+            changed = self._store_ibh_runtime(monotonic())
+        self.update_all(changed)
+
+    def _store_ibh_runtime(self, now: float) -> dict[str, Any]:
+        """Publish session samples and the matching reset identifier."""
+        values: dict[str, Any] = {}
+        for stage in (1, 2):
+            tracker = self._ibh_runtime_trackers.get(stage)
+            estimate = tracker.snapshot(now) if tracker is not None else None
+            for suffix, value in (
+                ("observed_runtime", estimate.total_seconds if estimate else None),
+                ("estimated_energy", estimate.estimated_kwh if estimate else None),
+                (
+                    "current_operation_duration",
+                    estimate.current_seconds if estimate else None,
+                ),
+                (
+                    "last_operation_duration",
+                    estimate.last_cycle_seconds if estimate else None,
+                ),
+                ("runtime_fresh", estimate.fresh if estimate else None),
+            ):
+                attr = DeviceAttributes(f"ibh{stage}_{suffix}")
+                if self._attributes[attr] != value:
+                    self._attributes[attr] = value
+                    values[str(attr)] = value
+        values["ibh_runtime_session"] = self._attributes[
+            DeviceAttributes.ibh_runtime_session
+        ]
+        return values
+
+    def _reset_ibh_runtime(self) -> None:
+        """Preserve settled totals but drop incomplete intervals on reconnect."""
+        with self._ibh_runtime_lock:
+            if not self._ibh_runtime_trackers:
+                return
+            for tracker in self._ibh_runtime_trackers.values():
+                tracker.reset_continuity()
+            changed = self._store_ibh_runtime(monotonic())
+        self.update_all(changed)
+
+    def _update_ibh_runtime(self, message: MessageC3Response) -> dict[str, Any]:
+        """Account from raw 2F10 before the primary-state fallback is applied."""
+        with self._ibh_runtime_lock:
+            if not self._ibh_runtime_trackers:
+                return {}
+            now = monotonic()
+            if (
+                message.body_type == ListTypes.X00
+                and message.message_type in (MessageType.query, MessageType.notify1)
+                and bytes(message.body[1:3]) == C3_2F10_COMMAND
+            ):
+                for stage, tracker in self._ibh_runtime_trackers.items():
+                    attr = f"ibh{stage}_on"
+                    if hasattr(message, attr):
+                        tracker.observe(getattr(message, attr), now)
+            return self._store_ibh_runtime(now)
 
     def _configure_sv3(self, params: object) -> None:
         """Opt in only with a verified installation and explicit travel time."""
@@ -1367,6 +1497,7 @@ class MideaC3Device(MideaDevice):
                 )
             self.update_all({"temperature_step": self._temperature_step})
         self._configure_sv3(params)
+        self._configure_ibh_runtime(params)
 
 
 class MideaAppliance(MideaC3Device):

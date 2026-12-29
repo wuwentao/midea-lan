@@ -366,15 +366,19 @@ def _parse_token_list(
     udp_id: str | None,
 ) -> dict[str, str] | None:
     """Return the last matching token/key pair without logging credentials."""
-    tokens = (response or {}).get("tokenlist") or []
+    tokens = response.get("tokenlist") if isinstance(response, Mapping) else None
+    if not isinstance(tokens, list):
+        tokens = []
     _LOGGER.debug("get_cloud_keys() returned %s token entries", len(tokens))
     result = None
-    for token in tokens:
-        if token["udpId"] == udp_id:
-            result = {
-                "token": token["token"].lower(),
-                "key": token["key"].lower(),
-            }
+    for entry in tokens:
+        # A malformed later response must not invalidate earlier candidates.
+        if not isinstance(entry, Mapping) or entry.get("udpId") != udp_id:
+            continue
+        token = entry.get("token")
+        key = entry.get("key")
+        if isinstance(token, str) and isinstance(key, str):
+            result = {"token": token.lower(), "key": key.lower()}
     return result
 
 

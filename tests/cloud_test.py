@@ -3431,6 +3431,43 @@ class TestTSmartLifeCloud(IsolatedAsyncioTestCase):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cloud_name", ["SmartHome", "美的美居", "TSmartLife"])
 @pytest.mark.parametrize(
+    "malformed",
+    [
+        [{}],
+        [None],
+        42,
+        {"bad": "shape"},
+        [{"udpId": UDP_IDS[0], "key": "KEY"}],
+        [{"udpId": UDP_IDS[0], "token": "TOKEN", "key": 42}],
+    ],
+)
+async def test_malformed_method0_preserves_primary(
+    cloud_name: str,
+    malformed: object,
+) -> None:
+    """A broken final response must not discard an earlier valid candidate."""
+    cloud = get_midea_cloud(cloud_name, Mock(), "account", "password")
+    assert cloud is not None
+    primary = {
+        "tokenlist": [
+            {"udpId": UDP_IDS[1], "token": "TOKEN", "key": "KEY"},
+        ],
+    }
+    with (
+        patch.object(cloud, "list_home", AsyncMock(return_value={1: "Home"})),
+        patch.object(
+            cloud,
+            "_api_request",
+            AsyncMock(side_effect=[primary, None, {"tokenlist": malformed}]),
+        ) as request,
+    ):
+        assert await cloud.get_cloud_keys(100) == {1: {"token": "token", "key": "key"}}
+    assert request.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud_name", ["SmartHome", "美的美居", "TSmartLife"])
+@pytest.mark.parametrize(
     ("response", "expected"),
     [
         pytest.param(None, {}, id="missing-response"),

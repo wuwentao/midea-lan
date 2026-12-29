@@ -213,7 +213,12 @@ class TestMideaACDevice:
         assert unrelated.target_temperature_from_display(68.0) == 68.0
 
     @staticmethod
-    def _make_device(model: str, subtype: int) -> MideaACDevice:
+    def _make_device(
+        model: str,
+        subtype: int,
+        *,
+        sn8: str | None = None,
+    ) -> MideaACDevice:
         """Create a model-specific AC device."""
         return MideaACDevice(
             name="Model Device",
@@ -224,6 +229,7 @@ class TestMideaACDevice:
             key="BB",
             device_protocol=ProtocolVersion.V1,
             model=model,
+            sn8=sn8,
             subtype=subtype,
             customize="",
         )
@@ -3616,6 +3622,22 @@ class TestMideaACDevice:
         frame = header + body
         frame.append(MessageBase.checksum(frame[1:]))
         return bytes(frame)
+
+    def test_sn8_temperature_layout_preserves_display(self) -> None:
+        """For 22013279, 0x7e byte 1 bit 0 belongs to the setpoint."""
+        device = self._make_device("marketing-name", 8, sn8="22013279")
+        device._attributes[DeviceAttributes.power] = True
+        device._attributes[DeviceAttributes.screen_display] = False
+
+        status = device.process_message(self._new_protocol_temperature_response())
+
+        assert DeviceAttributes.screen_display.value not in status
+        assert device.attributes[DeviceAttributes.screen_display] is False
+        assert device._prefer_new_protocol_temperature
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.screen_display.value, True)
+            send.assert_called_once()
+            assert isinstance(send.call_args.args[0], ToggleDisplay)
 
     def test_process_message_0x7e_temperatures_are_gated_by_model(self) -> None:
         """22013279 latches 0x7e temperatures; other models read dual-path."""

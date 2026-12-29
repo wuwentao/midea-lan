@@ -774,8 +774,8 @@ class MideaACDevice(MideaDevice):
         )
         self._power_analysis_method: int = self._default_power_analysis_method
         # 0x7e temperature decoding is restricted to verified models.
-        self._uses_new_protocol_temperature = (
-            str(self.model) in NEW_PROTOCOL_TEMPERATURE_MODELS
+        self._uses_new_protocol_temperature = self._matches_model_identifier(
+            NEW_PROTOCOL_TEMPERATURE_MODELS,
         )
         # Once 0x7e-derived temperatures are seen, ignore stale C0 temperature
         # fields to avoid brief UI flicker caused by query ordering.

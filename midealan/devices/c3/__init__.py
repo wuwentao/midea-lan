@@ -955,10 +955,18 @@ class MideaC3Device(MideaDevice):
         if value is None:
             return None
         if isinstance(value, bool) or not isinstance(value, int | float):
-            raise ValueError("IBH power must be positive and finite")
+            raise TypeError("IBH power must be numeric")
         if not isfinite(value) or value <= 0:
             raise ValueError("IBH power must be positive and finite")
         return float(value)
+
+    @staticmethod
+    def _ibh_gap(params: dict[str, Any]) -> float:
+        """Read the maximum permitted interval between raw observations."""
+        gap = params.get("ibh_max_gap_seconds", C3_IBH_DEFAULT_MAX_GAP_SECONDS)
+        if isinstance(gap, bool) or not isinstance(gap, int | float):
+            raise TypeError("IBH telemetry gap must be numeric")
+        return float(gap)
 
     def _configure_ibh_runtime(self, params: object) -> None:
         """Enable session accounting only by explicit opt-in."""
@@ -968,9 +976,7 @@ class MideaC3Device(MideaDevice):
         trackers: dict[int, IbhRuntimeTracker] = {}
         if isinstance(params, dict) and params.get("ibh_runtime_enabled") is True:
             try:
-                gap = params.get("ibh_max_gap_seconds", C3_IBH_DEFAULT_MAX_GAP_SECONDS)
-                if isinstance(gap, bool) or not isinstance(gap, int | float):
-                    raise ValueError("Invalid IBH telemetry gap")
+                gap = self._ibh_gap(params)
                 first = self._ibh_power(params, "ibh1_power_kw")
                 second = self._ibh_power(params, "ibh2_power_kw")
                 trackers = {
@@ -978,7 +984,7 @@ class MideaC3Device(MideaDevice):
                     2: IbhRuntimeTracker(gap, second),
                 }
                 config = (float(gap), first, second)
-            except (ValueError, OverflowError):
+            except (TypeError, ValueError, OverflowError):
                 _LOGGER.warning(
                     "Invalid IBH runtime configuration; accounting disabled",
                 )

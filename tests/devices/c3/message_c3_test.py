@@ -630,6 +630,14 @@ class TestMessageC3Response:
             ("20b0", 82, "01", "sv3_open", True),
             ("20b0", 82, "02", "sv3_open", None),
             ("20b0", 82, "ff", "sv3_open", None),
+            ("20b0", 90, "00", "ibh2_on", False),
+            ("20b0", 90, "01", "ibh2_on", True),
+            ("20b0", 90, "02", "ibh2_on", None),
+            ("20b0", 90, "ff", "ibh2_on", None),
+            ("20b0", 91, "00", "ibh1_on", False),
+            ("20b0", 91, "01", "ibh1_on", True),
+            ("20b0", 91, "02", "ibh1_on", None),
+            ("20b0", 91, "ff", "ibh1_on", None),
             ("20b0", 92, "0123", "temp_t1", 29.1),
             ("20b0", 94, "0123", "temp_tw2", 29.1),
             ("20b0", 96, "0123", "temp_t2", 29.1),
@@ -677,6 +685,14 @@ class TestMessageC3Response:
             ("2f10", 147, "01", "sv3_open", True),
             ("2f10", 147, "02", "sv3_open", None),
             ("2f10", 147, "ff", "sv3_open", None),
+            ("2f10", 153, "00", "ibh1_on", False),
+            ("2f10", 153, "01", "ibh1_on", True),
+            ("2f10", 153, "02", "ibh1_on", None),
+            ("2f10", 153, "ff", "ibh1_on", None),
+            ("2f10", 154, "00", "ibh2_on", False),
+            ("2f10", 154, "01", "ibh2_on", True),
+            ("2f10", 154, "02", "ibh2_on", None),
+            ("2f10", 154, "ff", "ibh2_on", None),
             ("2f10", 148, "01", "pump_i_running", True),
             ("2f10", 149, "01", "pump_o_running", True),
             ("2f10", 150, "01", "pump_d_running", True),
@@ -744,6 +760,40 @@ class TestMessageC3Response:
             model=model,
         )
         assert not hasattr(response, "sv3_open")
+
+    @pytest.mark.parametrize(
+        ("command", "offset"),
+        [("20b0", 91), ("2f10", 154)],
+    )
+    @pytest.mark.parametrize(
+        ("model", "format_code", "message_type"),
+        [
+            ("17100007", 1, MessageType.notify1),
+            ("17100007", 2, MessageType.notify1),
+            ("17100003", 0, MessageType.notify1),
+            ("17100007", 0, MessageType.set),
+        ],
+    )
+    def test_message_x00_ibh_ignores_unverified_layouts(
+        self,
+        command: str,
+        offset: int,
+        model: str,
+        format_code: int,
+        message_type: MessageType,
+    ) -> None:
+        """Only verified sequential status frames may report IBH outputs."""
+        self.header[-1] = message_type
+        body = bytearray(offset + 1)
+        body[1:3] = bytes.fromhex(command)
+        body[7] = format_code
+        body[offset - 1 : offset + 1] = bytes([1, 1])
+        response = MessageC3Response(
+            bytes(self.header + body + bytes([0x00])),
+            model=model,
+        )
+        assert not hasattr(response, "ibh1_on")
+        assert not hasattr(response, "ibh2_on")
 
     @pytest.mark.parametrize(
         ("command", "offset"),

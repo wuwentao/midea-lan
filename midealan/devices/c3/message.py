@@ -959,6 +959,8 @@ C3_20B0_ODU_VOLTAGE_OFFSET = 35
 C3_20B0_EXV_CURRENT_OFFSET = 37
 C3_20B0_ODU_MODEL_OFFSET = 39
 C3_20B0_SV3_OPEN_OFFSET = 82
+C3_20B0_IBH2_ON_OFFSET = 90
+C3_20B0_IBH1_ON_OFFSET = 91
 C3_20B0_TEMP_T1_OFFSET = 92
 C3_20B0_TEMP_TW2_OFFSET = 94
 C3_20B0_TEMP_T2_OFFSET = 96
@@ -1033,6 +1035,8 @@ C3_2F10_SV3_OPEN_OFFSET = 147
 C3_2F10_PUMP_I_RUNNING_OFFSET = 148
 C3_2F10_PUMP_O_RUNNING_OFFSET = 149
 C3_2F10_PUMP_D_RUNNING_OFFSET = 150
+C3_2F10_IBH1_ON_OFFSET = 153
+C3_2F10_IBH2_ON_OFFSET = 154
 C3_2F10_FAN_TOTAL_RUN_TIME_OFFSET = 157
 C3_2F10_PUMP_I_TOTAL_RUN_TIME_OFFSET = 161
 C3_2F10_MIN_LENGTH = C3_2F10_TEMP_TW_OUT_OFFSET + C3_X00_U16_LENGTH
@@ -1731,6 +1735,11 @@ class C3X0020B0TelemetryBody(MessageBody):
             self.odu_model = body[C3_20B0_ODU_MODEL_OFFSET]
         if body[FORMAT_OFFSET] == 0 and len(body) > C3_20B0_SV3_OPEN_OFFSET:
             self.sv3_open = _parse_c3_x00_on_off(body[C3_20B0_SV3_OPEN_OFFSET])
+        if body[FORMAT_OFFSET] == 0:
+            if len(body) > C3_20B0_IBH1_ON_OFFSET:
+                self.ibh1_on = _parse_c3_x00_on_off(body[C3_20B0_IBH1_ON_OFFSET])
+            if len(body) > C3_20B0_IBH2_ON_OFFSET:
+                self.ibh2_on = _parse_c3_x00_on_off(body[C3_20B0_IBH2_ON_OFFSET])
         if len(body) >= C3_20B0_TEMP_T1_OFFSET + C3_X00_U16_LENGTH:
             self.temp_t1 = _parse_c3_x00_signed_temperature(
                 body,
@@ -1888,6 +1897,11 @@ class C3X002F10TelemetryBody(MessageBody):
             self.sv2_open = bool(body[C3_2F10_SV2_OPEN_OFFSET])
         if body[FORMAT_OFFSET] == 0 and len(body) > C3_2F10_SV3_OPEN_OFFSET:
             self.sv3_open = _parse_c3_x00_on_off(body[C3_2F10_SV3_OPEN_OFFSET])
+        if body[FORMAT_OFFSET] == 0:
+            if len(body) > C3_2F10_IBH1_ON_OFFSET:
+                self.ibh1_on = _parse_c3_x00_on_off(body[C3_2F10_IBH1_ON_OFFSET])
+            if len(body) > C3_2F10_IBH2_ON_OFFSET:
+                self.ibh2_on = _parse_c3_x00_on_off(body[C3_2F10_IBH2_ON_OFFSET])
         if len(body) > C3_2F10_PUMP_I_RUNNING_OFFSET:
             self.pump_i_running = bool(body[C3_2F10_PUMP_I_RUNNING_OFFSET])
         if len(body) > C3_2F10_PUMP_O_RUNNING_OFFSET:
@@ -2306,8 +2320,8 @@ class MessageC3Response(MessageResponse):
     # remains the only place that assigns them) and only gives mypy the
     # static type it needs for the accesses in message_c3_test.py.
     temp_t1: int | float | None
-    ibh1_on: bool
-    ibh2_on: bool
+    ibh1_on: bool | None
+    ibh2_on: bool | None
     load_output_tbh: bool
     pump_i_running: bool
     sv1_open: bool

@@ -6,6 +6,7 @@ from collections.abc import Callable
 from enum import StrEnum
 from math import isfinite
 from threading import RLock
+from time import monotonic
 from typing import Any, ClassVar, Unpack
 
 from midealan.const import DeviceType
@@ -22,6 +23,8 @@ from .message import (
     C3_171000AU_X01_T5S_MAX,
     C3_171000AU_X01_T5S_MIN,
     C3_171000AU_X01_TS,
+    C3_20B0_COMMAND,
+    C3_2F10_COMMAND,
     C3_SHORT_DHW_POWER_MASK,
     C3_SHORT_SETPOINT_BIAS,
     C3_SHORT_TBH_MASK,
@@ -63,6 +66,7 @@ from .message import (
 
 _LOGGER = logging.getLogger(__name__)
 C3_AUTO_MODE = 1
+C3_IBH1_FRESHNESS_SECONDS = 300.0
 C3_SHORT_PROTOCOL_MODELS = ("17100003", "171000AU")
 
 
@@ -432,6 +436,7 @@ class MideaC3Device(MideaDevice):
         self._short_protocol = str(self.model) in C3_SHORT_PROTOCOL_MODELS
         self._quintuple_protocol = str(self.model) == QUINTUPLE_MODEL
         self._quintuple_ready: bool = False
+        self._ibh1_reports: dict[bytes, tuple[bool | None, float]] = {}
         self._room_sensor_enabled: bool | None = None
         self._tbt1_probe_enabled: bool | None = None
         self._tbt2_probe_enabled: bool | None = None
@@ -700,6 +705,7 @@ class MideaC3Device(MideaDevice):
         if self._quintuple_protocol:
             self._merge_quintuple_status(message)
             self._parse_features(message)
+            self._merge_quintuple_ibh1(message)
         new_status = {}
         for status in self._attributes:
             if (
@@ -815,6 +821,31 @@ class MideaC3Device(MideaDevice):
             for index, value in changes.items():
                 merged[index] = value
             setattr(message, name, merged)
+
+    def _merge_quintuple_ibh1(self, message: MessageC3Response) -> None:
+        """Prefer fresh 2F10 IBH1 telemetry; fall back to valid 20B0 reports."""
+        command = (
+            bytes(message.body[1:3]) if message.body_type == ListTypes.X00 else b""
+        )
+        reported = command in (C3_2F10_COMMAND, C3_20B0_COMMAND) and hasattr(
+            message, "ibh1_on"
+        )
+        if not reported and not self._ibh1_reports:
+            return
+        now = monotonic()
+        if reported:
+            self._ibh1_reports[command] = (message.ibh1_on, now)
+        state: bool | None = None
+        for source in (C3_2F10_COMMAND, C3_20B0_COMMAND):
+            value, seen = self._ibh1_reports.get(source, (None, 0.0))
+            if value is not None and now - seen <= C3_IBH1_FRESHNESS_SECONDS:
+                state = value
+                break
+        if (
+            hasattr(message, "ibh1_on")
+            or state != self._attributes[DeviceAttributes.ibh1_on]
+        ):
+            message.ibh1_on = state
 
     @staticmethod
     def _valid_quintuple_limits(lower: float | None, upper: float | None) -> bool:

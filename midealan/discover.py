@@ -176,6 +176,7 @@ DEVICE_INFO_MSG = bytearray(
 )
 
 DISCOVERY_MIN_RESPONSE_LENGTH = 104
+_DISCOVERY_UDP_ID_LENGTH = 16
 MAX_NETWORK_PREFIX_LENGHT = 32
 SERIAL_TYPE1_LENGTH = 32
 SERIAL_TYPE2_LENGTH = 22
@@ -473,15 +474,24 @@ def _parse_discover_response(
         or data[:2].hex() == "8370"
         or data[8:10].hex() == "5a5a"
     ):
+        udp_id = b""
         # Binary discovery uses bare 5a5a for V2 and an 8370 wrapper for classic V3.
         if data[:2].hex() == "5a5a":
             protocol = ProtocolVersion.V2
         elif data[:2].hex() == "8370":
             protocol = ProtocolVersion.V3
             if data[8:10].hex() == "5a5a":
-                data = data[8:-16]
+                # Meiju SstAnalyze.getUdpID reads the final 16 bytes outside
+                # the 5a5a frame. A short datagram can end in its inner checksum.
+                trailer = data[-_DISCOVERY_UDP_ID_LENGTH:]
+                data = data[DISCOVERY_LENGTH_HEADER:-_DISCOVERY_UDP_ID_LENGTH]
+                if int.from_bytes(data[_DISCOVERY_LENGTH_SLICE], "little") == len(data):
+                    udp_id = trailer
             else:
-                _LOGGER.error("Unexpected 8370 discovery response: %s", data.hex())
+                _LOGGER.error(
+                    "Unexpected 8370 discovery response (%d bytes)",
+                    len(data),
+                )
                 return 0, None
         else:
             return 0, None
@@ -531,6 +541,8 @@ def _parse_discover_response(
             # Signal callers (CLI, HA) that an empty serial here is expected,
             # not a decode failure: the real serial must come from the cloud.
             extended["sn_encrypted"] = True
+        elif any(udp_id):
+            extended["udp_id"] = udp_id.hex()
     elif data[:6].hex() == "3c3f786d6c20":
         # XML identifies V1, but does not distinguish plain and legacy control.
         protocol = ProtocolVersion.V1
@@ -633,6 +645,9 @@ def discover(
     ephemeral send socket plus the fixed broadcast-receive ports (7083/15000),
     mirroring the official app so devices that announce on those fixed ports are
     discovered too.
+
+    Classic V3 results may include a nonzero 16-byte ``udp_id`` as lowercase
+    hex. This is unverified discovery metadata, never proof of ownership.
     """
     if discover_type is None:
         discover_type = []

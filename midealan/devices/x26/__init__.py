@@ -20,12 +20,25 @@ class DeviceAttributes(StrEnum):
     """Midea x26 device attributes."""
 
     main_light = "main_light"
+    main_light_brightness = "main_light_brightness"
     night_light = "night_light"
+    night_light_brightness = "night_light_brightness"
+    radar_induction_enable = "radar_induction_enable"
+    radar_induction_closing_time = "radar_induction_closing_time"
+    light_intensity_threshold = "light_intensity_threshold"
+    radar_sensitivity = "radar_sensitivity"
     mode = "mode"
     direction = "direction"
     current_humidity = "current_humidity"
     current_radar = "current_radar"
     current_temperature = "current_temperature"
+    delay_enable = "delay_enable"
+    delay_time = "delay_time"
+    soft_wind_enable = "soft_wind_enable"
+    windless_enable = "windless_enable"
+    anion_enable = "anion_enable"
+    smelly_enable = "smelly_enable"
+    smelly_threshold = "smelly_threshold"
 
 
 class Midea26Device(MideaDevice):
@@ -63,12 +76,25 @@ class Midea26Device(MideaDevice):
             **kwargs,
             attributes={
                 DeviceAttributes.main_light: False,
+                DeviceAttributes.main_light_brightness: None,
                 DeviceAttributes.night_light: False,
+                DeviceAttributes.night_light_brightness: None,
+                DeviceAttributes.radar_induction_enable: None,
+                DeviceAttributes.radar_induction_closing_time: None,
+                DeviceAttributes.light_intensity_threshold: None,
+                DeviceAttributes.radar_sensitivity: None,
                 DeviceAttributes.mode: None,
                 DeviceAttributes.direction: None,
                 DeviceAttributes.current_humidity: None,
                 DeviceAttributes.current_radar: None,
                 DeviceAttributes.current_temperature: None,
+                DeviceAttributes.delay_enable: None,
+                DeviceAttributes.delay_time: None,
+                DeviceAttributes.soft_wind_enable: None,
+                DeviceAttributes.windless_enable: None,
+                DeviceAttributes.anion_enable: None,
+                DeviceAttributes.smelly_enable: None,
+                DeviceAttributes.smelly_threshold: None,
             },
         )
         self._fields: dict[str, Any] = {}
@@ -132,12 +158,35 @@ class Midea26Device(MideaDevice):
 
     def set_attribute(self, attr: str, value: bool | float | str) -> None:
         """Midea x26 device set attribute."""
-        if attr in [
-            DeviceAttributes.main_light,
-            DeviceAttributes.night_light,
-            DeviceAttributes.mode,
-            DeviceAttributes.direction,
-        ]:
+        settable_fields: dict[str, str] = {
+            DeviceAttributes.main_light_brightness.value: "MAIN_LIGHT_BRIGHTNESS",
+            DeviceAttributes.night_light_brightness.value: "NIGHT_LIGHT_BRIGHTNESS",
+            DeviceAttributes.radar_induction_enable.value: "RADAR_INDUCTION_ENABLE",
+            (
+                DeviceAttributes.radar_induction_closing_time.value
+            ): "RADAR_INDUCTION_CLOSING_TIME",
+            (
+                DeviceAttributes.light_intensity_threshold.value
+            ): "LIGHT_INTENSITY_THRESHOLD",
+            DeviceAttributes.radar_sensitivity.value: "RADAR_SENSITIVITY",
+            DeviceAttributes.delay_enable.value: "DELAY_ENABLE",
+            DeviceAttributes.delay_time.value: "DELAY_TIME",
+            DeviceAttributes.soft_wind_enable.value: "SOFT_WIND_ENABLE",
+            DeviceAttributes.windless_enable.value: "WINDLESS_ENABLE",
+            DeviceAttributes.anion_enable.value: "ANION_ENABLE",
+            DeviceAttributes.smelly_enable.value: "SMELLY_ENABLE",
+            DeviceAttributes.smelly_threshold.value: "SMELLY_THRESHOLD",
+        }
+        if (
+            attr
+            in [
+                DeviceAttributes.main_light,
+                DeviceAttributes.night_light,
+                DeviceAttributes.mode,
+                DeviceAttributes.direction,
+            ]
+            or attr in settable_fields
+        ):
             message = MessageSet(self._message_protocol_version)
             message.fields = self._fields
             message.main_light = self._attributes[DeviceAttributes.main_light]
@@ -156,6 +205,8 @@ class Midea26Device(MideaDevice):
                 message.mode = Midea26Device._modes.index(str(value))
             elif attr == DeviceAttributes.direction:
                 message.direction = self._convert_to_midea_direction(str(value))
+            elif attr in settable_fields:
+                message.fields[settable_fields[attr]] = int(value)
             else:
                 _LOGGER.warning(
                     "[%s] Unsupported settable attribute: %s",
@@ -163,6 +214,8 @@ class Midea26Device(MideaDevice):
                     attr,
                 )
             self.build_send(message)
+            if attr in (DeviceAttributes.main_light, DeviceAttributes.night_light):
+                self._attributes[attr] = bool(value)
         else:
             _LOGGER.warning("[%s] Unsupported attribute: %s", self.device_id, attr)
 

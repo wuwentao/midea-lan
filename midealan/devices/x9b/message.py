@@ -32,6 +32,7 @@ from __future__ import annotations
 from enum import StrEnum
 
 from midealan.const import DeviceType
+from midealan.exceptions import ValueOutOfRange
 from midealan.message import (
     ListTypes,
     MessageRequest,
@@ -150,6 +151,14 @@ CAMERA_MIN_WEIGHT = 100
 SHORT_YEAR_LIMIT = 100
 SHORT_YEAR_EPOCH = 2000
 
+# VALUE_VERSION=4 singleCooking forces the above/overall temperature bytes for
+# two work modes (700ZG249 Lua singleCooking L559-565): a fixed low byte with a
+# zero high byte, overriding whatever temperature the caller supplied.
+V4_FIXED_TEMP_MODES: dict[str, int] = {
+    "pastry_steam": 100,
+    "steam_hot_wind_tube_fan_3": 130,
+}
+
 # --- Response body length guards --------------------------------------------
 STATUS_MIN_LEN = 36  # last fixed-offset status byte read is body[35]
 SYSTIME_MIN_LEN = 10  # system-time body reads body[1] through body[9]
@@ -188,6 +197,7 @@ VALUE_OFF = "off"
 VALUE_FF = "ff"
 VALUE_CLOSE = "close"
 VALUE_OPEN = "open"
+VALUE_CRISP = "crisp"  # VALUE_VERSION=4 mouthfeel value that sets the crisp flag
 
 # --- Parameter-adjust TLV type bytes ----------------------------------------
 PARAM_STEAM = 0x00
@@ -234,6 +244,14 @@ FIRE_POWER_REVERSE: dict[str, int] = {v: k for k, v in FIRE_POWER_MAP.items()}
 # being merged into FIRE_POWER_MAP.
 CAMERA_FIRE_POWER_MAP: dict[int, str] = {
     value: f"fire_power_{value}" for value in range(0x0B)
+}
+# VALUE_VERSION=4 firePower16 (700ZG249 Lua L417-441) accepts both the
+# fire_power_N level names (what the V4 status decoder reports) and the legacy
+# low/medium/high names, so a write resolves either spelling. An unknown name
+# falls back to 0xFF, which the device rejects rather than acting on a guess.
+CAMERA_FIRE_POWER_REVERSE: dict[str, int] = {
+    **FIRE_POWER_REVERSE,
+    **{v: k for k, v in CAMERA_FIRE_POWER_MAP.items()},
 }
 
 WORK_STATUS_MAP: dict[int, str] = {
@@ -433,6 +451,15 @@ CAMERA_WORK_MODE_MAP: dict[int, str] = {
     0xC400: "dry",
     0xC401: "dry1",
 }
+# Reverse lookup for VALUE_VERSION=4 cooking: the camera superset emits these
+# mode names, so a V4 start-cooking frame resolves them to raw work-mode words.
+CAMERA_WORK_MODE_REVERSE: dict[str, int] = {
+    v: k for k, v in CAMERA_WORK_MODE_MAP.items()
+}
+# Sentinel emitted for an unrecognized VALUE_VERSION=4 work-mode name: a 16-bit
+# all-ones value the device rejects, rather than the Lua's raw-string
+# passthrough which would emit malformed bytes.
+WORK_MODE_UNKNOWN = 0xFFFF
 
 # Every attribute the status/system-time decoders can emit. The device class
 # builds its ``DeviceAttributes`` enum from this so the two never drift.
@@ -542,13 +569,15 @@ PARAM_U16_ATTRIBUTES = (
     "temperature_above",
     "temperature_underside",
 )
-# Numeric parameters encoded as a single byte (0..255).
-PARAM_BYTE_ATTRIBUTES = (
-    "steam_quantity",
+# Time components share one VALUE_VERSION=4 setControl block, so a single-field
+# write must preserve the others (see the device layer's V4 time seeding).
+PARAM_TIME_ATTRIBUTES = (
     "hour_set",
     "minute_set",
     "second_set",
 )
+# Numeric parameters encoded as a single byte (0..255).
+PARAM_BYTE_ATTRIBUTES = ("steam_quantity", *PARAM_TIME_ATTRIBUTES)
 PARAM_INT_ATTRIBUTES = PARAM_U16_ATTRIBUTES + PARAM_BYTE_ATTRIBUTES
 
 
@@ -649,13 +678,19 @@ class MessageQueryCameraOta(MessageX9BBase):
 class MessageSetState(MessageX9BBase):
     """X9B non-cooking state control (power, lock, light, door, ...)."""
 
-    def __init__(self, protocol_version: int) -> None:
-        """Initialize X9B state control."""
+    def __init__(self, protocol_version: int, *, status_v4: bool = False) -> None:
+        """Initialize X9B state control.
+
+        ``status_v4`` selects the VALUE_VERSION=4 ``notWorkModeControl`` body,
+        which is shorter than the V1/V2 state frame and carries no camera,
+        screen-brightness, volume or hot-wind field.
+        """
         super().__init__(
             protocol_version=protocol_version,
             message_type=MessageType.set,
             body_type=ListTypes.X01,
         )
+        self._status_v4 = status_v4
         self.power: bool | None = None
         self.work_status: str | None = None
         self.lock: bool | None = None
@@ -688,6 +723,23 @@ class MessageSetState(MessageX9BBase):
 
     @property
     def _body(self) -> bytearray:
+        if self._status_v4:
+            # VALUE_VERSION=4 notWorkModeControl (700ZG249 Lua): an 8-byte frame
+            # of status, child lock, oven light and door. Byte 4 (camera) and
+            # the trailing two bytes are fixed 0xFF; this layout has no
+            # screen-brightness, volume or hot-wind field.
+            return bytearray(
+                [
+                    SUBCMD_STATE,
+                    self._status_byte(),
+                    self._on_off_byte(self.lock),
+                    self._on_off_byte(self.furnace_light),
+                    UNCHANGED,
+                    self._door_byte(),
+                    UNCHANGED,
+                    UNCHANGED,
+                ],
+            )
         return bytearray(
             [
                 SUBCMD_STATE,
@@ -710,13 +762,19 @@ class MessageSetState(MessageX9BBase):
 class MessageSetParam(MessageX9BBase):
     """X9B live parameter adjustment (TLV list)."""
 
-    def __init__(self, protocol_version: int) -> None:
-        """Initialize X9B parameter adjustment."""
+    def __init__(self, protocol_version: int, *, status_v4: bool = False) -> None:
+        """Initialize X9B parameter adjustment.
+
+        ``status_v4`` selects the VALUE_VERSION=4 ``setControl`` encoding, which
+        fills absent time fields with 0x00 instead of the 0xFF sentinel and
+        resolves fire power through the camera ``fire_power_N`` scheme.
+        """
         super().__init__(
             protocol_version=protocol_version,
             message_type=MessageType.set,
             body_type=ListTypes.X01,
         )
+        self._status_v4 = status_v4
         self.steam_quantity: int | None = None
         self.hour_set: int | None = None
         self.minute_set: int | None = None
@@ -736,22 +794,33 @@ class MessageSetParam(MessageX9BBase):
             or self.minute_set is not None
             or self.second_set is not None
         ):
-            # Encode each omitted field with the protocol's "leave unchanged"
+            # V1/V2 encode each omitted field with the 0xFF "leave unchanged"
             # sentinel so writing one field (e.g. minute_set) does not reset the
-            # others to zero on the device.
+            # others. VALUE_VERSION=4 setControl has no leave-unchanged sentinel:
+            # it sends a full h/m/s set (700ZG249 Lua setControl time block), so
+            # an absent field falls back to 0x00. The device layer seeds the
+            # sibling fields from current state on a single-field V4 write
+            # (_seed_v4_sibling_time), so this 0x00 fallback only applies when a
+            # component is genuinely unknown.
+            time_fill = 0x00 if self._status_v4 else UNCHANGED
             params.append(
                 [
                     PARAM_TIME,
-                    UNCHANGED if self.hour_set is None else self.hour_set,
-                    UNCHANGED if self.minute_set is None else self.minute_set,
-                    UNCHANGED if self.second_set is None else self.second_set,
+                    time_fill if self.hour_set is None else self.hour_set,
+                    time_fill if self.minute_set is None else self.minute_set,
+                    time_fill if self.second_set is None else self.second_set,
                 ],
             )
         if self.fire_power is not None:
+            # VALUE_VERSION=4 names fire-power levels fire_power_0..10; V1/V2 use
+            # the legacy low/medium/high names (700ZG249 Lua firePower16).
+            fire_power_reverse = (
+                CAMERA_FIRE_POWER_REVERSE if self._status_v4 else FIRE_POWER_REVERSE
+            )
             params.append(
                 [
                     PARAM_FIRE_POWER,
-                    FIRE_POWER_REVERSE.get(self.fire_power, UNCHANGED),
+                    fire_power_reverse.get(self.fire_power, UNCHANGED),
                 ],
             )
         if self.temperature is not None:
@@ -809,6 +878,7 @@ class CookingStep:
         self.temperature_underside: int | None = None
         self.probe_temperature: int | None = None
         self.steam_quantity: int | None = None
+        self.mouthfeel: str | None = None
         self.weight: int | None = None
         self.people_number: int | None = None
         self.workend: str | None = None
@@ -876,17 +946,119 @@ class CookingStep:
             ],
         )
 
+    def encode_v4(self) -> bytearray:
+        """Encode this step as the VALUE_VERSION=4 single-step block.
+
+        Returns the 22-byte region body[5..26] of the 700ZG249 Lua
+        ``singleCooking`` frame; :class:`MessageSetCooking` prepends the
+        sub-command, cloud-menu id and the single-step flag. The V4 flag byte
+        carries only pre-heat and probe presence; turntable and hot-wind have
+        no slot in this layout and are ignored.
+        """
+        flags = 0
+        if self.pre_heat:
+            flags |= COOK_FLAG_PREHEAT
+        if self.probe_temperature is not None:
+            flags |= COOK_FLAG_PROBE
+        # V4 uses the camera work-mode superset. An unknown name becomes the
+        # WORK_MODE_UNKNOWN sentinel so the device rejects it, rather than the
+        # Lua's raw-string passthrough which would emit malformed bytes.
+        mode_high, mode_low = _split_u16(
+            CAMERA_WORK_MODE_REVERSE.get(self.work_mode or "", WORK_MODE_UNKNOWN),
+        )
+        fire_power = (
+            CAMERA_FIRE_POWER_REVERSE.get(self.fire_power, UNCHANGED)
+            if self.fire_power is not None
+            else UNCHANGED
+        )
+        above_high, above_low = self._v4_above_bytes()
+        if self.temperature_underside is not None:
+            underside_high, underside_low = _split_u16(self.temperature_underside)
+        else:
+            underside_high, underside_low = UNCHANGED, UNCHANGED
+        if self.probe_temperature is not None:
+            probe_high, probe_low = _split_u16(self.probe_temperature)
+        else:
+            probe_high, probe_low = 0x00, 0x00
+        # The steam byte carries the steam quantity with the crisp mouthfeel in
+        # bit 6 (0x40), mirroring the decoder's _bit(steam, CAMERA_MOUTHFEEL_BIT)
+        # read. Emit the 0xFF leave-unchanged sentinel only when neither applies;
+        # crisp without a steam quantity still encodes (0x00 | 0x40 = 0x40), and
+        # a steam quantity without crisp keeps its plain value.
+        if self.steam_quantity is None and self.mouthfeel != VALUE_CRISP:
+            steam = UNCHANGED
+        else:
+            steam = self.steam_quantity if self.steam_quantity is not None else 0x00
+            if self.mouthfeel == VALUE_CRISP:
+                steam |= 1 << CAMERA_MOUTHFEEL_BIT
+        if self.weight is not None:
+            portion = self.weight // WEIGHT_SCALE
+        elif self.people_number is not None:
+            portion = self.people_number
+        else:
+            portion = UNCHANGED
+        return bytearray(
+            [
+                flags,
+                mode_high,
+                mode_low,
+                UNCHANGED if self.work_hour is None else self.work_hour,
+                UNCHANGED if self.work_minute is None else self.work_minute,
+                UNCHANGED if self.work_second is None else self.work_second,
+                fire_power,
+                above_high,
+                above_low,
+                underside_high,
+                underside_low,
+                probe_high,
+                probe_low,
+                steam,
+                portion,
+                UNCHANGED,  # body[20] fixed padding
+                0x00,  # body[21]
+                UNCHANGED,  # body[22] fixed padding
+                UNCHANGED,  # body[23] fixed padding
+                UNCHANGED,  # body[24] fixed padding
+                0x00,  # body[25]
+                0x00,  # body[26]
+            ],
+        )
+
+    def _v4_above_bytes(self) -> tuple[int, int]:
+        """Resolve the VALUE_VERSION=4 above/overall temperature bytes [12-13].
+
+        Precedence mirrors the 700ZG249 Lua singleCooking (L552-573): the
+        work-mode special cases override a plain ``temperature``, and an
+        explicit ``temperature_above`` overrides both. Absent values stay 0xFF.
+        """
+        if self.temperature is not None:
+            high, low = _split_u16(self.temperature)
+        else:
+            high, low = UNCHANGED, UNCHANGED
+        fixed = V4_FIXED_TEMP_MODES.get(self.work_mode or "")
+        if fixed is not None:
+            high, low = 0x00, fixed
+        if self.temperature_above is not None:
+            high, low = _split_u16(self.temperature_above)
+        return high, low
+
 
 class MessageSetCooking(MessageX9BBase):
     """X9B start-cooking control (single or multi-step)."""
 
-    def __init__(self, protocol_version: int) -> None:
-        """Initialize X9B cooking control."""
+    def __init__(self, protocol_version: int, *, status_v4: bool = False) -> None:
+        """Initialize X9B cooking control.
+
+        ``status_v4`` selects the VALUE_VERSION=4 single-step ``singleCooking``
+        body. Multi-step recipes are not yet supported on that layout and are
+        rejected (:class:`ValueOutOfRange`) rather than truncated to step one.
+        """
         super().__init__(
             protocol_version=protocol_version,
             message_type=MessageType.set,
             body_type=ListTypes.X01,
         )
+        self._status_v4 = status_v4
         self.cloudmenuid: int = 0
         self.stepnum_start: int = 1
         self.steps: list[CookingStep] = []
@@ -896,6 +1068,22 @@ class MessageSetCooking(MessageX9BBase):
         menu_high = (self.cloudmenuid // (BYTE_BASE * BYTE_BASE)) & BYTE_MASK
         menu_mid = (self.cloudmenuid // BYTE_BASE) & BYTE_MASK
         menu_low = self.cloudmenuid & BYTE_MASK
+        if self._status_v4:
+            # VALUE_VERSION=4 singleCooking (700ZG249 Lua L514-623): a 27-byte
+            # body of sub-command, 24-bit cloud-menu id, the single-step flag
+            # and the 22-byte step block. Only single-step starts are encoded;
+            # reject a multi-step recipe rather than silently sending step one.
+            if len(self.steps) > 1:
+                raise ValueOutOfRange(
+                    "[x9b] VALUE_VERSION=4 cooking supports a single step, "
+                    f"got {len(self.steps)}",
+                )
+            step = self.steps[0] if self.steps else CookingStep()
+            body = bytearray(
+                [SUBCMD_COOKING, menu_high, menu_mid, menu_low, SINGLE_STEP_FLAG],
+            )
+            body.extend(step.encode_v4())
+            return body
         total = len(self.steps)
         body = bytearray([SUBCMD_COOKING, menu_high, menu_mid, menu_low])
         if total <= 1:

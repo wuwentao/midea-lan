@@ -31,10 +31,31 @@ class E2SubType(IntEnum):
 
     T82 = 82
     T85 = 85
+    T123 = 123
+    T255 = 255
     T36353 = 36353
 
 
 _LOGGER = logging.getLogger(__name__)
+
+# T_0000_E2_24.lua labels body byte 26 bit 0 as bottom_heat and bit 1 as
+# top_heat. Model 510003CN subtype 255 reports those two heater states in the
+# opposite physical order. Keep the correction limited to the verified device.
+# https://github.com/wuwentao/midea_ac_lan/issues/1264
+TANK_HEAT_REVERSED_KEYS = frozenset({("510003CN", E2SubType.T255)})
+
+# The SmartHome plugin maps 510003BJ to its ed3 profile. Its power and
+# temperature controls are separate; this opt-in refresh is only for the
+# firmware identified in midea_ac_lan issue 1292.
+POWER_ON_TEMPERATURE_REFRESH_KEYS = frozenset({("510003BJ", E2SubType.T255)})
+E2_TEMPERATURE_MIN = 30.0
+E2_TEMPERATURE_MAX = 75.0
+
+# The official plugin exposes model 51032DV5 subtype 123 through its doubleTank
+# control. T_0000_E2_24.lua maps that control to one_egg/two_egg (property 0x19)
+# instead of half_heat/whole_heat (property 0x04).
+# https://github.com/wuwentao/midea_ac_lan/issues/427
+DOUBLE_TANK_MODE_KEYS = frozenset({("51032DV5", E2SubType.T123)})
 
 
 class DeviceAttributes(StrEnum):
@@ -178,9 +199,30 @@ class MideaE2Device(MideaDevice):
         """Midea E2 device build query."""
         return [MessageQuery(self._message_protocol_version)]
 
+    def _fix_tank_heat(self, message: MessageE2Response) -> None:
+        """Correct reversed tank-heater states for verified devices."""
+        if (
+            (str(self.model), int(self.subtype)) not in TANK_HEAT_REVERSED_KEYS
+            or not hasattr(message, "bottom_heat")
+            or not hasattr(message, "top_heat")
+        ):
+            return
+        message.bottom_heat, message.top_heat = message.top_heat, message.bottom_heat
+
+    def _fix_double_tank_mode(self, message: MessageE2Response) -> None:
+        """Map one_egg/two_egg status to the public whole-tank attribute."""
+        if (str(self.model), int(self.subtype)) not in DOUBLE_TANK_MODE_KEYS:
+            return
+        one_egg = getattr(message, "one_egg", None)
+        two_egg = getattr(message, "two_egg", None)
+        if one_egg or two_egg:
+            message.whole_tank_heating = bool(two_egg)  # type: ignore[attr-defined]
+
     def process_message(self, msg: bytes) -> dict[str, Any]:
         """Midea E2 device process message."""
         message = MessageE2Response(msg)
+        self._fix_tank_heat(message)
+        self._fix_double_tank_mode(message)
         _LOGGER.debug("[%s] Received: %s", self.device_id, message)
         new_status = {}
         for status in self._attributes:
@@ -219,6 +261,45 @@ class MideaE2Device(MideaDevice):
         message.variable_heating = self._attributes[DeviceAttributes.variable_heating]
         return message
 
+    def _make_new_protocol_temperature(self, value: float) -> NewProtocolSet:
+        """Build a plugin-compatible partial temperature command."""
+        message = NewProtocolSet(self._message_protocol_version)
+        message.target_temperature = value * 2 if self._precision_halves else value
+        return message
+
+    def _power_on_with_temperature_refresh(self) -> None:
+        """Work around the verified 510003BJ power-on heating state machine."""
+        power = MessagePower(self._message_protocol_version)
+        power.power = True
+        self.build_send(power)
+
+        target = self._attributes[DeviceAttributes.target_temperature]
+        if not isinstance(target, int | float) or not math.isfinite(target):
+            _LOGGER.warning(
+                "[%s] Cannot refresh target temperature after power-on: %r",
+                self.device_id,
+                target,
+            )
+            return
+        step = self._temperature_step or self._default_temperature_step
+        # New-protocol temperature payloads use an integer Celsius byte unless
+        # half-degree precision is enabled. Keep a positive custom step
+        # distinguishable after serialization so the refresh changes the wire
+        # value (the plugin uses a one-degree picker for this model).
+        if step > 0 and not self._precision_halves:
+            step = max(step, 1.0)
+        refreshed = target - step if target >= E2_TEMPERATURE_MAX else target + step
+        refreshed = max(E2_TEMPERATURE_MIN, min(E2_TEMPERATURE_MAX, refreshed))
+        if refreshed == target:
+            _LOGGER.warning(
+                "[%s] Cannot refresh target temperature at the configured limit: %s",
+                self.device_id,
+                target,
+            )
+            return
+        self.build_send(self._make_new_protocol_temperature(refreshed))
+        self.build_send(self._make_new_protocol_temperature(target))
+
     def set_attribute(self, attr: str, value: bool | float | str) -> None:
         """Midea E2 device set attribute."""
         message: MessagePower | MessageSet | NewProtocolSet | None = None
@@ -231,8 +312,24 @@ class MideaE2Device(MideaDevice):
             if self._precision_halves and attr == DeviceAttributes.target_temperature:
                 value = value * 2
             if attr == DeviceAttributes.power:
+                if (
+                    bool(value)
+                    and not self._attributes[DeviceAttributes.power]
+                    and self._normalize_old_protocol(self._old_protocol)
+                    == OldProtocol.false
+                    and (str(self.model), int(self.subtype))
+                    in POWER_ON_TEMPERATURE_REFRESH_KEYS
+                ):
+                    self._power_on_with_temperature_refresh()
+                    return
                 message = MessagePower(self._message_protocol_version)
                 message.power = bool(value)
+            elif (
+                attr == DeviceAttributes.whole_tank_heating
+                and (str(self.model), int(self.subtype)) in DOUBLE_TANK_MODE_KEYS
+            ):
+                message = NewProtocolSet(self._message_protocol_version)
+                message.double_tank_heating = bool(value)
             elif old_protocol == OldProtocol.true:
                 message = self.make_message_set()
                 if not hasattr(message, str(attr)):

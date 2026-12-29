@@ -4,9 +4,11 @@ import pytest
 
 from midealan.const import ProtocolVersion
 from midealan.devices.b3.message import (
+    CONTROL_UNSET,
     B3MessageBody24,
     MessageB3Base,
     MessageQuery,
+    MessageSet,
 )
 from midealan.message import ListTypes, MessageType
 
@@ -32,6 +34,35 @@ class TestMessageQuery:
         """Test query body contains only the body type."""
         msg = MessageQuery(protocol_version=ProtocolVersion.V1)
         assert msg.body == bytearray([0x31])
+
+
+class TestMessageSet:
+    """Test B3 control message."""
+
+    def test_default_body_is_all_unset(self) -> None:
+        """Test all 19 body bytes default to 0xFF."""
+        msg = MessageSet(protocol_version=ProtocolVersion.V3)
+        assert msg.message_type == MessageType.set
+        assert msg.body_type == ListTypes.X21
+        assert msg.body == bytearray([0x21] + [CONTROL_UNSET] * 19)
+
+    def test_override_bytes(self) -> None:
+        """Test selective byte overrides keep remaining bytes unset."""
+        msg = MessageSet(
+            protocol_version=ProtocolVersion.V3,
+            values={0: 0x02, 1: 0x17},
+        )
+        body = msg.body
+        assert len(body) == 20
+        assert body[0] == 0x21
+        assert body[1] == 0x02
+        assert body[2] == 0x17
+        assert body[3:] == bytearray([CONTROL_UNSET] * 17)
+
+    def test_out_of_range_offset(self) -> None:
+        """Test out-of-range control offset raises."""
+        with pytest.raises(ValueError, match="out of range"):
+            MessageSet(protocol_version=ProtocolVersion.V3, values={19: 0x01})
 
 
 class TestB3MessageBody24:

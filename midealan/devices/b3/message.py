@@ -16,6 +16,40 @@ X31_BOTTOM_COMPARTMENT_REMAINING_BYTE = 24
 X31_MIDDLE_COMPARTMENT_REMAINING_BYTE = 25
 X31_TOP_COMPARTMENT_REMAINING_BYTE = 23
 
+# Control frame (MessageType.set / ListTypes.X21) byte offsets relative to
+# MessageSet._body (body[0] is the body_type 0x21, so _body[0] == body[1]).
+# Verified against lua/0xB3/T_0000_B3_0090Q15S_2022012701.lua
+# (assembleByteFromControlJson) and live V3 frames from model 0090Q15S.
+CONTROL_UNSET = 0xFF  # 0xFF means "leave this byte unchanged" on the appliance
+CONTROL_BODY_LENGTH = 19  # msgBytes[12..30] of the Lua control frame
+TOP_STATUS_BYTE = 0
+TOP_MODE_BYTE = 1
+BOTTOM_STATUS_BYTE = 5
+BOTTOM_MODE_BYTE = 6
+MIDDLE_STATUS_BYTE = 11
+MIDDLE_MODE_BYTE = 12
+LOCK_BYTE = 10
+
+# Work-status values accepted in the control frame's status bytes.
+STATUS_CODES: dict[str, int] = {
+    "off": 0x00,
+    "standby": 0x01,
+    "working": 0x02,
+}
+
+# Program codes calibrated from live frames of model 0090Q15S.
+# The Lua protocol only carries a raw mode byte; the human labels below are
+# specific to this dish sterilizer and are exposed as select options by
+# midea_ac_lan.
+MODE_NAMES: dict[int, str] = {
+    0x00: "off",
+    0x02: "dry",
+    0x03: "high_temp_disinfect",
+    0x17: "clean",
+    0x1A: "long_storage",
+}
+MODE_CODES: dict[str, int] = {name: code for code, name in MODE_NAMES.items()}
+
 
 class MessageB3Base(MessageRequest):
     """B3 message base."""
@@ -53,6 +87,37 @@ class MessageQuery(MessageB3Base):
     @property
     def _body(self) -> bytearray:
         return bytearray([])
+
+
+class MessageSet(MessageB3Base):
+    """B3 control message (set / X21).
+
+    The 19-byte body maps to ``msgBytes[12..30]`` of the Lua protocol.  Every
+    byte defaults to ``0xFF`` ("unchanged") so a control frame only modifies
+    the specific fields supplied in ``values``, keyed by their byte offset.
+    """
+
+    def __init__(
+        self,
+        protocol_version: int,
+        values: dict[int, int] | None = None,
+    ) -> None:
+        """Initialize B3 message set with optional {offset: value} overrides."""
+        super().__init__(
+            protocol_version=protocol_version,
+            message_type=MessageType.set,
+            body_type=ListTypes.X21,
+        )
+        self._values = bytearray([CONTROL_UNSET] * CONTROL_BODY_LENGTH)
+        for offset, value in (values or {}).items():
+            if not 0 <= offset < CONTROL_BODY_LENGTH:
+                msg = f"[b3] control offset out of range: {offset}"
+                raise ValueError(msg)
+            self._values[offset] = value
+
+    @property
+    def _body(self) -> bytearray:
+        return self._values
 
 
 class B3MessageBody00(MessageBody):

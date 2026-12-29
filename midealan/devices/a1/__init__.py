@@ -8,11 +8,19 @@ from typing import Any, ClassVar, Unpack
 from midealan.const import DeviceType
 from midealan.device import MideaDevice, MideaDeviceInitKwargs
 
-from .message import GroupOneQuery, MessageA1Response, MessageQuery, MessageSet
+from .message import (
+    MIN_TARGET_HUMIDITY,
+    GroupOneQuery,
+    MessageA1Response,
+    MessageQuery,
+    MessageSet,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 INITIAL_FAN_SPEED = 60
+DEFAULT_HUMIDITY_STEP = 1.0
+MAX_TARGET_HUMIDITY = 85.0
 GROUP_ONE_PROFILE_MODEL = "00000Q1A"
 GROUP_ONE_PROFILE_SUBTYPE = 41377
 
@@ -37,6 +45,8 @@ class DeviceAttributes(StrEnum):
     filter_cleaning_reminder = "filter_cleaning_reminder"
     compressor = "compressor"
     evaporator_temperature = "evaporator_temperature"
+    # Write-only: clears the filter cleaning reminder; never reported back.
+    filter_reset = "filter_reset"
 
 
 class MideaA1Device(MideaDevice):
@@ -109,6 +119,7 @@ class MideaA1Device(MideaDevice):
         self._pump_enable = False
         self._speeds = self._default_speeds
         self._modes = self._default_modes
+        self._humidity_step = DEFAULT_HUMIDITY_STEP
         self.set_customize(customize)
 
     @property
@@ -125,6 +136,11 @@ class MideaA1Device(MideaDevice):
     def water_level_sets(self) -> list[str]:
         """Midea A1 device water level options."""
         return MideaA1Device._water_level_sets
+
+    @property
+    def humidity_step(self) -> float:
+        """Midea A1 target humidity step (for UI / customize)."""
+        return self._humidity_step
 
     def build_query(self) -> list[MessageQuery | GroupOneQuery]:
         """Midea A1 device build query."""
@@ -212,7 +228,13 @@ class MideaA1Device(MideaDevice):
             ]
         else:
             message.fan_speed = 40
-        message.target_humidity = self._attributes[DeviceAttributes.target_humidity]
+        target_humidity = self._attributes[DeviceAttributes.target_humidity]
+        if isinstance(target_humidity, int | float) and not isinstance(
+            target_humidity,
+            bool,
+        ):
+            target_humidity = self._normalize_target_humidity(target_humidity)
+        message.target_humidity = target_humidity
         message.swing = self._attributes[DeviceAttributes.swing]
         message.anion = self._attributes[DeviceAttributes.anion]
         message.pump = self._attributes[DeviceAttributes.pump]
@@ -225,6 +247,10 @@ class MideaA1Device(MideaDevice):
     def set_attribute(self, attr: str, value: bool | float | str) -> None:
         """Midea A1 device set attribute."""
         if attr in self._group_one_attributes:
+            return
+        if attr == DeviceAttributes.filter_reset:
+            if value:
+                self.reset_filter()
             return
         if attr == DeviceAttributes.prompt_tone:
             self._attributes[DeviceAttributes.prompt_tone] = value
@@ -242,18 +268,54 @@ class MideaA1Device(MideaDevice):
             elif attr == DeviceAttributes.water_level_set:
                 if value in MideaA1Device._water_level_sets:
                     message.water_level_set = int(value)
+            elif (
+                attr == DeviceAttributes.target_humidity
+                and isinstance(
+                    value,
+                    int | float,
+                )
+                and not isinstance(value, bool)
+            ):
+                # Some A1 dehumidifiers accept target humidity only in 5% steps.
+                # Round before serializing byte 7 so direct library callers and
+                # integrations without native humidifier-step support behave the
+                # same way.
+                message.target_humidity = self._normalize_target_humidity(value)
             else:
                 setattr(message, str(attr), value)
             self.build_send(message)
 
+    def _normalize_target_humidity(self, value: float) -> int:
+        """Round a numeric target humidity to the configured whole-percent step."""
+        step = int(self._humidity_step)
+        humidity = int((float(value) / step) + 0.5) * step
+        if step > DEFAULT_HUMIDITY_STEP:
+            minimum = int(MIN_TARGET_HUMIDITY)
+            maximum = int(MAX_TARGET_HUMIDITY)
+            first_valid_step = ((minimum + step - 1) // step) * step
+            last_valid_step = (maximum // step) * step
+            humidity = max(first_valid_step, min(last_valid_step, humidity))
+        return humidity
+
+    def reset_filter(self) -> None:
+        """Send the one-shot filter cleaning reminder reset command.
+
+        The packet carries the current cached settings, so only the filter
+        control bit (Lua ``filter_value``) changes on the appliance.
+        """
+        message = self.make_message_set()
+        message.filter_reset = True
+        self.build_send(message)
+
     def set_customize(self, customize: str) -> None:
         """Midea A1 Device set customize."""
         self._speeds = self._default_speeds
+        self._humidity_step = DEFAULT_HUMIDITY_STEP
         if customize and len(customize) > 0:
             try:
                 params = json.loads(customize)
                 if params:
-                    to_update = {}
+                    to_update: dict[str, Any] = {}
                     if "speeds" in params:
                         self._speeds = {}
                         speeds = {}
@@ -276,6 +338,23 @@ class MideaA1Device(MideaDevice):
                         prompt_tone = params["prompt_tone"]
                         self._attributes[DeviceAttributes.prompt_tone] = prompt_tone
                         to_update[DeviceAttributes.prompt_tone.value] = prompt_tone
+                    if "humidity_step" in params:
+                        step = params.get("humidity_step")
+                        if (
+                            isinstance(step, int | float)
+                            and not isinstance(step, bool)
+                            and float(step).is_integer()
+                            and float(step) >= DEFAULT_HUMIDITY_STEP
+                            and float(step) <= MAX_TARGET_HUMIDITY
+                        ):
+                            self._humidity_step = float(step)
+                            to_update["humidity_step"] = self._humidity_step
+                        else:
+                            _LOGGER.error(
+                                "[%s] Unsupported humidity_step for A1: %s",
+                                self.device_id,
+                                step,
+                            )
                     if to_update:
                         self.update_all(to_update)
                 if (

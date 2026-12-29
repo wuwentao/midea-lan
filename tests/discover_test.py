@@ -326,9 +326,9 @@ class TestParseDiscoverResponse:
 
         A ``udp_version >= 4`` device broadcasts a bare 5a5a datagram, but its
         serial/model bytes are PBKDF2-encrypted (undecryptable without the
-        app's AP private key) and its TCP control channel still needs the
-        token-authenticated V3 transport. So the identity is dropped and the
-        reported protocol is promoted from V2 to V3.
+        app's AP private key) and its TCP control channel needs the cert/ECDH
+        transport. So the identity is dropped and the reported connection
+        generation is promoted from V2 to V3.
         """
         binary_sn = bytes(range(0x80, 0xA0))  # encrypted, non-ASCII serial bytes
         reply = bytearray(_build_reply(sn=binary_sn))

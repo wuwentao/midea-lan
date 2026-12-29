@@ -626,6 +626,10 @@ class TestMessageC3Response:
             ("20b0", 35, "1234", "odu_voltage", 0x1234),
             ("20b0", 37, "1234", "exv_current", 0x1234),
             ("20b0", 39, "0c", "odu_model", 12),
+            ("20b0", 59, "00", "defrost_state", False),
+            ("20b0", 59, "01", "defrost_state", True),
+            ("20b0", 59, "02", "defrost_state", None),
+            ("20b0", 59, "ff", "defrost_state", None),
             ("20b0", 82, "00", "sv3_open", False),
             ("20b0", 82, "01", "sv3_open", True),
             ("20b0", 82, "02", "sv3_open", None),
@@ -3834,6 +3838,57 @@ def test_ibh_runtime_20a0_sparse_tlv() -> None:
     )
     assert A.ibh1_total_run_time_20a0_raw not in status
     assert d.attributes[A.ibh1_total_run_time_20a0_raw] == 0x12345678
+
+
+@pytest.mark.parametrize(
+    ("model", "command", "fmt", "kind"),
+    [
+        ("17100007", "20b0", 1, MessageType.query),
+        ("17100007", "20b0", 2, MessageType.notify1),
+        ("17100007", "20b0", 0, MessageType.set),
+        ("17100003", "20b0", 0, MessageType.notify1),
+        ("171000AU", "20b0", 0, MessageType.query),
+        ("17100007", "2f10", 0, MessageType.notify1),
+    ],
+)
+def test_defrost_state_rejects_unverified_frames(
+    model: str,
+    command: str,
+    fmt: int,
+    kind: MessageType,
+) -> None:
+    """Only verified sequential 20B0 reports supply defrost state."""
+    body = bytearray(92)
+    body[1:3] = bytes.fromhex(command)
+    body[7] = fmt
+    body[59] = 1
+    response = MessageC3Response(frame(bytes(body), kind), model=model)
+    assert not hasattr(response, "defrost_state")
+
+
+def test_defrost_state_is_independent_of_valve_output() -> None:
+    """Expose the operating state without overwriting the valve attribute."""
+    d = device()
+    body = bytearray(92)
+    body[1:3] = bytes.fromhex("20b0")
+    body[59] = 1
+    status = d.process_message(frame(bytes(body), MessageType.query))
+    assert status[A.defrost_state] is True
+    assert A.defrost_valve_on not in status
+    assert d.attributes[A.defrost_valve_on] is None
+
+    status = d.process_message(frame(bytes(body[:59]), MessageType.notify1))
+    assert A.defrost_state not in status
+    assert d.attributes[A.defrost_state] is True
+
+    body[59] = 0xFF
+    status = d.process_message(frame(bytes(body), MessageType.notify1))
+    assert status[A.defrost_state] is None
+
+    body[59] = 0
+    status = d.process_message(frame(bytes(body), MessageType.notify1))
+    assert status[A.defrost_state] is False
+    assert d.attributes[A.defrost_state] is False
 
 
 def test_sparse_invalid_and_partial_fields() -> None:

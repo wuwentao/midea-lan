@@ -964,6 +964,7 @@ C3_20B0_ODU_COMP_CURRENT_OFFSET = 33
 C3_20B0_ODU_VOLTAGE_OFFSET = 35
 C3_20B0_EXV_CURRENT_OFFSET = 37
 C3_20B0_ODU_MODEL_OFFSET = 39
+C3_20B0_DEFROST_STATE_OFFSET = 59
 C3_20B0_SV3_OPEN_OFFSET = 82
 C3_20B0_IBH2_ON_OFFSET = 90
 C3_20B0_IBH1_ON_OFFSET = 91
@@ -1789,6 +1790,10 @@ class C3X0020B0TelemetryBody(MessageBody):
 
     def _parse_output_states(self, body: bytearray) -> None:
         """Decode optional sequential SV3 and IBH output states."""
+        if body[FORMAT_OFFSET] == 0 and len(body) > C3_20B0_DEFROST_STATE_OFFSET:
+            self.defrost_state = _parse_c3_x00_on_off(
+                body[C3_20B0_DEFROST_STATE_OFFSET],
+            )
         if body[FORMAT_OFFSET] == 0 and len(body) > C3_20B0_SV3_OPEN_OFFSET:
             self.sv3_open = _parse_c3_x00_on_off(body[C3_20B0_SV3_OPEN_OFFSET])
         if body[FORMAT_OFFSET] == 0:
@@ -2365,6 +2370,7 @@ class MessageC3Response(MessageResponse):
     run_valve_on: bool
     aux_heat_on: bool
     defrost_valve_on: bool
+    defrost_state: bool | None
     fact_req_solar_on: bool
     fact_req_ther_cool_on: bool
     cool_run: bool

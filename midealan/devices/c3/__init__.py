@@ -150,6 +150,7 @@ class DeviceAttributes(StrEnum):
     run_valve_on = "run_valve_on"
     aux_heat_on = "aux_heat_on"
     defrost_valve_on = "defrost_valve_on"
+    defrost_state = "defrost_state"
     fact_req_solar_on = "fact_req_solar_on"
     fact_req_ther_cool_on = "fact_req_ther_cool_on"
     cool_run = "cool_run"
@@ -373,6 +374,7 @@ class MideaC3Device(MideaDevice):
                 DeviceAttributes.run_valve_on: None,
                 DeviceAttributes.aux_heat_on: None,
                 DeviceAttributes.defrost_valve_on: None,
+                DeviceAttributes.defrost_state: None,
                 DeviceAttributes.fact_req_solar_on: None,
                 DeviceAttributes.fact_req_ther_cool_on: None,
                 DeviceAttributes.cool_run: None,

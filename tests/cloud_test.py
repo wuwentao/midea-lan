@@ -228,6 +228,51 @@ async def test_v1_get_cloud_keys_includes_method0(cloud_name: str) -> None:
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cloud_name",
+    ["Midea Air", "NetHome Plus", "Ariston Clima", "Toshiba Iolife"],
+)
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        {},
+        [],
+        {"errorCode": None},
+        {"errorCode": "invalid"},
+        {"errorCode": False},
+        {"errorCode": 0.5},
+    ],
+)
+async def test_legacy_method0_malformed_reply_keeps_primary(
+    cloud_name: str,
+    malformed: object,
+) -> None:
+    """An invalid method 0 envelope must not discard the method 1 match."""
+    entry = {"udpId": UDP_IDS[1], "token": "TOKEN", "key": "KEY"}
+    if isinstance(malformed, dict):
+        # Even a matching credential must be ignored when the status is invalid.
+        malformed = {
+            **malformed,
+            "result": {"tokenlist": [{**entry, "udpId": UDP_IDS[0]}]},
+        }
+    response = Mock()
+    response.read = AsyncMock(
+        side_effect=[
+            json.dumps({"errorCode": "0", "result": {"tokenlist": [entry]}}).encode(),
+            b'{"errorCode": 0, "result": {"tokenlist": []}}',
+            json.dumps(malformed).encode(),
+        ],
+    )
+    session = Mock()
+    session.request = AsyncMock(return_value=response)
+    cloud = get_midea_cloud(cloud_name, session, "account", "password")
+    assert isinstance(cloud, MideaAirCloud)
+
+    assert await cloud.get_cloud_keys(100) == {1: {"token": "token", "key": "key"}}
+    assert response.read.await_count == 3
+
+
 class CloudTest(IsolatedAsyncioTestCase):
     """Cloud test case."""
 

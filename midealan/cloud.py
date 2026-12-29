@@ -1711,7 +1711,14 @@ class MideaAirCloud(MideaCloud):
         if response is None:
             # No reply arrived after all retries; already logged above.
             return None
-        error_code = int(response["errorCode"])
+        # A malformed reply for one UDP ID must not discard earlier matches.
+        raw_code = response.get("errorCode") if isinstance(response, dict) else None
+        if isinstance(raw_code, bool) or not isinstance(raw_code, (int, str)):
+            return None
+        try:
+            error_code = int(raw_code)
+        except ValueError:
+            return None
         if error_code == 0:
             if "result" in response:
                 return cast("dict[str, Any]", response["result"])

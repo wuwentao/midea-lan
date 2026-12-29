@@ -698,6 +698,14 @@ class TestMessageC3Response:
             ("2f10", 150, "01", "pump_d_running", True),
             ("2f10", 157, "456789ab", "fan_total_run_time", 0x456789AB),
             ("2f10", 161, "56789abc", "pump_i_total_run_time", 0x56789ABC),
+            ("2f10", 165, "00000000", "ibh1_total_run_time", 0),
+            ("2f10", 165, "12345678", "ibh1_total_run_time", 0x12345678),
+            ("2f10", 165, "fffffffe", "ibh1_total_run_time", 0xFFFFFFFE),
+            ("2f10", 165, "ffffffff", "ibh1_total_run_time", None),
+            ("2f10", 169, "00000000", "ibh2_total_run_time", 0),
+            ("2f10", 169, "12345678", "ibh2_total_run_time", 0x12345678),
+            ("2f10", 169, "fffffffe", "ibh2_total_run_time", 0xFFFFFFFE),
+            ("2f10", 169, "ffffffff", "ibh2_total_run_time", None),
         ],
     )
     @pytest.mark.parametrize("complete", [False, True], ids=["short", "complete"])
@@ -3736,6 +3744,96 @@ def test_sequential_buffer_probe_capabilities_remain_private() -> None:
         "_tbt2_probe_enabled": True,
         "_tbt1_probe_enabled": True,
     }
+
+
+@pytest.mark.parametrize(
+    ("command", "first_offset", "second_offset", "names"),
+    [
+        ("2f10", 165, 169, (A.ibh1_total_run_time, A.ibh2_total_run_time)),
+        (
+            "20a0",
+            58,
+            62,
+            (A.ibh1_total_run_time_20a0_raw, A.ibh2_total_run_time_20a0_raw),
+        ),
+    ],
+)
+def test_ibh_runtime_counters(
+    command: str,
+    first_offset: int,
+    second_offset: int,
+    names: tuple[A, A],
+) -> None:
+    """Keep independent raw counts and distinguish missing and invalid fields."""
+    d = device()
+    body = bytearray(second_offset + 4)
+    body[1:3] = bytes.fromhex(command)
+    body[first_offset : first_offset + 4] = bytes.fromhex("12345678")
+    body[second_offset : second_offset + 4] = bytes.fromhex("00000000")
+    status = d.process_message(frame(bytes(body), MessageType.query))
+    assert status[names[0]] == 0x12345678
+    assert status[names[1]] == 0
+
+    body[first_offset : first_offset + 4] = bytes.fromhex("ffffffff")
+    body[second_offset : second_offset + 4] = bytes.fromhex("01020304")
+    status = d.process_message(frame(bytes(body[:-1]), MessageType.notify1))
+    assert names[1] not in status
+    assert d.attributes[names[1]] == 0
+    if command == "2f10":
+        assert status[names[0]] is None
+    else:
+        assert names[0] not in status
+        assert d.attributes[names[0]] == 0x12345678
+
+    status = d.process_message(frame(bytes(body), MessageType.notify1))
+    assert status[names[0]] is None
+    assert status[names[1]] == 0x01020304
+    assert d.attributes[names[0]] is None
+    assert d.attributes[names[1]] == 0x01020304
+
+
+@pytest.mark.parametrize("command", ["2f10", "20a0"])
+def test_ibh_runtime_ignores_set_replies(command: str) -> None:
+    """Read-only counter updates must not come from settings acknowledgements."""
+    d = device()
+    body = bytearray(173)
+    body[1:3] = bytes.fromhex(command)
+    status = d.process_message(frame(bytes(body), MessageType.set))
+    assert A.ibh1_total_run_time not in status
+    assert A.ibh2_total_run_time not in status
+    assert A.ibh1_total_run_time_20a0_raw not in status
+    assert A.ibh2_total_run_time_20a0_raw not in status
+
+
+def test_ibh_runtime_rejects_nonsequential_2f10() -> None:
+    """A TLV or unknown format cannot supply fixed-offset 2F10 counters."""
+    d = device()
+    body = bytearray(173)
+    body[1:3] = bytes.fromhex("2f10")
+    for fmt in (1, 2):
+        body[7] = fmt
+        status = d.process_message(frame(bytes(body), MessageType.notify1))
+        assert A.ibh1_total_run_time not in status
+        assert A.ibh2_total_run_time not in status
+
+
+def test_ibh_runtime_20a0_sparse_tlv() -> None:
+    """Use the native atomic TLV parser for explicitly tagged raw counts."""
+    d = device()
+    envelope = "0020a0ffffffff01ffff"
+    status = d.process_message(
+        frame(bytes.fromhex(envelope + "00050412345678"), MessageType.query),
+    )
+    assert status[A.ibh1_total_run_time_20a0_raw] == 0x12345678
+    assert A.ibh2_total_run_time_20a0_raw not in status
+    status = d.process_message(
+        frame(
+            bytes.fromhex(envelope + "0005040000000000060401"),
+            MessageType.query,
+        ),
+    )
+    assert A.ibh1_total_run_time_20a0_raw not in status
+    assert d.attributes[A.ibh1_total_run_time_20a0_raw] == 0x12345678
 
 
 def test_sparse_invalid_and_partial_fields() -> None:

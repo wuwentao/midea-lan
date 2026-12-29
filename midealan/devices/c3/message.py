@@ -38,6 +38,7 @@ TLV_HEADER_LENGTH = 3
 INVALID_BYTE = 0xFF
 INVALID_TEMPERATURE = 0x7FFF
 INVALID_U16 = 0xFFFF
+INVALID_U32 = 0xFFFFFFFF
 TEMPERATURE_SCALE = 10
 AUTO_MODE_TAG = 28
 ERROR_CODE_TAG = 42
@@ -462,6 +463,7 @@ CONTROL_TABLES = (0x2050, 0x2070, 0x2090)
 CAPABILITY_TABLES = (ROOM_SENSOR_CAPABILITY_TABLE,)
 SLOW_TABLES = (*CAPABILITY_TABLES, *CONTROL_TABLES)
 TABLE_SIZES: dict[int, tuple[int, ...]] = {
+    0x20A0: (32,) + (4,) * 6,
     0x2050: (1,) * 12,
     0x2070: (1,) * 7,
     # Decode through Lua tag 30 so roomSensorEn, tbt2ProbeEn, and tbt1ProbeEn
@@ -475,6 +477,7 @@ TABLE_SIZES: dict[int, tuple[int, ...]] = {
     0x2F17: (1,) * 9 + (4,) * 2 + (2,) * 7 + (1,) * 49,
 }
 MIN_FIELDS = {
+    0x20A0: 7,
     0x2050: 2,
     0x2070: 2,
     ROOM_SENSOR_CAPABILITY_TABLE: 12,
@@ -489,6 +492,9 @@ MIN_FIELDS = {
 # produced_energy is delivered thermal energy in kWh. COP/EER is dimensionless.
 # DHW power state remains a separate boolean control.
 TABLE_FIELDS: dict[tuple[int, int], tuple[tuple[str, ...], str]] = {
+    # Tags 5/6 are controller counters with no confirmed time unit.
+    (0x20A0, 5): (("ibh1_total_run_time_20a0_raw",), "integer"),
+    (0x20A0, 6): (("ibh2_total_run_time_20a0_raw",), "integer"),
     (0x2F11, 6): (("heating_power_consumption",), "scaled"),
     (0x2F11, 4): (("heating_capacity",), "scaled"),
     (0x2F11, 7): (("heating_cop_eer",), "scaled"),
@@ -1039,6 +1045,8 @@ C3_2F10_IBH1_ON_OFFSET = 153
 C3_2F10_IBH2_ON_OFFSET = 154
 C3_2F10_FAN_TOTAL_RUN_TIME_OFFSET = 157
 C3_2F10_PUMP_I_TOTAL_RUN_TIME_OFFSET = 161
+C3_2F10_IBH1_TOTAL_RUN_TIME_OFFSET = 165
+C3_2F10_IBH2_TOTAL_RUN_TIME_OFFSET = 169
 C3_2F10_MIN_LENGTH = C3_2F10_TEMP_TW_OUT_OFFSET + C3_X00_U16_LENGTH
 
 
@@ -1822,6 +1830,7 @@ class C3X002F10TelemetryBody(MessageBody):
         )
         self._parse_optional_sensors(body)
         self._parse_operation(body)
+        self._parse_ibh_runtime(body)
 
     def _parse_optional_sensors(self, body: bytearray) -> None:
         """Decode complete trailing sensor, capacity, and energy fields."""
@@ -1926,6 +1935,18 @@ class C3X002F10TelemetryBody(MessageBody):
                 self.ibh1_on = _parse_c3_x00_on_off(body[C3_2F10_IBH1_ON_OFFSET])
             if len(body) > C3_2F10_IBH2_ON_OFFSET:
                 self.ibh2_on = _parse_c3_x00_on_off(body[C3_2F10_IBH2_ON_OFFSET])
+
+    def _parse_ibh_runtime(self, body: bytearray) -> None:
+        """Decode complete U32 runtime counters without assuming a unit."""
+        if body[FORMAT_OFFSET] != 0:
+            return
+        for name, offset in (
+            ("ibh1_total_run_time", C3_2F10_IBH1_TOTAL_RUN_TIME_OFFSET),
+            ("ibh2_total_run_time", C3_2F10_IBH2_TOTAL_RUN_TIME_OFFSET),
+        ):
+            if len(body) >= offset + C3_X00_U32_LENGTH:
+                value = _read_u32_be(body, offset)
+                setattr(self, name, None if value == INVALID_U32 else value)
 
 
 class C3EnergyBody(MessageBody):
@@ -2355,6 +2376,8 @@ class MessageC3Response(MessageResponse):
     comp_total_run_time: int
     fan_total_run_time: int
     pump_i_total_run_time: int
+    ibh1_total_run_time: int | None
+    ibh2_total_run_time: int | None
     unit_mode_run: int
     error_code: int | None
     error_code_description: str | None

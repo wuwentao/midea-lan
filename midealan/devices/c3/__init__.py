@@ -161,6 +161,10 @@ class DeviceAttributes(StrEnum):
     comp_total_run_time = "comp_total_run_time"
     fan_total_run_time = "fan_total_run_time"
     pump_i_total_run_time = "pump_i_total_run_time"
+    ibh1_total_run_time = "ibh1_total_run_time"
+    ibh2_total_run_time = "ibh2_total_run_time"
+    ibh1_total_run_time_20a0_raw = "ibh1_total_run_time_20a0_raw"
+    ibh2_total_run_time_20a0_raw = "ibh2_total_run_time_20a0_raw"
     pump_i_pwm = "pump_i_pwm"
     hmi_sn_code = "hmi_sn_code"
     idu_software_version_str = "idu_software_version_str"
@@ -380,6 +384,10 @@ class MideaC3Device(MideaDevice):
                 DeviceAttributes.comp_total_run_time: None,
                 DeviceAttributes.fan_total_run_time: None,
                 DeviceAttributes.pump_i_total_run_time: None,
+                DeviceAttributes.ibh1_total_run_time: None,
+                DeviceAttributes.ibh2_total_run_time: None,
+                DeviceAttributes.ibh1_total_run_time_20a0_raw: None,
+                DeviceAttributes.ibh2_total_run_time_20a0_raw: None,
                 DeviceAttributes.pump_i_pwm: None,
                 DeviceAttributes.hmi_sn_code: None,
                 DeviceAttributes.idu_software_version_str: None,
@@ -950,6 +958,9 @@ class MideaC3Device(MideaDevice):
             MessageType.set,
             MessageType.notify1,
         ):
+            return
+        # The runtime table is read-only, not a settings acknowledgement.
+        if message.message_type == MessageType.set and message.body[1:3] == b"\x20\xa0":
             return
         values = decode_table(message.body)
         for capability in (

@@ -595,36 +595,17 @@ class MideaDevice:
         connected = False
         stream_writer: asyncio.StreamWriter | None = None
         try:
-            _LOGGER.debug(
-                "[%s] Connecting to %s:%s",
-                self._device_id,
-                self._ip_address,
-                self._port,
-            )
-            legacy_login = await self._needs_legacy_login()
+            # The probe and control stream must target the same endpoint.
+            with self._stream_state_lock:
+                endpoint = self._ip_address, self._port
+            _LOGGER.debug("[%s] Connecting to %s:%s", self._device_id, *endpoint)
+            legacy_login = await self._needs_legacy_login(endpoint)
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(self._ip_address, self._port),
+                asyncio.open_connection(*endpoint),
                 timeout=SOCKET_TIMEOUT,
             )
             stream_writer = writer
-            # Record the loop that owns this stream so an off-loop write
-            # (set_attribute from a Home Assistant executor thread) is routed
-            # back here even when connect() runs without open() / a supervisor.
-            stream_loop = asyncio.get_running_loop()
-            with self._stream_state_lock:
-                self._reader = reader
-                self._writer = writer
-                self._stream_loop = stream_loop
-                # Block V1 sends until this stream has selected its framing.
-                if (
-                    self._device_protocol_version == ProtocolVersion.V1
-                    and not self._tls_enabled
-                ):
-                    self._legacy_session = None
-                    self._query_timeout = (
-                        CLOUD_QUERY_TIMEOUT if self._cloud_only else QUERY_TIMEOUT
-                    )
-                    self._legacy_login_pending = legacy_login
+            self._install_stream(endpoint, reader, writer, legacy_login=legacy_login)
             _LOGGER.debug("[%s] Connected", self._device_id)
             if self._tls_enabled:
                 await self.authenticate_tls()
@@ -672,6 +653,34 @@ class MideaDevice:
             if current:
                 self.set_available(connected)
         return connected
+
+    def _install_stream(
+        self,
+        endpoint: tuple[str, int],
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        legacy_login: bool,
+    ) -> None:
+        """Publish the stream only if the endpoint survived the dial."""
+        # Direct connect() also needs the owning loop for off-thread writes.
+        stream_loop = asyncio.get_running_loop()
+        with self._stream_state_lock:
+            if endpoint != (self._ip_address, self._port):
+                raise SocketException("endpoint changed during connect")
+            self._reader = reader
+            self._writer = writer
+            self._stream_loop = stream_loop
+            if (
+                self._device_protocol_version == ProtocolVersion.V1
+                and not self._tls_enabled
+            ):
+                self._legacy_session = None
+                self._query_timeout = (
+                    CLOUD_QUERY_TIMEOUT if self._cloud_only else QUERY_TIMEOUT
+                )
+                # Block sends until a requested V1 login selects its framing.
+                self._legacy_login_pending = legacy_login
 
     def _close_failed_connection(self, writer: asyncio.StreamWriter | None) -> None:
         """Release only the failed attempt's stream after a reconnect."""
@@ -745,7 +754,7 @@ class MideaDevice:
         )
         _LOGGER.debug("[%s] Authentication success", self._device_id)
 
-    async def _needs_legacy_login(self) -> bool:
+    async def _needs_legacy_login(self, endpoint: tuple[str, int]) -> bool:
         """Probe XML-discovered V1 only, before opening the control stream."""
         if (
             self._device_protocol_version != ProtocolVersion.V1
@@ -754,7 +763,6 @@ class MideaDevice:
         ):
             return False
         # A partial probe or a late reply must never reach the control parser.
-        endpoint = self._ip_address, self._port
         needs_login = await asyncio.to_thread(probe_legacy_login, *endpoint)
         if endpoint != (self._ip_address, self._port):
             raise SocketException("V1 endpoint changed during discovery")
@@ -2655,7 +2663,8 @@ class MideaDevice:
         """Set IP address."""
         if self._ip_address != ip_address:
             _LOGGER.debug("[%s] Update IP address to %s", self._device_id, ip_address)
-            self._ip_address = ip_address
+            with self._stream_state_lock:
+                self._ip_address = ip_address
             self.close_socket()
 
     def set_mac(self, mac: str | None) -> None:

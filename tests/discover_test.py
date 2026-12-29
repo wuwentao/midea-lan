@@ -951,6 +951,17 @@ class TestGetDeviceInfo:
             )
         assert sock.settimeout.call_args_list == [call(8)] * 3 + [call(4)] * 3
 
+    def test_get_device_info_coalesced_replies(self) -> None:
+        """A following frame cannot invalidate either login exchange."""
+        rejected = _legacy_device_info_reply(11)
+        accepted = _accepted_login()
+        response, sock = self._get_device_info(
+            "SN",
+            [rejected + accepted, accepted + rejected],
+        )
+        assert response == accepted
+        assert sock.sendall.call_count == 2
+
     def test_get_device_info_reads_split_legacy_reply(self) -> None:
         """A split legacy rejection is assembled before the fallback decision."""
         rejected = bytearray(60)

@@ -870,6 +870,9 @@ def _request_device_info(
                 header = bytes(response[:DISCOVERY_LENGTH_HEADER])
                 if is_login_reply_header(header):
                     declared_length = frame_length(header)
+                    # A second TCP frame does not belong to this login reply.
+                    if LEGACY_MIN_FRAME_LENGTH <= declared_length <= len(response):
+                        return response[:declared_length]
                 else:
                     declared_length = int.from_bytes(
                         header[_DISCOVERY_LENGTH_SLICE],

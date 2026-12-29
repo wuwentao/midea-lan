@@ -4969,6 +4969,27 @@ class TestMideaDeviceLegacy:
         dial.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_endpoint_change_during_dial_discards_stream(self) -> None:
+        """A V1 probe result cannot be reused after a concurrent IP update."""
+        endpoint = self.device._ip_address, self.device._port
+        reader, writer = MagicMock(), MagicMock()
+
+        async def change_address(*_args: object) -> tuple[MagicMock, MagicMock]:
+            self.device.set_ip_address("192.0.2.2")
+            return reader, writer
+
+        with (
+            patch("midealan.device.probe_legacy_login", return_value=True) as probe,
+            patch("asyncio.open_connection", side_effect=change_address) as dial,
+        ):
+            assert not await self.device.connect()
+        probe.assert_called_once_with(*endpoint)
+        dial.assert_awaited_once_with(*endpoint)
+        writer.write.assert_not_called()
+        writer.close.assert_called_once()
+        assert self.device._writer is None
+
+    @pytest.mark.asyncio
     async def test_failed_login_blocks_plain_send_until_close(self) -> None:
         """A failed handshake must never open a plain V1 send window."""
         reader, writer = MagicMock(), MagicMock()
@@ -5090,11 +5111,15 @@ class TestMideaDeviceLegacy:
         self.device._device_protocol_version = protocol
         with patch("midealan.device.probe_legacy_login") as probe:
             self.device._tls_enabled = True
-            assert not await self.device._needs_legacy_login()
+            assert not await self.device._needs_legacy_login(
+                (self.device._ip_address, self.device._port),
+            )
             self.device._tls_enabled = False
             if protocol == ProtocolVersion.V1:
                 self.device._serial_number = None
-            assert not await self.device._needs_legacy_login()
+            assert not await self.device._needs_legacy_login(
+                (self.device._ip_address, self.device._port),
+            )
         probe.assert_not_called()
 
     @pytest.mark.asyncio

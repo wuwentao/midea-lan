@@ -1733,13 +1733,7 @@ class C3X0020B0TelemetryBody(MessageBody):
             self.exv_current = _read_u16_be(body, C3_20B0_EXV_CURRENT_OFFSET)
         if len(body) > C3_20B0_ODU_MODEL_OFFSET:
             self.odu_model = body[C3_20B0_ODU_MODEL_OFFSET]
-        if body[FORMAT_OFFSET] == 0 and len(body) > C3_20B0_SV3_OPEN_OFFSET:
-            self.sv3_open = _parse_c3_x00_on_off(body[C3_20B0_SV3_OPEN_OFFSET])
-        if body[FORMAT_OFFSET] == 0:
-            if len(body) > C3_20B0_IBH1_ON_OFFSET:
-                self.ibh1_on = _parse_c3_x00_on_off(body[C3_20B0_IBH1_ON_OFFSET])
-            if len(body) > C3_20B0_IBH2_ON_OFFSET:
-                self.ibh2_on = _parse_c3_x00_on_off(body[C3_20B0_IBH2_ON_OFFSET])
+        self._parse_output_states(body)
         if len(body) >= C3_20B0_TEMP_T1_OFFSET + C3_X00_U16_LENGTH:
             self.temp_t1 = _parse_c3_x00_signed_temperature(
                 body,
@@ -1784,6 +1778,16 @@ class C3X0020B0TelemetryBody(MessageBody):
                 body,
                 C3_20B0_TOTAL_ENERGY_CONSUMPTION_OFFSET,
             )
+
+    def _parse_output_states(self, body: bytearray) -> None:
+        """Decode optional sequential SV3 and IBH output states."""
+        if body[FORMAT_OFFSET] == 0 and len(body) > C3_20B0_SV3_OPEN_OFFSET:
+            self.sv3_open = _parse_c3_x00_on_off(body[C3_20B0_SV3_OPEN_OFFSET])
+        if body[FORMAT_OFFSET] == 0:
+            if len(body) > C3_20B0_IBH1_ON_OFFSET:
+                self.ibh1_on = _parse_c3_x00_on_off(body[C3_20B0_IBH1_ON_OFFSET])
+            if len(body) > C3_20B0_IBH2_ON_OFFSET:
+                self.ibh2_on = _parse_c3_x00_on_off(body[C3_20B0_IBH2_ON_OFFSET])
 
 
 class C3X002F10TelemetryBody(MessageBody):
@@ -1895,13 +1899,7 @@ class C3X002F10TelemetryBody(MessageBody):
             self.sv1_open = bool(body[C3_2F10_SV1_OPEN_OFFSET])
         if len(body) > C3_2F10_SV2_OPEN_OFFSET:
             self.sv2_open = bool(body[C3_2F10_SV2_OPEN_OFFSET])
-        if body[FORMAT_OFFSET] == 0 and len(body) > C3_2F10_SV3_OPEN_OFFSET:
-            self.sv3_open = _parse_c3_x00_on_off(body[C3_2F10_SV3_OPEN_OFFSET])
-        if body[FORMAT_OFFSET] == 0:
-            if len(body) > C3_2F10_IBH1_ON_OFFSET:
-                self.ibh1_on = _parse_c3_x00_on_off(body[C3_2F10_IBH1_ON_OFFSET])
-            if len(body) > C3_2F10_IBH2_ON_OFFSET:
-                self.ibh2_on = _parse_c3_x00_on_off(body[C3_2F10_IBH2_ON_OFFSET])
+        self._parse_output_states(body)
         if len(body) > C3_2F10_PUMP_I_RUNNING_OFFSET:
             self.pump_i_running = bool(body[C3_2F10_PUMP_I_RUNNING_OFFSET])
         if len(body) > C3_2F10_PUMP_O_RUNNING_OFFSET:
@@ -1918,6 +1916,16 @@ class C3X002F10TelemetryBody(MessageBody):
                 body,
                 C3_2F10_PUMP_I_TOTAL_RUN_TIME_OFFSET,
             )
+
+    def _parse_output_states(self, body: bytearray) -> None:
+        """Decode optional sequential SV3 and IBH output states."""
+        if body[FORMAT_OFFSET] == 0 and len(body) > C3_2F10_SV3_OPEN_OFFSET:
+            self.sv3_open = _parse_c3_x00_on_off(body[C3_2F10_SV3_OPEN_OFFSET])
+        if body[FORMAT_OFFSET] == 0:
+            if len(body) > C3_2F10_IBH1_ON_OFFSET:
+                self.ibh1_on = _parse_c3_x00_on_off(body[C3_2F10_IBH1_ON_OFFSET])
+            if len(body) > C3_2F10_IBH2_ON_OFFSET:
+                self.ibh2_on = _parse_c3_x00_on_off(body[C3_2F10_IBH2_ON_OFFSET])
 
 
 class C3EnergyBody(MessageBody):

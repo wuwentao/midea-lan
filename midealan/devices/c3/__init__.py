@@ -14,6 +14,8 @@ from midealan.device import MideaDevice, MideaDeviceInitKwargs
 from midealan.message import ListTypes, MessageQuestCustom, MessageRequest, MessageType
 
 from .message import (
+    C3_2F10_COMMAND,
+    C3_20B0_COMMAND,
     C3_171000AU_BODY_LENGTH,
     C3_171000AU_MODEL,
     C3_171000AU_SET_MODE,
@@ -23,8 +25,6 @@ from .message import (
     C3_171000AU_X01_T5S_MAX,
     C3_171000AU_X01_T5S_MIN,
     C3_171000AU_X01_TS,
-    C3_20B0_COMMAND,
-    C3_2F10_COMMAND,
     C3_SHORT_DHW_POWER_MASK,
     C3_SHORT_SETPOINT_BIAS,
     C3_SHORT_TBH_MASK,
@@ -828,7 +828,8 @@ class MideaC3Device(MideaDevice):
             bytes(message.body[1:3]) if message.body_type == ListTypes.X00 else b""
         )
         reported = command in (C3_2F10_COMMAND, C3_20B0_COMMAND) and hasattr(
-            message, "ibh1_on"
+            message,
+            "ibh1_on",
         )
         if not reported and not self._ibh1_reports:
             return

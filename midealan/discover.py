@@ -34,6 +34,7 @@ BYTES_2_PORT_LENGTH = 4
 DISCOVERY_LENGTH_HEADER = 8
 _DISCOVERY_LENGTH_SLICE = slice(4, 6)
 DEVICE_INFO_TIMEOUT = 8.0
+_V1_PROBE_TIMEOUT = 2.0
 # Only result 11 was observed when SK-101 rejected DEVICE_INFO_MSG.
 _SK101_DISCOVERY_REJECTION = 11
 BROADCAST_MSG = bytearray(
@@ -472,6 +473,7 @@ def _parse_discover_response(
         or data[:2].hex() == "8370"
         or data[8:10].hex() == "5a5a"
     ):
+        # Binary discovery uses bare 5a5a for V2 and an 8370 wrapper for classic V3.
         if data[:2].hex() == "5a5a":
             protocol = ProtocolVersion.V2
         elif data[:2].hex() == "8370":
@@ -530,6 +532,7 @@ def _parse_discover_response(
             # not a decode failure: the real serial must come from the cloud.
             extended["sn_encrypted"] = True
     elif data[:6].hex() == "3c3f786d6c20":
+        # XML identifies V1, but does not distinguish plain and legacy control.
         protocol = ProtocolVersion.V1
         root = ElementTree.fromstring(
             data.decode(encoding="utf-8", errors="replace"),
@@ -779,7 +782,7 @@ def get_device_info(
     # A missing or partial reply is not evidence of SK-101 support.
     if sn and _module_rejected_login(response):
         _LOGGER.debug(
-            "V1 device-info request rejected (result %d), retrying SK-101 login",
+            "V1 device-info request rejected (result %d), retrying V1 legacy login",
             frame_result(bytes(response)),
         )
         # Leave half the remaining scan time for other UDP responders.
@@ -789,8 +792,29 @@ def get_device_info(
         response = _request_device_info(device_ip, device_port, login, retry_deadline)
         # Propagate failed retries so the scan skips this SK-101 announcement.
         parse_login_reply(bytes(response), login)
-        _LOGGER.debug("SK-101 discovery login verified")
+        _LOGGER.debug("V1 legacy discovery login verified")
     return response
+
+
+def probe_legacy_login(device_ip: str, device_port: int) -> bool:
+    """Check a V1 endpoint on a short-lived connection, without sending a serial."""
+    response = get_device_info(
+        device_ip,
+        device_port,
+        deadline=time.monotonic() + _V1_PROBE_TIMEOUT,
+    )
+    if _module_rejected_login(response):
+        return True
+    # A successful fixed login must echo the proof and include session fields.
+    if is_login_reply_header(bytes(response)):
+        try:
+            parse_login_reply(bytes(response), bytes(DEVICE_INFO_MSG))
+        except MideaLanError:
+            _LOGGER.debug("Unverified V1 login reply, keeping plain 5a5a framing")
+        else:
+            return True
+    _LOGGER.debug("Using plain V1 framing (device-info reply: %d bytes)", len(response))
+    return False
 
 
 def _module_rejected_login(response: bytearray) -> bool:

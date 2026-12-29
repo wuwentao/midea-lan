@@ -24,6 +24,7 @@ from midealan.discover import (
     enum_all_broadcast,
     get_device_info,
     get_id_from_response,
+    probe_legacy_login,
 )
 from midealan.exceptions import ElementMissing, MessageWrongFormat
 from midealan.legacy import build_login
@@ -883,6 +884,34 @@ class TestGetDeviceInfo:
         assert response == bytearray(reply)
         sock.connect.assert_called_once_with((DEVICE_IP, DEVICE_PORT))
         sock.sendall.assert_called_once_with(bytes(DEVICE_INFO_MSG))
+
+    @pytest.mark.parametrize(
+        ("reply", "expected"),
+        [
+            (b"", False),
+            (_legacy_device_info_reply(11)[:-1], False),
+            (
+                _legacy_device_info_reply(11)[:3]
+                + b"\x11"
+                + _legacy_device_info_reply(11)[4:],
+                False,
+            ),
+            (_legacy_device_info_reply(11), True),
+            (_accepted_login(), False),
+            (_accepted_login()[:-16] + bytes(DEVICE_INFO_MSG[-16:]), True),
+        ],
+    )
+    def test_probe_legacy_login(self, reply: bytes, *, expected: bool) -> None:
+        """A shared 5a5a prefix or an unrelated login cannot select signed control."""
+        with (
+            patch("midealan.discover.time.monotonic", return_value=10),
+            patch(
+                "midealan.discover.get_device_info",
+                return_value=bytearray(reply),
+            ) as info,
+        ):
+            assert probe_legacy_login(DEVICE_IP, DEVICE_PORT) is expected
+        info.assert_called_once_with(DEVICE_IP, DEVICE_PORT, deadline=12)
 
     def test_get_device_info_sk101(self) -> None:
         """If the module rejects DEVICE_INFO_MSG, the serial number login follows."""

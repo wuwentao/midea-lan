@@ -4575,26 +4575,8 @@ class TestMideaDeviceLegacy:
         return reader, writer
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("model", "sn8", "serial"),
-        [
-            ("DLFF2BV0", None, "UNKNOWN"),
-            ("", "DLFF2BV0", "UNKNOWN"),
-            ("", None, "K00DLFF2BV0" + "0" * 11),
-            ("", None, "K00DLFF2BV0" + "0" * 13),
-            ("", None, "0" * 9 + "DLFF2BV0" + "0" * 15),
-        ],
-    )
-    async def test_authenticate_legacy(
-        self,
-        model: str,
-        sn8: str | None,
-        serial: str,
-    ) -> None:
-        """A verified AC model can be identified from discovery or cloud metadata."""
-        self.device._model = model
-        self.device._sn8 = sn8
-        self.device._serial_number = serial
+    async def test_authenticate_legacy(self) -> None:
+        """A valid login installs the stream-specific session and timeout."""
         _, writer = self._install_login_streams(_login_reply())
         await self.device.authenticate_legacy()
         assert self.device._legacy_session == _LEGACY_SESSION
@@ -4939,7 +4921,7 @@ class TestMideaDeviceLegacy:
         reader.readexactly = AsyncMock(side_effect=read_result)
         with caplog.at_level(logging.DEBUG), pytest.raises(AuthException):
             await self.device.authenticate_legacy()
-        assert "SK-101 login failed" in caplog.text
+        assert "V1 legacy login failed" in caplog.text
         assert _LOGIN[-16:].hex() not in caplog.text
         assert self.device._legacy_session is None
 
@@ -4972,6 +4954,21 @@ class TestMideaDeviceLegacy:
         assert self.device._legacy_session is None
 
     @pytest.mark.asyncio
+    async def test_probe_does_not_follow_ip_change(self) -> None:
+        """A different endpoint must make its own transport selection."""
+
+        def replace_ip(_ip: str, _port: int) -> bool:
+            self.device._ip_address = "192.0.2.2"
+            return True
+
+        with (
+            patch("midealan.device.probe_legacy_login", side_effect=replace_ip),
+            patch("asyncio.open_connection") as dial,
+        ):
+            assert not await self.device.connect()
+        dial.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_failed_login_blocks_plain_send_until_close(self) -> None:
         """A failed handshake must never open a plain V1 send window."""
         reader, writer = MagicMock(), MagicMock()
@@ -4984,6 +4981,7 @@ class TestMideaDeviceLegacy:
             close(stream)
 
         with (
+            patch("midealan.device.probe_legacy_login", return_value=True),
             patch("asyncio.open_connection", return_value=(reader, writer)),
             patch.object(
                 self.device,
@@ -5008,6 +5006,7 @@ class TestMideaDeviceLegacy:
                 await resume.wait()
 
         with (
+            patch("midealan.device.probe_legacy_login", return_value=True),
             patch(
                 "asyncio.open_connection",
                 side_effect=[(first, first), (second, second)],
@@ -5047,34 +5046,56 @@ class TestMideaDeviceLegacy:
         self.device._device_type = device_type
         self.device._model = model
         self.device._serial_number = serial
-        caplog.set_level(logging.DEBUG, logger="midealan.device")
+        caplog.set_level(logging.DEBUG, logger="midealan")
         reader, writer = MagicMock(), MagicMock()
-        with patch("asyncio.open_connection", return_value=(reader, writer)):
+        with (
+            patch("asyncio.open_connection", return_value=(reader, writer)),
+            patch(
+                "midealan.discover.get_device_info",
+                return_value=bytearray.fromhex("5a5a011108002000"),
+            ),
+        ):
             assert await self.device.connect()
         writer.write.assert_not_called()
         reader.readexactly.assert_not_called()
-        assert "no verified SK-101 match" in caplog.text
+        assert "Using plain V1 framing" in caplog.text
         assert serial not in caplog.text
         self.device.build_send(MessageQueryAppliance(device_type))
         assert writer.write.call_args.args[0].startswith(b"\x5a\x5a\x01\x11")
 
     @pytest.mark.asyncio
-    async def test_connect_logs_in(self) -> None:
-        """connect() runs the legacy login for a V1 device."""
-        reader, writer = MagicMock(), MagicMock()
+    @pytest.mark.parametrize("device_type", [DeviceType.AC, DeviceType.A1])
+    async def test_connect_logs_in(self, device_type: DeviceType) -> None:
+        """A legacy reply selects signed framing regardless of type or model."""
+        self.device._model = "OTHER"
+        self.device._sn8 = None
+        self.device._serial_number = "UNKNOWN"
+        self.device._device_type = device_type
+        reader, writer = self._install_login_streams(_login_reply())
         with (
+            patch("asyncio.open_connection", return_value=(reader, writer)),
             patch(
-                "asyncio.open_connection",
-                AsyncMock(return_value=(reader, writer)),
+                "midealan.discover.get_device_info",
+                return_value=bytearray(_login_reply(11)),
             ),
-            patch.object(
-                self.device,
-                "authenticate_legacy",
-                new_callable=AsyncMock,
-            ) as login,
         ):
-            assert await self.device.connect() is True
-        login.assert_awaited_once()
+            assert await self.device.connect()
+        writer.write.assert_called_once_with(_LOGIN)
+        assert self.device._legacy_session == _LEGACY_SESSION
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("protocol", list(ProtocolVersion))
+    async def test_only_v1_with_serial_probes(self, protocol: ProtocolVersion) -> None:
+        """V2, V3, TLS and serial-less V1 keep their normal setup."""
+        self.device._device_protocol_version = protocol
+        with patch("midealan.device.probe_legacy_login") as probe:
+            self.device._tls_enabled = True
+            assert not await self.device._needs_legacy_login()
+            self.device._tls_enabled = False
+            if protocol == ProtocolVersion.V1:
+                self.device._serial_number = None
+            assert not await self.device._needs_legacy_login()
+        probe.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_build_send_wraps_frame(self) -> None:

@@ -12,6 +12,7 @@ from typing import Any, ClassVar, NotRequired, TypedDict, Unpack
 from typing_extensions import deprecated
 
 from .const import DeviceType, ProtocolVersion
+from .discover import probe_legacy_login
 from .exceptions import MessageWrongFormat, MideaLanError, SocketException
 from .legacy import (
     LEGACY_HEADER_LENGTH,
@@ -93,9 +94,6 @@ RESPONSE_TIMEOUT = 12  # main loop socket recv timeout, 12 * 10s = 120s
 # A V1 (SK-101) session gets a status query at least this often, well before
 # the RESPONSE_TIMEOUT read limit closes the connection.
 LEGACY_KEEPALIVE_INTERVAL = 60
-_SK101_MODEL = "DLFF2BV0"
-# Match the model field only, never a substring in the serial suffix.
-_SERIAL_MODEL_OFFSETS = {22: 3, 24: 3, 32: 9}
 SOCKET_TIMEOUT = 10  # socket connection default timeout
 # fix https://github.com/wuwentao/midea_ac_lan/issues/658#issuecomment-4555804288
 QUERY_TIMEOUT = (
@@ -603,6 +601,7 @@ class MideaDevice:
                 self._ip_address,
                 self._port,
             )
+            legacy_login = await self._needs_legacy_login()
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(self._ip_address, self._port),
                 timeout=SOCKET_TIMEOUT,
@@ -625,13 +624,14 @@ class MideaDevice:
                     self._query_timeout = (
                         CLOUD_QUERY_TIMEOUT if self._cloud_only else QUERY_TIMEOUT
                     )
-                    self._legacy_login_pending = True
+                    self._legacy_login_pending = legacy_login
             _LOGGER.debug("[%s] Connected", self._device_id)
             if self._tls_enabled:
                 await self.authenticate_tls()
             elif self._device_protocol_version == ProtocolVersion.V3:
+                # Classic V3 authenticates the 8370 transport with token and key.
                 await self.authenticate()
-            elif self._device_protocol_version == ProtocolVersion.V1:
+            elif legacy_login:
                 await self.authenticate_legacy()
             # A superseded login must never probe the replacement stream.
             self._require_current_stream(reader, writer)
@@ -745,20 +745,26 @@ class MideaDevice:
         )
         _LOGGER.debug("[%s] Authentication success", self._device_id)
 
-    def _matches_sk101(self, serial: str) -> bool:
-        """Limit signed login to the AC family verified on SK-101 hardware."""
-        if self._device_type != DeviceType.AC:
+    async def _needs_legacy_login(self) -> bool:
+        """Probe XML-discovered V1 only, before opening the control stream."""
+        if (
+            self._device_protocol_version != ProtocolVersion.V1
+            or self._tls_enabled
+            or not self._serial_number
+        ):
             return False
-        if _SK101_MODEL in (self._model, self._sn8):
-            return True
-        offset = _SERIAL_MODEL_OFFSETS.get(len(serial))
-        return offset is not None and serial.startswith(_SK101_MODEL, offset)
+        # A partial probe or a late reply must never reach the control parser.
+        endpoint = self._ip_address, self._port
+        needs_login = await asyncio.to_thread(probe_legacy_login, *endpoint)
+        if endpoint != (self._ip_address, self._port):
+            raise SocketException("V1 endpoint changed during discovery")
+        return needs_login
 
     async def authenticate_legacy(self) -> None:
-        """Log in to an SK-101 (V1) module. See midealan.legacy.
+        """Log in to a V1 legacy module. See midealan.legacy.
 
-        Keep plain V1 for unrecognized models, missing serial numbers and
-        explicit login rejections. Raise AuthException for all other failures.
+        Only a verified login reply enables signed framing. Missing serials
+        and complete login rejections keep plain V1.
         """
         with self._stream_state_lock:
             writer, reader = self._writer, self._reader
@@ -769,19 +775,15 @@ class MideaDevice:
                 CLOUD_QUERY_TIMEOUT if self._cloud_only else QUERY_TIMEOUT
             )
             self._legacy_login_pending = True
-        # V1 XML discovery alone does not identify an SK-101.
         serial = self._serial_number
-        if not serial or not self._matches_sk101(serial):
-            _LOGGER.debug(
-                "Using plain V1 framing (%s)",
-                "missing serial" if not serial else "no verified SK-101 match",
-            )
+        if not serial:
+            _LOGGER.debug("Using plain V1 framing (missing serial)")
             with self._stream_state_lock:
                 if self._writer is not writer or self._reader is not reader:
                     raise SocketException("V1 login belongs to a stale stream")
                 self._legacy_login_pending = False
             return
-        _LOGGER.debug("Matched SK-101 AC family, starting V1 login")
+        _LOGGER.debug("V1 legacy reply detected, starting serial login")
         login = build_login(serial)
         with self._stream_state_lock:
             if self._writer is not writer or self._reader is not reader:
@@ -799,7 +801,7 @@ class MideaDevice:
             self._legacy_session = session
             self._legacy_login_pending = False
             self._query_timeout = LEGACY_QUERY_TIMEOUT
-        _LOGGER.debug("SK-101 login succeeded, using signed V1 framing")
+        _LOGGER.debug("V1 legacy login succeeded, using signed V1 framing")
 
     async def _read_legacy_session(
         self,
@@ -813,7 +815,7 @@ class MideaDevice:
             except LegacyLoginRejected:
                 # Only a complete rejection leaves the stream safe to reuse.
                 _LOGGER.debug(
-                    "SK-101 login rejected (result %s), using plain V1 framing",
+                    "V1 legacy login rejected (result %s), using plain V1 framing",
                     frame_result(reply),
                 )
                 return None
@@ -825,7 +827,7 @@ class MideaDevice:
         ) as exc:
             # A partial reply can still be buffered. Do not retry on this stream.
             _LOGGER.debug(
-                "SK-101 login failed (%s), closing stream",
+                "V1 legacy login failed (%s), closing stream",
                 type(exc).__name__,
             )
             raise AuthException("V1 login failed") from exc
@@ -1133,7 +1135,7 @@ class MideaDevice:
         *,
         _v1_snapshot: _V1TransportSnapshot | None = None,
     ) -> None:
-        """Sign one appliance frame for the SK-101 (V1) session and send it."""
+        """Sign one appliance frame for the V1 legacy session and send it."""
         # Read the session with its writer, so that a scheduled send after a
         # reconnect is dropped and cannot use the old session.
         with self._stream_state_lock:
@@ -1427,6 +1429,7 @@ class MideaDevice:
             # Bind framing to this stream even if a reconnect selects the same mode.
             snapshot = (writer, loop, session)
             if session is not None:
+                # Legacy signs the appliance frame directly (big-endian 0x0020).
                 self.send_message(
                     bytes(data),
                     query=query,
@@ -2160,7 +2163,7 @@ class MideaDevice:
             if payload == b"":
                 # Only an empty 6044 ends a probe without another attempt.
                 _LOGGER.debug(
-                    "SK-101 appliance did not reply (result %d)",
+                    "V1 legacy appliance did not reply (result %d)",
                     LEGACY_NO_APPLIANCE_RESULT,
                 )
                 if result != MessageResult.SUCCESS:
@@ -2173,7 +2176,7 @@ class MideaDevice:
                 if result == MessageResult.PADDING and is_data_reply(frame):
                     result = MessageResult.MODULE_REPLY
                 _LOGGER.debug(
-                    "Ignored SK-101 module frame (%d bytes, result %d)",
+                    "Ignored V1 legacy module frame (%d bytes, result %d)",
                     len(frame),
                     frame_result(frame),
                 )
@@ -2225,14 +2228,16 @@ class MideaDevice:
         """Parse message."""
         if self._tls_enabled:
             return self._parse_tls_message(msg)
-        # Plain V1 shares the V2 envelope. Only a signed session changes decoding.
+        # Both V1 formats start with 5a5a. Only legacy expects signed 0x8020.
         if self._device_protocol_version == ProtocolVersion.V1:
             session = self._legacy_session
             if session is not None:
                 return self._parse_legacy_message(msg, session)
         if self._device_protocol_version == ProtocolVersion.V3:
+            # Unwrap classic V3 before decoding the inner 5a5a packet.
             messages, self._buffer = self._security.decode_8370(self._buffer + msg)
         else:
+            # Plain V1 and V2 share little-endian 5a5a framing without a token.
             messages, self._buffer = self.fetch_v2_message(self._buffer + msg)
         if len(messages) == 0:
             return MessageResult.PADDING
@@ -2434,7 +2439,7 @@ class MideaDevice:
         self.send_message(msg)
 
     def _queue_legacy_keepalive(self, session: LegacySession) -> None:
-        """Schedule one status query on the loop that owns this SK-101 session."""
+        """Schedule one status query on the loop that owns this V1 legacy session."""
         if self._legacy_session is not session or (
             self._task is not None and not self._is_run
         ):

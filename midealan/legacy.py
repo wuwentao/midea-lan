@@ -169,11 +169,12 @@ def _frame_type(frame: bytes) -> int:
 
 
 def is_login_reply_header(header: bytes) -> bool:
-    """Identify an SK-101 login reply in a discovery header."""
+    """Identify a big-endian V1 legacy login reply, excluding plain 5a5a0111."""
     return (
         header.startswith(LEGACY_MAGIC)
-        and len(header) > _VERSION_OFFSET
+        and len(header) > _FLAG_OFFSET
         and header[_VERSION_OFFSET] == LEGACY_REPLY_VERSION
+        and header[_FLAG_OFFSET] in (0, LEGACY_DATA_FLAG)
         and _frame_type(header) == LEGACY_LOGIN_REPLY_TYPE
     )
 
@@ -185,6 +186,7 @@ def _check_reply_structure(frame: bytes, msg_type: int) -> None:
     if (
         not frame.startswith(LEGACY_MAGIC)
         or frame[_VERSION_OFFSET] != LEGACY_REPLY_VERSION
+        or (msg_type == LEGACY_LOGIN_REPLY_TYPE and not is_login_reply_header(frame))
         or _frame_type(frame) != msg_type
     ):
         msg = f"frame is not a legacy reply of type {msg_type:#06x}"

@@ -31,6 +31,8 @@ from .message import (
     BB_STANDARD_FRESH_AIR_DEFAULT_SPEED,
     BB_STANDARD_FRESH_AIR_OFF,
     BB_STANDARD_FRESH_AIR_ON,
+    FRESH_AIR_1_RECORD_LENGTH,
+    FRESH_AIR_LENGTH,
     CapabilitiesAdditionalQuery,
     CapabilitiesQuery,
     CapabilityTag,
@@ -731,6 +733,7 @@ class MideaACDevice(MideaDevice):
         self._bb_airflow_writer: StreamWriter | None = None
         self._bb_airflow_raw_angles: dict[DeviceAttributes, int] = {}
         self._fresh_air_version: DeviceAttributes | None = None
+        self._fresh_air_1_tail: bytes | None = None
         self._pending_self_clean: tuple[bool, float] | None = None
         self._pending_mode_state: dict[DeviceAttributes, tuple[bool | int, float]] = {}
         self._pending_mode_state_lock = RLock()
@@ -1500,6 +1503,8 @@ class MideaACDevice(MideaDevice):
         reads "off" when no air function is active.
         """
         new_status: dict[str, Any] = {}
+        if hasattr(message, "fresh_air_1_tail"):
+            self._fresh_air_1_tail = message.fresh_air_1_tail
         records = getattr(message, "air_records", None)
         if not records:
             return new_status
@@ -2007,6 +2012,8 @@ class MideaACDevice(MideaDevice):
         # indirect_wind, screen_display_alternate, breezeless
         else:
             setattr(message, str(attr), value)
+        if self._fresh_air_1_tail is not None:
+            message.fresh_air_1_tail = self._fresh_air_1_tail
         # read current prompt_tone for current set action
         message.prompt_tone = self._attributes[DeviceAttributes.prompt_tone]
 
@@ -2709,6 +2716,15 @@ class MideaACDevice(MideaDevice):
         if not records:
             return None
         message = PropertiesSet(self._message_protocol_version)
+        # A silent or short follow-up can leave the shared gear cache with
+        # older or incomplete settings. Use the same tail as direct writes.
+        fresh = records.get(CapabilityTag.fresh_air_1)
+        if (
+            fresh is not None
+            and self._fresh_air_1_tail is not None
+            and len(fresh) in {FRESH_AIR_LENGTH, FRESH_AIR_1_RECORD_LENGTH}
+        ):
+            fresh[FRESH_AIR_LENGTH:] = self._fresh_air_1_tail
         message.air_records = records
         message.prompt_tone = self._attributes[DeviceAttributes.prompt_tone]
         return message

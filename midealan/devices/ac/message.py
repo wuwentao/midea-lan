@@ -109,6 +109,8 @@ SWING_LR_MIN_LENGTH = 22
 FRESH_AIR_C0_MIN_LENGTH = 30
 ECO_MODE_MIN_SUBPROTOCOL_LENGTH = 27
 FRESH_AIR_LENGTH = 2
+FRESH_AIR_1_RECORD_LENGTH = 10
+FRESH_AIR_1_DEFAULT_TAIL = bytes(FRESH_AIR_1_RECORD_LENGTH - FRESH_AIR_LENGTH)
 FROST_PROTECT_MIN_LENGTH = 24
 INDIRECT_WIND_VALUE = 0x02
 # Micro-climate air records (purify 0x0232, fresh_air_1 0x0233, humidify
@@ -1583,6 +1585,7 @@ class PropertiesSet(MessageACBase):
         self.wind_avoid: bool | None = None
         self.screen_display_alternate: bytes | None = None
         self.fresh_air_1: bytes | None = None
+        self.fresh_air_1_tail = FRESH_AIR_1_DEFAULT_TAIL
         self.fresh_air_2: bytes | None = None
         self.wind_lr_angle: bytes | None = None
         self.wind_ud_angle: bytes | None = None
@@ -1662,20 +1665,8 @@ class PropertiesSet(MessageACBase):
             payload.extend(
                 NewProtocolMessageBody.pack(
                     param=CapabilityTag.fresh_air_1,
-                    value=bytearray(
-                        [
-                            fresh_air_power,
-                            fresh_air_fan_speed,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                        ],
-                    ),
+                    value=bytearray([fresh_air_power, fresh_air_fan_speed])
+                    + self.fresh_air_1_tail,
                 ),
             )
         if self.fresh_air_2 is not None and len(self.fresh_air_2) == FRESH_AIR_LENGTH:
@@ -2022,8 +2013,16 @@ class PropertiesBody(NewProtocolMessageBody):
                 record is None
                 or len(record) < AIR_RECORD_MIN_LENGTH
                 or record[0] not in {AIR_RECORD_POWER_OFF, AIR_RECORD_POWER_ON}
-                or record[AIR_RECORD_SPEED_INDEX] not in AIR_RECORD_SPEEDS
             ):
+                continue
+            # Lua 22019023: two modes and three CO2 values follow power and
+            # speed. Keep them even at non-shared speeds such as silent.
+            if (
+                tag == CapabilityTag.fresh_air_1
+                and len(record) == FRESH_AIR_1_RECORD_LENGTH
+            ):
+                self.fresh_air_1_tail = bytes(record[FRESH_AIR_LENGTH:])
+            if record[AIR_RECORD_SPEED_INDEX] not in AIR_RECORD_SPEEDS:
                 continue
             self.air_records[tag] = bytearray(record)
             if name is not None:
@@ -2981,6 +2980,7 @@ class MessageACResponse(MessageResponse):
     humidify: bool
     auxiliary_fan_speed: int
     air_records: dict[int, bytearray]
+    fresh_air_1_tail: bytes
     # Compressor frequency and coil temperatures populated by A5Body for a
     # validated notify1/A5 payload; realtime_power comes only from C1 group 0x44.
     compressor_frequency: int

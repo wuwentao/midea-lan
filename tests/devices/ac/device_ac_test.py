@@ -281,6 +281,68 @@ class TestMideaACDevice:
             "0150002d2d4639",
         )
 
+    @pytest.mark.parametrize(
+        ("attr", "value", "prefix"),
+        [
+            ("fresh_air_power", False, "0128"),
+            ("fresh_air_mode", "high", "0250"),
+            ("fresh_air_fan_speed", 60, "023c"),
+            ("auxiliary_fan_mode", "high", "0250"),
+        ],
+    )
+    def test_fresh_air_set_preserves_mode_and_co2(
+        self,
+        attr: str,
+        value: bool | str | int,
+        prefix: str,
+    ) -> None:
+        """Both direct and shared controls preserve the 0x0233 payload."""
+        device = self._make_device("22019023", 44204)
+        tail = "010258028a022a02"
+        device.process_message(
+            self._response(bytearray.fromhex(f"b50133020a0228{tail}0100"), 5),
+        )
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(attr, value)
+        body = bytes(send.call_args.args[0].body)
+        assert body.count(bytes.fromhex("33020a")) == 1
+        assert bytes.fromhex(f"33020a{prefix}{tail}") in body
+
+    def test_fresh_air_tail_tracks_latest_full_record(self) -> None:
+        """Silent speed still reports settings, while short reports omit them."""
+        device = self._make_device("22019023", 44204)
+        for record in ("0a0228000058028a022a02", "0a0214010259028b022b02", "020214"):
+            device.process_message(
+                self._response(bytearray.fromhex(f"b5013302{record}0100"), 5),
+            )
+        message = device.make_newprotocol_message_set("fresh_air_mode", "high")
+        expected = bytes.fromhex("33020a0250010259028b022b02")
+        assert expected in bytes(message.body)
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("auxiliary_fan_mode", "high")
+        assert expected in bytes(send.call_args.args[0].body)
+
+    def test_shared_speed_keeps_unknown_fresh_air_layout(self) -> None:
+        """A longer record must not be truncated to a cached ten-byte layout."""
+        device = self._make_device("test_model", 1)
+        for record in ("0a0228000058028a022a02", "0b0228010259028b022b0203"):
+            device.process_message(
+                self._response(bytearray.fromhex(f"b5013302{record}0100"), 5),
+            )
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("auxiliary_fan_mode", "high")
+        expected = bytes.fromhex("33020b0250010259028b022b0203")
+        assert expected in bytes(send.call_args.args[0].body)
+
+    def test_fresh_air_short_report_keeps_legacy_padding(self) -> None:
+        """No mode or CO2 values are available for the two-byte variant."""
+        device = self._make_device("test_model", 1)
+        device.process_message(
+            self._response(bytearray.fromhex("b50133020202280100"), 5),
+        )
+        message = device.make_newprotocol_message_set("fresh_air_mode", "high")
+        assert bytes.fromhex("33020a0250") + bytes(8) in bytes(message.body)
+
     def test_air_set_preserves_reported_sensor_fields(self) -> None:
         """Echo the device record and change only the power byte on a switch."""
         device = self._make_device("22019023", 44204)

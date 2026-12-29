@@ -410,6 +410,37 @@ class TestMideaDBDevice:
             assert message.start is True
             assert message.washing_data == bytearray([])
 
+    @pytest.mark.parametrize("start", [True, False])
+    @pytest.mark.parametrize("with_status", [True, False])
+    def test_issue_703_start_does_not_replay_status_flags(
+        self,
+        start: bool,
+        with_status: bool,
+    ) -> None:
+        """Use the no-change start frame for the reported DB washer identity."""
+        device = MideaDBDevice(
+            customize="",
+            **device_args("38124205", 298),
+        )
+        if with_status:
+            device.process_message(frame(DB_BODY))
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.start, start)
+        assert send.call_count == 2
+        message = send.call_args_list[0].args[0]
+        assert isinstance(message, MessageParameters)
+        assert message.body == bytes([0x02, 0xFF, int(start)]) + b"\xff" * 19
+        assert isinstance(send.call_args_list[1].args[0], MessageQuery)
+
+    def test_issue_703_does_not_enable_complete_v33_controls(self) -> None:
+        """Keep the issue identity outside the complete v33 write profile."""
+        device = MideaDBDevice(
+            customize="",
+            **device_args("38124205", 298),
+        )
+        assert device.get_parameter_options(DeviceAttributes.program_control) == []
+        assert DeviceAttributes.parameter_control_supported not in device.attributes
+
     def test_set_attribute_not_supported(self) -> None:
         """Test set attribute with an unsupported attribute does not send."""
         with patch.object(self.device, "build_send") as mock_build_send:

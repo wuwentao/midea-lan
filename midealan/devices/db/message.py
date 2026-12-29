@@ -41,8 +41,14 @@ PROFILE_MODEL = "38131140"
 PROFILE_SUBTYPE = 13145
 # Verified v33 write-control identities, as a frozenset of (model/sn8, subtype)
 # pairs mirroring V41_PROFILES. Add future verified v33 models here rather than
-# widening the gate; an identity here enables writes, so never auto-detect it.
+# widening the gate; an identity here enables the complete write surface, so
+# never auto-detect it.
 V33_PROFILES = frozenset({(PROFILE_MODEL, PROFILE_SUBTYPE)})
+# The front-load washer reported in midea_ac_lan#703 uses the same DB control
+# framing, but its cloud identity is not a verified complete v33 write profile.
+# Give it only the no-change Start/Pause workaround until a model-specific Lua
+# download confirms the complete writable feature set.
+SAFE_START_ONLY_PROFILES = frozenset({("38124205", 298)})
 PROFILE_V41_MODEL = "38132386"
 PROFILE_V41_SUBTYPE = 0
 # Front-load washer-dryer MF200D80WB/T-A1 (South America). Its cloud plugin
@@ -881,10 +887,11 @@ class DBControls:
         """
         if not self.body:
             raise ValueError("Keep the appliance powered on before start")
-        body = parameter_body()
-        body[STATUS_OFFSET] = START_COMMAND if start else PAUSE_COMMAND
-        body[FUNCTION_FLAGS_OFFSET] = self.body[FUNCTION_FLAGS_OFFSET]
-        return MessageParameters(protocol_version, body)
+        return safe_start_message(
+            start=start,
+            protocol_version=protocol_version,
+            function_flags=self.body[FUNCTION_FLAGS_OFFSET],
+        )
 
     def _encode(self, attr: ControlAttributes, value: bool | float | str) -> bytearray:
         """Encode a verified select option, preserving all other fields."""
@@ -1019,3 +1026,24 @@ class DBControls:
             CLOUD_PROGRAM_START:CLOUD_PROGRAM_END
         ]
         return body
+
+
+def safe_start_message(
+    *,
+    start: bool,
+    protocol_version: int,
+    function_flags: int | None = None,
+) -> MessageParameters:
+    """Start or pause without replaying the washer's parameter snapshot.
+
+    DB Lua profiles use 0xFF as the no-change sentinel. Replaying the 13-byte
+    status slice used by ``MessageStart`` turns status and feature bits into a
+    new parameter command (the failure reported in midea_ac_lan#703). The
+    verified v33 profile may preserve its packed function byte; a start-only
+    profile leaves that byte unchanged as well by retaining the 0xFF sentinel.
+    """
+    parameters = parameter_body()
+    parameters[STATUS_OFFSET] = START_COMMAND if start else PAUSE_COMMAND
+    if function_flags is not None:
+        parameters[FUNCTION_FLAGS_OFFSET] = function_flags
+    return MessageParameters(protocol_version, parameters)

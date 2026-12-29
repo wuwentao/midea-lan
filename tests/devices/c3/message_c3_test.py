@@ -2867,6 +2867,110 @@ def frame(body: bytes, kind: MessageType = MessageType.set) -> bytes:
     return header + body + bytes((-sum((header + body)[1:]) & 0xFF,))
 
 
+def sv3_frame(
+    raw: int,
+    command: str = "20b0",
+    kind: MessageType = MessageType.notify1,
+) -> bytes:
+    """Construct an offline SV3 observation without other output fields."""
+    offset = 82 if command == "20b0" else 147
+    body = bytearray(offset + 1)
+    body[1:3] = bytes.fromhex(command)
+    body[offset] = raw
+    return frame(bytes(body), kind)
+
+
+def test_sv3_estimate_uses_valid_observations() -> None:
+    """Track model-specific native observations without any control commands."""
+    d = device()
+    d.set_customize('{"sv3_travel_seconds": 80}')
+    with patch("midealan.devices.c3.monotonic") as clock:
+        for now in (0, 20, 40, 60, 80):
+            clock.return_value = now
+            d.process_message(sv3_frame(0))
+        assert d.attributes[A.sv3_position_calibrated] is True
+        assert d.attributes[A.sv3_estimated_angle] == 90
+        assert d.attributes[A.sv3_estimated_percent] == 0
+        clock.return_value = 81
+        d.process_message(sv3_frame(1, "2f10"))
+        clock.return_value = 101
+        status = d.process_message(sv3_frame(1))
+        assert status[A.sv3_estimated_angle] == 67.5
+        assert status[A.sv3_estimated_percent] == 25
+        assert status[A.sv3_current_command_duration] == 20
+        assert d.attributes[A.sv3_last_closing_duration] == 81
+        clock.return_value = 111
+        d.process_message(sv3_frame(0))
+        assert d.attributes[A.sv3_last_opening_duration] == 30
+        clock.return_value = 112
+        d.process_message(sv3_frame(255))
+        assert d.attributes[A.sv3_position_calibrated] is False
+        assert d.attributes[A.sv3_estimated_percent] is None
+
+
+@pytest.mark.parametrize(
+    "customize",
+    [
+        "",
+        "{}",
+        '{"sv3_travel_seconds": true}',
+        '{"sv3_travel_seconds": 0}',
+        '{"sv3_travel_seconds": -1}',
+        '{"sv3_travel_seconds": "80"}',
+        '{"sv3_travel_seconds": 80, "sv3_max_gap_seconds": 0}',
+    ],
+)
+def test_sv3_estimate_requires_valid_opt_in(customize: str) -> None:
+    """Missing or invalid timing does not turn on the estimator."""
+    d = device()
+    d.set_customize(customize)
+    with patch("midealan.devices.c3.monotonic") as clock:
+        for now in (0, 20, 40, 60, 80):
+            clock.return_value = now
+            status = d.process_message(sv3_frame(0))
+            assert A.sv3_estimated_angle not in status
+        assert d.attributes[A.sv3_position_calibrated] is None
+        assert d.attributes[A.sv3_estimated_percent] is None
+
+
+@pytest.mark.parametrize("reason", ["gap", "reset", "customize", "disable"])
+def test_sv3_estimate_invalidates_on_loss_of_trust(reason: str) -> None:
+    """Do not carry a calibrated position across gaps or reconfiguration."""
+    d = device()
+    d.set_customize('{"sv3_travel_seconds": 40, "sv3_max_gap_seconds": 25}')
+    with patch("midealan.devices.c3.monotonic") as clock:
+        for now in (0, 20, 40):
+            clock.return_value = now
+            d.process_message(sv3_frame(1))
+        assert d.attributes[A.sv3_position_calibrated] is True
+        clock.return_value = 66
+        if reason == "gap":
+            d.process_message(frame(bytes.fromhex("00ffff"), MessageType.query))
+        elif reason == "reset":
+            d.reset_init_query()
+        elif reason == "customize":
+            d.set_customize('{"sv3_travel_seconds": 80}')
+        else:
+            d.set_customize("{}")
+        assert d.attributes[A.sv3_estimated_angle] is None
+        assert d.attributes[A.sv3_estimated_percent] is None
+        assert d.attributes[A.sv3_position_calibrated] is (
+            None if reason == "disable" else False
+        )
+
+
+def test_sv3_estimate_ignores_set_and_missing_frames() -> None:
+    """A settings acknowledgement cannot supply an observation."""
+    d = device()
+    d.set_customize('{"sv3_travel_seconds": 40}')
+    with patch("midealan.devices.c3.monotonic") as clock:
+        for now in (0, 20, 40):
+            clock.return_value = now
+            d.process_message(sv3_frame(0, kind=MessageType.set))
+        assert d.attributes[A.sv3_position_calibrated] is False
+        assert d.attributes[A.sv3_current_command_duration] is None
+
+
 def test_basic_query_matches_vendor_lua() -> None:
     """The tested UART query must remain byte-for-byte vendor compatible."""
     assert (

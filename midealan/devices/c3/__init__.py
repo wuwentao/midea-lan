@@ -63,10 +63,12 @@ from .message import (
     decode_table,
     query_table,
 )
+from .sv3_position import Sv3Estimate, Sv3PositionEstimator
 
 _LOGGER = logging.getLogger(__name__)
 C3_AUTO_MODE = 1
 C3_IBH1_FRESHNESS_SECONDS = 300.0
+C3_SV3_DEFAULT_MAX_GAP_SECONDS = 30.0
 C3_SHORT_PROTOCOL_MODELS = ("17100003", "171000AU")
 
 
@@ -146,6 +148,12 @@ class DeviceAttributes(StrEnum):
     pump_d_running = "pump_d_running"
     pump_c_running = "pump_c_running"
     sv3_open = "sv3_open"
+    sv3_estimated_angle = "sv3_estimated_angle"
+    sv3_estimated_percent = "sv3_estimated_percent"
+    sv3_position_calibrated = "sv3_position_calibrated"
+    sv3_current_command_duration = "sv3_current_command_duration"
+    sv3_last_opening_duration = "sv3_last_opening_duration"
+    sv3_last_closing_duration = "sv3_last_closing_duration"
     crankcase_heater_on = "crankcase_heater_on"
     pump_s_running = "pump_s_running"
     alarm_on = "alarm_on"
@@ -451,6 +459,8 @@ class MideaC3Device(MideaDevice):
         self._quintuple_protocol = str(self.model) == QUINTUPLE_MODEL
         self._quintuple_ready: bool = False
         self._ibh1_reports: dict[bytes, tuple[bool | None, float]] = {}
+        self._sv3_lock = RLock()
+        self._sv3_estimator: Sv3PositionEstimator | None = None
         self._room_sensor_enabled: bool | None = None
         self._tbt1_probe_enabled: bool | None = None
         self._tbt2_probe_enabled: bool | None = None
@@ -459,6 +469,18 @@ class MideaC3Device(MideaDevice):
         if self._quintuple_protocol:
             self._attributes.update(
                 (DeviceAttributes(name), None) for name in FEATURE_ENERGY_ATTRIBUTES
+            )
+            self._attributes.update(
+                dict.fromkeys(
+                    (
+                        DeviceAttributes.sv3_estimated_angle,
+                        DeviceAttributes.sv3_estimated_percent,
+                        DeviceAttributes.sv3_position_calibrated,
+                        DeviceAttributes.sv3_current_command_duration,
+                        DeviceAttributes.sv3_last_opening_duration,
+                        DeviceAttributes.sv3_last_closing_duration,
+                    ),
+                ),
             )
             for attr in (
                 DeviceAttributes.mode,
@@ -548,6 +570,7 @@ class MideaC3Device(MideaDevice):
     def reset_init_query(self) -> None:
         """Reconfirm model-specific sensor capabilities after reconnecting."""
         super().reset_init_query()
+        self._reset_sv3_estimate()
         self._room_sensor_enabled = None
         self._tbt1_probe_enabled = None
         self._tbt2_probe_enabled = None
@@ -732,6 +755,7 @@ class MideaC3Device(MideaDevice):
                 self._attributes[status] = getattr(message, str(status))
                 new_status[str(status)] = getattr(message, str(status))
         if self._quintuple_protocol:
+            new_status.update(self._update_sv3_estimate(message))
             self._apply_quintuple_sensor_availability(new_status)
             basic = getattr(message, "quintuple_basic", False)
             if basic:
@@ -861,6 +885,87 @@ class MideaC3Device(MideaDevice):
             or state != self._attributes[DeviceAttributes.ibh1_on]
         ):
             message.ibh1_on = state
+
+    def _store_sv3_estimate(
+        self,
+        estimate: Sv3Estimate | None,
+    ) -> dict[str, Any]:
+        """Store only changed diagnostic values; caller holds the SV3 lock."""
+        values = {
+            DeviceAttributes.sv3_estimated_angle: (
+                estimate.angle_degrees if estimate is not None else None
+            ),
+            DeviceAttributes.sv3_estimated_percent: (
+                estimate.opening_percent if estimate is not None else None
+            ),
+            DeviceAttributes.sv3_position_calibrated: (
+                estimate.calibrated if estimate is not None else None
+            ),
+            DeviceAttributes.sv3_current_command_duration: (
+                estimate.current_command_seconds if estimate is not None else None
+            ),
+            DeviceAttributes.sv3_last_opening_duration: (
+                estimate.last_opening_command_seconds if estimate is not None else None
+            ),
+            DeviceAttributes.sv3_last_closing_duration: (
+                estimate.last_closing_command_seconds if estimate is not None else None
+            ),
+        }
+        changed: dict[str, Any] = {}
+        for attr, value in values.items():
+            if self._attributes[attr] != value:
+                self._attributes[attr] = value
+                changed[str(attr)] = value
+        return changed
+
+    def _configure_sv3(self, params: object) -> None:
+        """Opt in only with a verified installation and explicit travel time."""
+        if not self._quintuple_protocol:
+            return
+        estimator = None
+        if isinstance(params, dict) and "sv3_travel_seconds" in params:
+            travel = params["sv3_travel_seconds"]
+            gap = params.get("sv3_max_gap_seconds", C3_SV3_DEFAULT_MAX_GAP_SECONDS)
+            if isinstance(travel, int | float) and isinstance(gap, int | float):
+                try:
+                    estimator = Sv3PositionEstimator(travel, gap)
+                except (ValueError, OverflowError):
+                    _LOGGER.warning("Invalid SV3 timing; estimator disabled")
+            else:
+                _LOGGER.warning("Invalid SV3 timing; estimator disabled")
+        with self._sv3_lock:
+            self._sv3_estimator = estimator
+            changed = self._store_sv3_estimate(
+                Sv3Estimate() if estimator is not None else None,
+            )
+        if changed:
+            self.update_all(changed)
+
+    def _reset_sv3_estimate(self) -> None:
+        """Invalidate the estimate whenever the transport is reset."""
+        with self._sv3_lock:
+            if self._sv3_estimator is None:
+                return
+            self._sv3_estimator.reset()
+            changed = self._store_sv3_estimate(Sv3Estimate())
+        if changed:
+            self.update_all(changed)
+
+    def _update_sv3_estimate(self, message: MessageC3Response) -> dict[str, Any]:
+        """Consume only verified SV3 samples and expire on subsequent messages."""
+        with self._sv3_lock:
+            estimator = self._sv3_estimator
+            if estimator is None:
+                return {}
+            now = monotonic()
+            if (
+                message.body_type == ListTypes.X00
+                and message.message_type in (MessageType.query, MessageType.notify1)
+                and bytes(message.body[1:3]) in (C3_20B0_COMMAND, C3_2F10_COMMAND)
+                and hasattr(message, "sv3_open")
+            ):
+                estimator.observe(message.sv3_open, now)
+            return self._store_sv3_estimate(estimator.snapshot(now))
 
     @staticmethod
     def _valid_quintuple_limits(lower: float | None, upper: float | None) -> bool:
@@ -1241,10 +1346,11 @@ class MideaC3Device(MideaDevice):
     def set_customize(self, customize: str) -> None:
         """Midea C3 device set customize."""
         self._temperature_step = self._default_temperature_step
+        params = None
         if customize and len(customize) > 0:
             try:
                 params = json.loads(customize)
-                if params and "temperature_step" in params:
+                if isinstance(params, dict) and "temperature_step" in params:
                     temp_step = params.get("temperature_step")
                     if isinstance(temp_step, float | int):
                         self._temperature_step = float(temp_step)
@@ -1260,6 +1366,7 @@ class MideaC3Device(MideaDevice):
                     self.device_id,
                 )
             self.update_all({"temperature_step": self._temperature_step})
+        self._configure_sv3(params)
 
 
 class MideaAppliance(MideaC3Device):

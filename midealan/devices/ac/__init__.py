@@ -2018,10 +2018,8 @@ class MideaACDevice(MideaDevice):
         message.power = self._attributes[DeviceAttributes.power]
         if self._model_capabilities.has_bb_wired_follow_me:
             message.wired_follow_me = self._wired_follow_me_for_full_write()
-            message.bb_aux_flags = self._bb_aux_flags & ~BB_WIRED_FOLLOW_ME_MASK
         else:
             message.follow_me = self._attributes[DeviceAttributes.follow_me]
-            message.bb_aux_flags = self._bb_aux_flags
         message.prompt_tone = self._attributes[DeviceAttributes.prompt_tone]
         message.aux_heating = self._attributes[DeviceAttributes.aux_heating]
         message.mode = self._attributes[DeviceAttributes.mode]
@@ -2044,8 +2042,15 @@ class MideaACDevice(MideaDevice):
                 message.fresh_air_fan_speed = speed
         message.sn8_flag = self._bb_sn8_flag
         message.timer = self._bb_timer
-        message.fresh_air_remove_odor = self._bb_fresh_air_remove_odor
+        self._refresh_bb_aux_flags(message)
         return message
+
+    def _refresh_bb_aux_flags(self, message: MessageSubProtocolSet) -> None:
+        """Preserve shared BB state while leaving wired Follow Me to its setter."""
+        message.bb_aux_flags = self._bb_aux_flags
+        if self._model_capabilities.has_bb_wired_follow_me:
+            message.bb_aux_flags &= ~BB_WIRED_FOLLOW_ME_MASK
+        message.fresh_air_remove_odor = self._bb_fresh_air_remove_odor
 
     def build_send(
         self,
@@ -2188,6 +2193,8 @@ class MideaACDevice(MideaDevice):
         with self._pending_mode_state_lock:
             if self._writer is not writer:
                 return
+            # X11/X20 may have updated bytes 4 and 36 while this write was queued.
+            self._refresh_bb_aux_flags(cmd)
             now = time.monotonic()
             pending = (
                 self._pending_bb_airflow.copy()

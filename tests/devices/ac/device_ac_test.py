@@ -3905,6 +3905,33 @@ class TestMideaACDevice:
             device.process_message(self._response(body))
             assert not device._pending_bb_airflow
 
+    def test_central_airflow_queued_write_refreshes_shared_flags(self) -> None:
+        """A queued swing write must not restart fresh air after an X20 update."""
+        device = self._make_device("22396569", 1)
+        device._writer = Mock()
+        loop = Mock()
+        device._stream_loop = loop
+        body = bytearray(6 + 38)
+        body[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[10] = 0x08
+        body[42] = 0x80
+        device.process_message(self._response(body))
+
+        with patch.object(MideaDevice, "_build_send") as send:
+            device.set_swing(True, True)
+            callback, *args = loop.call_soon_threadsafe.call_args.args
+            send.assert_not_called()
+            body[5] = ListTypes.X20
+            body[10] = 0x01
+            body[42] = 0
+            device.process_message(self._response(body))
+            callback(*args)
+
+        command = send.call_args.args[0]
+        assert command.body[10] == 0x01
+        assert command.body[42] == 0x08
+        assert command.body[7] & 0x0F == 0x0F
+
     def test_central_airflow_stale_connection_drops_queued_write(self) -> None:
         """A command queued on an old stream cannot affect a later stream."""
         device = self._make_device("22396569", 1)

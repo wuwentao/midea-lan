@@ -1164,3 +1164,50 @@ def test_v66_unconfirmed_selection_can_be_retried_or_reset() -> None:
         device.process_message(frame(status))
         device.process_message(frame(TD100_MIXED))
         device.set_attribute("softener_control", "l2")
+
+
+@pytest.mark.parametrize("written", [False, True])
+def test_v66_reconnect_program_selection(written: bool) -> None:
+    """Only a transmitted selection can require confirmation on a new stream."""
+    device = MideaDBDevice(customize="", **device_args("38130798", 12376))
+    device.process_message(frame(TD100_MIXED))
+    with patch.object(device, "build_send") as send:
+        with patch.object(device, "_writer", Mock()):
+            device.set_attribute("program_control", "fast_wash")
+            sent = send.call_args_list[0].kwargs["on_sent"]
+            if written:
+                sent()
+            device.set_attribute("start", False)
+        with patch.object(device, "_writer", Mock()):
+            device.process_message(frame(TD100_MIXED))
+            if not written:
+                sent()  # A stale callback cannot resurrect a dropped selection.
+            if written:
+                with pytest.raises(ValueError, match="selected program"):
+                    device.set_attribute("softener_control", "l2")
+                with pytest.raises(ValueError, match="before start"):
+                    device.set_attribute("start", True)
+                fast = bytearray(TD100_MIXED)
+                fast[4] = 2
+                device.process_message(frame(fast))
+            device.set_attribute("start", True)
+
+
+def test_v66_inline_pause_cannot_release_queued_edit() -> None:
+    """An inline pause can finish before an executor's earlier queued edit."""
+    device = MideaDBDevice(customize="", **device_args("38130798", 12376))
+    device.process_message(frame(TD100_MIXED))
+    with (
+        patch.object(device, "_writer", Mock()),
+        patch.object(device, "build_send") as send,
+    ):
+        device.set_attribute("softener_control", "l2")
+        sent = send.call_args_list[0].kwargs["on_sent"]
+        device.set_attribute("start", False)
+        send.call_args.kwargs["on_sent"]()
+        device.process_message(frame(TD100_MIXED))
+        with pytest.raises(ValueError, match="before start"):
+            device.set_attribute("start", True)
+        sent()
+        device.process_message(frame(TD100_MIXED))
+        device.set_attribute("start", True)

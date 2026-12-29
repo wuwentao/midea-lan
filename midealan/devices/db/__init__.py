@@ -330,7 +330,7 @@ class MideaDBDevice(MideaDevice):
         self._control_lock = RLock()
         self._control_epoch = 0
         self._expected_program: str | None = None
-        self._pending_write: tuple[int, object] | None = None
+        self._pending_writes: dict[int, object] = {}
         is_v41 = any(
             self.subtype == subtype and model in (self.model, self.sn8)
             for model, subtype in V41_PROFILES
@@ -458,13 +458,16 @@ class MideaDBDevice(MideaDevice):
                     self._attributes[attr] = value
                 new_status[str(attr)] = self._attributes[attr]
         if self._controls is not None and hasattr(message, "washing_data"):
-            if self._pending_write is not None:
-                # An executor queued the write. Reports on this stream are
-                # pre-command until the writer callback runs. A replacement
-                # stream drops queued writes and must accept its own status.
-                if self._pending_write[1] is self._writer:
+            if self._pending_writes:
+                # The transport drops callbacks for replaced connections. A
+                # report on the current stream must follow all its writes.
+                self._pending_writes = {
+                    epoch: writer
+                    for epoch, writer in self._pending_writes.items()
+                    if writer is self._writer
+                }
+                if self._pending_writes:
                     return new_status
-                self._pending_write = None
             controls = self._controls.update(message.body)
             self._attributes.update(controls)
             new_status.update({str(attr): value for attr, value in controls.items()})
@@ -545,7 +548,12 @@ class MideaDBDevice(MideaDevice):
         with self._control_lock:
             self._set_db_attribute(attr, value)
 
-    def _dispatch_control(self, command: MessageRequest) -> None:
+    def _dispatch_control(
+        self,
+        command: MessageRequest,
+        *,
+        program: str | None = None,
+    ) -> None:
         """Invalidate v66 standby state for edits and operational transitions."""
         controls = self._controls
         if not isinstance(controls, V66Controls):
@@ -557,23 +565,28 @@ class MideaDBDevice(MideaDevice):
         self._control_epoch += 1
         epoch = self._control_epoch
         self._attributes.update(controls.suspend_edits())
-        prior_pending = self._pending_write
         writer = self._writer
 
         def sent() -> None:
             with self._control_lock:
-                # A later power or pause command may already be queued.
-                if self._pending_write is not None and self._pending_write[0] == epoch:
-                    self._pending_write = None
+                # A pause on the stream loop can finish before an earlier
+                # queued edit. Only require a program that reached the wire.
+                if (
+                    self._pending_writes.pop(epoch, None) is not None
+                    and program is not None
+                ):
+                    self._expected_program = program
 
         try:
             if writer is None:
                 self.build_send(command)
+                if program is not None:
+                    self._expected_program = program
             else:
-                self._pending_write = (epoch, writer)
+                self._pending_writes[epoch] = writer
                 self.build_send(command, on_sent=sent)
         except SocketException:
-            self._pending_write = prior_pending
+            self._pending_writes.pop(epoch, None)
             # A synchronous missing-stream error precedes the write. A failed
             # follow-up query or a newer callback must never roll back a send.
             if self._control_epoch == epoch:
@@ -604,12 +617,12 @@ class MideaDBDevice(MideaDevice):
                 value,
                 self._message_protocol_version,
             )
-            self._dispatch_control(message_set)
-            if (
-                isinstance(self._controls, V66Controls)
-                and attr == ControlAttributes.program_control
-            ):
-                self._expected_program = str(value)
+            self._dispatch_control(
+                message_set,
+                program=str(value)
+                if attr == ControlAttributes.program_control
+                else None,
+            )
             self.build_send(MessageQuery(self._message_protocol_version))
             return
         if not isinstance(value, bool):

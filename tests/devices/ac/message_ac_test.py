@@ -8,6 +8,7 @@ import pytest
 from midealan.const import ProtocolVersion
 from midealan.crc8 import calculate
 from midealan.devices.ac.message import (
+    _AIR_RECORD_QUERY_TAGS,
     _B1_DEFAULT_PROPERTIES,
     _B1_MAX_CAPABILITY_BATCHES,
     _B1_MAX_PROPERTIES_PER_BATCH,
@@ -25,6 +26,7 @@ from midealan.devices.ac.message import (
     CapabilityBody,
     CapabilityTag,
     CapabilityValue,
+    DisplayToggleMode,
     GroupDataQuery,
     GroupOneQuery,
     GroupSevenQuery,
@@ -40,6 +42,7 @@ from midealan.devices.ac.message import (
     MessageSubProtocolSet,
     PowerFormats,
     PowerQuery,
+    PropertiesAirQuery,
     PropertiesCapsQuery,
     PropertiesCapsQuery1,
     PropertiesDefaultQuery,
@@ -228,16 +231,20 @@ class TestToggleDisplay:
 
     def test_toggle_disply_body(self) -> None:
         """Test toggle display body."""
-        msg = ToggleDisplay(protocol_version=ProtocolVersion.V1)
+        msg = ToggleDisplay(
+            protocol_version=ProtocolVersion.V1,
+            mode=DisplayToggleMode.LUA_61,
+        )
         expected_body = bytearray(
             [
                 0x41,
-                0x02,
+                0x61,
                 0x00,
                 0xFF,
                 0x02,
                 0x00,
                 0x02,
+                0x00,
                 0x00,
                 0x00,
                 0x00,
@@ -255,30 +262,42 @@ class TestToggleDisplay:
         )
         assert msg.body[:-2] == expected_body
         msg.prompt_tone = True
+        # The Q13/Q15 Lua protocol uses the same toggle frame regardless of
+        # the public prompt_tone setting.
+        assert msg.body[:-2] == expected_body
+
+    def test_toggle_display_legacy_body(self) -> None:
+        """Unverified AC models retain the legacy toggle command and tone bit."""
+        msg = ToggleDisplay(protocol_version=ProtocolVersion.V1)
         expected_body = bytearray(
             [
                 0x41,
-                0x02 | 0x40,
+                0x02,
                 0x00,
                 0xFF,
                 0x02,
                 0x00,
                 0x02,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
+                *([0x00] * 13),
             ],
         )
+        assert msg.body[:-2] == expected_body
+        msg.prompt_tone = True
+        expected_body[1] = 0x42
+        assert msg.body[:-2] == expected_body
+
+    def test_toggle_display_c1_body(self) -> None:
+        """C1 Lua models use the longer frame and 0x81 when tone is off."""
+        msg = ToggleDisplay(
+            protocol_version=ProtocolVersion.V1,
+            mode=DisplayToggleMode.LUA_C1,
+        )
+        expected_body = bytearray(
+            [0x41, 0x81, 0x00, 0xFF, 0x02, 0xFF, 0x02, 0x02, *([0x00] * 15)],
+        )
+        assert msg.body[:-2] == expected_body
+        msg.prompt_tone = True
+        expected_body[1] = 0xC1
         assert msg.body[:-2] == expected_body
 
 
@@ -475,8 +494,11 @@ class TestTagDatasets:
     def test_dataset_sizes(self) -> None:
         """Test each dataset has the expected number of tags."""
         assert len(COMMON_TAGS) == 16
+        # purify (0x0232) and humidify (0x0235) are intentionally excluded from
+        # PROPERTIES_TAGS; they are queried only via the isolated,
+        # model-gated PropertiesAirQuery (see test_air_record_query_tags).
         assert len(PROPERTIES_TAGS) == 23
-        assert len(CAPABILITY_ONLY_TAGS) == 20
+        assert len(CAPABILITY_ONLY_TAGS) == 19
 
     def test_common_tags_included_in_properties(self) -> None:
         """Test COMMON_TAGS is a subset of PROPERTIES_TAGS."""
@@ -508,6 +530,47 @@ class TestTagDatasets:
         assert int(CapabilityTag.body_check) in CAPABILITY_ONLY_TAGS
         assert int(CapabilityTag.eco) in CAPABILITY_ONLY_TAGS
         assert int(CapabilityTag.filter_remind) in CAPABILITY_ONLY_TAGS
+
+    def test_air_record_query_tags(self) -> None:
+        """Test purify/humidify are isolated-query-only, not in the datasets."""
+        # They are neither B5-only (CAPABILITY_ONLY_TAGS) nor part of the shared
+        # B1 allowlist; the isolated PropertiesAirQuery carries them instead.
+        assert int(CapabilityTag.purify) not in PROPERTIES_TAGS
+        assert int(CapabilityTag.humidify) not in PROPERTIES_TAGS
+        assert int(CapabilityTag.purify) not in CAPABILITY_ONLY_TAGS
+        assert int(CapabilityTag.humidify) not in CAPABILITY_ONLY_TAGS
+        assert (
+            int(CapabilityTag.purify),
+            int(CapabilityTag.humidify),
+        ) == _AIR_RECORD_QUERY_TAGS
+        # fresh_air_1 (0x0233) is a plain default B1 property, not isolated.
+        assert int(CapabilityTag.fresh_air_1) in PROPERTIES_TAGS
+        assert int(CapabilityTag.fresh_air_1) not in _AIR_RECORD_QUERY_TAGS
+
+    def test_air_tags_never_collected_into_shared_query(self) -> None:
+        """Test advertising purify/humidify never adds them to shared batches."""
+        # Even if a device advertised them in B5, collect_capability_properties
+        # must not place them in the shared dynamic query (the empty-list poison
+        # at https://github.com/wuwentao/midea_ac_lan/issues/987).
+        collected = _PropertiesCapsQueryBase.collect_capability_properties(
+            {
+                CapabilityTag.purify.name: True,
+                CapabilityTag.humidify.name: True,
+            },
+        )
+        assert int(CapabilityTag.purify) not in collected
+        assert int(CapabilityTag.humidify) not in collected
+
+    def test_isolated_air_query_body(self) -> None:
+        """Test PropertiesAirQuery packs exactly the two air tags."""
+        query = PropertiesAirQuery(3)
+        assert query.properties == _AIR_RECORD_QUERY_TAGS
+        body = query._body
+        # One length byte, then little-endian [low, high] per tag.
+        assert body[0] == len(_AIR_RECORD_QUERY_TAGS)
+        assert bytes(body[1:]) == bytes(
+            [0x32, 0x02, 0x35, 0x02],
+        )
 
 
 class TestFormatPropertyTags:
@@ -1281,6 +1344,53 @@ class TestMessageACResponse:
             ),
         )
         assert response.degerming_active is True
+
+    @pytest.mark.parametrize(("raw_display", "expected"), [(0x07, False), (0x00, True)])
+    def test_b1_0x7e_screen_display_state(
+        self,
+        raw_display: int,
+        expected: bool,
+    ) -> None:
+        """Decode Lua cursor+15 display state from 0x7e value index 11."""
+        body = bytearray(19)
+        body[0] = 0xB1
+        body[1] = 0x01
+        body[2] = 0x7E
+        body[3] = 0x00
+        body[4] = 0x00
+        body[5] = 12
+        body[7] = 0x01  # payload[1]: power on
+        body[17] = raw_display  # payload[11]: screenDisplayNowValue
+
+        response = MessageACResponse(self.header + body)
+
+        assert hasattr(response, "screen_display")
+        assert response.screen_display is expected
+
+    def test_new_protocol_temperature_does_not_decode_display_from_setpoint(
+        self,
+    ) -> None:
+        """Do not treat model 22013279 setpoint bit 0 as display state."""
+        body = bytearray(62)
+        body[0] = 0xB1
+        body[1] = 0x01
+        body[2] = 0x7E
+        body[3] = 0x00
+        body[4] = 0x00
+        body[5] = 0x38
+        payload = bytearray(56)
+        payload[1] = 0x1D  # Valid setpoint with bit 0 set.
+        payload[11] = 0x00  # A display-on value must not be inferred here.
+        payload[40] = 0x6A
+        payload[41] = 0x08
+        body[6 : 6 + len(payload)] = payload
+
+        response = MessageACResponse(
+            self.header + body,
+            new_protocol_temperature=True,
+        )
+
+        assert not hasattr(response, "screen_display")
 
     def test_b1_degerming_state_off(self) -> None:
         """Test degerming state is read from the 0x7e payload (captured off)."""

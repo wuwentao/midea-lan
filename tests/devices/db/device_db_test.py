@@ -416,6 +416,101 @@ class TestMideaDBDevice:
             assert message.start is True
             assert message.washing_data == bytearray([])
 
+    @pytest.mark.parametrize("start", [True, False])
+    @pytest.mark.parametrize(
+        ("model", "sn8"),
+        [("38124206", None), ("marketing name", "38124206")],
+    )
+    def test_issue_402_v41_status_and_safe_start(
+        self,
+        start: bool,
+        model: str,
+        sn8: str | None,
+    ) -> None:
+        """Decode MF200DWB v41 fields and keep Start/Pause settings-neutral."""
+        device = MideaDBDevice(
+            customize="",
+            **device_args(model, 0, sn8=sn8),
+        )
+        device.process_message(frame(DB_BODY))
+        assert device.get_attribute(DeviceAttributes.program) == "water_mixed_wash"
+        assert device.get_attribute(DeviceAttributes.dryer) == 0
+        assert DeviceAttributes.parameter_control_supported not in device.attributes
+
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.start, start)
+        assert send.call_count == 2
+        message = send.call_args_list[0].args[0]
+        assert isinstance(message, MessageParameters)
+        assert message.body == bytes([0x02, 0xFF, int(start)]) + b"\xff" * 19
+        assert isinstance(send.call_args_list[1].args[0], MessageQuery)
+
+    def test_issue_402_rejects_invalid_start(self) -> None:
+        """Reject non-boolean Start values before sending any command."""
+        device = MideaDBDevice(customize="", **device_args("38124206", 0))
+        with (
+            patch.object(device, "build_send") as send,
+            pytest.raises(ValueWrongType, match="Expected bool"),
+        ):
+            device.set_attribute(DeviceAttributes.start, "on")
+        send.assert_not_called()
+
+    @pytest.mark.parametrize("attr", [DeviceAttributes.start, DeviceAttributes.power])
+    def test_issue_402_toshiba_fallback(self, attr: DeviceAttributes) -> None:
+        """Recheck the active protocol even after recognizing MF200DWB."""
+        device = MideaDBDevice(customize="", **device_args("38124206", 0))
+        device.process_message(
+            bytes(encode_toshiba_frame(DeviceType.DB, 3, toshiba_body())),
+        )
+        with (
+            patch.object(device, "build_send") as send,
+            pytest.raises(ValueError, match="Toshiba"),
+        ):
+            device.set_attribute(attr, True)
+        send.assert_not_called()
+
+    @pytest.mark.parametrize("power", [True, False])
+    def test_issue_402_preserves_power(self, power: bool) -> None:
+        """Keep the original MF200DWB Power command after adding v41 status."""
+        device = MideaDBDevice(customize="", **device_args("38124206", 0))
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.power, power)
+        send.assert_called_once()
+        message = send.call_args.args[0]
+        assert isinstance(message, MessagePower)
+        assert message.body == bytes([0x02, int(power)]) + b"\xff" * 20
+
+    @pytest.mark.parametrize("start", [True, False])
+    @pytest.mark.parametrize("with_status", [True, False])
+    def test_issue_703_start_does_not_replay_status_flags(
+        self,
+        start: bool,
+        with_status: bool,
+    ) -> None:
+        """Use the no-change start frame for the reported DB washer identity."""
+        device = MideaDBDevice(
+            customize="",
+            **device_args("38124205", 298),
+        )
+        if with_status:
+            device.process_message(frame(DB_BODY))
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.start, start)
+        assert send.call_count == 2
+        message = send.call_args_list[0].args[0]
+        assert isinstance(message, MessageParameters)
+        assert message.body == bytes([0x02, 0xFF, int(start)]) + b"\xff" * 19
+        assert isinstance(send.call_args_list[1].args[0], MessageQuery)
+
+    def test_issue_703_does_not_enable_complete_v33_controls(self) -> None:
+        """Keep the issue identity outside the complete v33 write profile."""
+        device = MideaDBDevice(
+            customize="",
+            **device_args("38124205", 298),
+        )
+        assert device.get_parameter_options(DeviceAttributes.program_control) == []
+        assert DeviceAttributes.parameter_control_supported not in device.attributes
+
     def test_set_attribute_not_supported(self) -> None:
         """Test set attribute with an unsupported attribute does not send."""
         with patch.object(self.device, "build_send") as mock_build_send:
@@ -486,6 +581,7 @@ class TestMideaDBDevice:
             ("38130798", 12376, None, None, "v66-write"),
             ("unknown", 12376, "38130798", None, "v66-write"),
             ("38130798", 12376, None, "0008", "legacy"),
+            ("38124206", 0, None, None, "v41-basic"),
             ("unknown", 99, None, None, "legacy"),
             ("toshiba", 0, None, "0008", "legacy"),
         ],
@@ -499,7 +595,7 @@ class TestMideaDBDevice:
         tag: str,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Log the recognized DB profile at init."""
+        """Log the recognized profile at init."""
         args = device_args(model, subtype, sn8=sn8)
         if manufacturer_code is not None:
             args["manufacturer_code"] = manufacturer_code

@@ -15,6 +15,7 @@ from midealan.exceptions import SocketException, ValueWrongType
 from midealan.message import MessageRequest, MessageType, ToshibaFrame
 
 from .message import (
+    SAFE_START_ONLY_PROFILES,
     TOSHIBA_PROGRAMS,
     V33_PROFILES,
     V41_PROFILES,
@@ -32,6 +33,7 @@ from .message import (
     V66Controls,
     decode_v41_consumption,
     decode_v41_status,
+    safe_start_message,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -337,10 +339,14 @@ class MideaDBDevice(MideaDevice):
             self.subtype == subtype and model in (self.model, self.sn8)
             for model, subtype in V66_PROFILES
         )
-        self._v41_readonly = is_v41
+        self._is_v41_profile = is_v41
+        self._safe_start_only_profile = not self.toshiba_protocol and any(
+            self.subtype == subtype and model in (self.model, self.sn8)
+            for model, subtype in SAFE_START_ONLY_PROFILES
+        )
         self._profile_programs = V41_PROGRAMS if is_v41 else {}
         self._profile_temperatures = V41_TEMPERATURES if is_v41 or is_v66_write else {}
-        if self._v41_readonly:
+        if self._is_v41_profile:
             self._attributes.update(dict.fromkeys(V41Attributes))
         # Frame shape alone is insufficient to authorize writes.
         is_v33_write = not self.toshiba_protocol and any(
@@ -357,7 +363,11 @@ class MideaDBDevice(MideaDevice):
                 ControlAttributes.program_control
             ].options
         if is_v41:
-            profile = DBProfile.v41_readonly
+            profile = (
+                DBProfile.v41_basic
+                if self._safe_start_only_profile
+                else DBProfile.v41_readonly
+            )
         elif is_v66_write:
             profile = DBProfile.v66_write
         elif is_v33_write:
@@ -404,7 +414,6 @@ class MideaDBDevice(MideaDevice):
         message = MessageDBResponse(msg)
         _LOGGER.debug("[%s] Received: %s", self.device_id, message)
         new_status = {}
-
         for attr in self._attributes:
             if hasattr(message, str(attr)):
                 value = getattr(message, str(attr))
@@ -473,7 +482,7 @@ class MideaDBDevice(MideaDevice):
                 for field in V66_STANDBY_STATUS:
                     self._attributes[field] = report[field]
                     new_status[str(field)] = report[field]
-        if self._v41_readonly:
+        if self._is_v41_profile:
             v41_status = (
                 decode_v41_status(message.body)
                 if hasattr(message, "washing_data")
@@ -575,9 +584,10 @@ class MideaDBDevice(MideaDevice):
 
     def _set_db_attribute(self, attr: str, value: bool | float | str) -> None:
         """Validate and schedule a command against the locked snapshot."""
-        if self._v41_readonly and attr in (
-            DeviceAttributes.power,
-            DeviceAttributes.start,
+        if (
+            self._is_v41_profile
+            and not self._safe_start_only_profile
+            and attr in (DeviceAttributes.power, DeviceAttributes.start)
         ):
             raise ValueWrongType("[db] v41 profile is read-only")
         self.reject_toshiba_write()
@@ -618,6 +628,18 @@ class MideaDBDevice(MideaDevice):
                 # instead of replaying a stale start snapshot.
                 self.build_send(
                     self._controls.start_message(
+                        start=value,
+                        protocol_version=self._message_protocol_version,
+                    ),
+                )
+                self.build_send(MessageQuery(self._message_protocol_version))
+                return
+            if self._safe_start_only_profile:
+                # This identity is verified only for the Start/Pause workaround;
+                # leave every reported parameter at the protocol's no-change
+                # sentinel rather than replaying a possibly stale status byte.
+                self.build_send(
+                    safe_start_message(
                         start=value,
                         protocol_version=self._message_protocol_version,
                     ),

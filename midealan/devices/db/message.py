@@ -35,14 +35,21 @@ type ControlValue = bool | int | str | None
 
 # Write support is gated separately from shared v41 status decoding.
 # Do not enable writes solely because the model has a v41 decoder.
-# Protocol reference: wuwentao/midea-lua, lua/0xDB/T_0000_DB_33.lua and
-# T_0000_DB_41.lua.
+# Protocols in wuwentao/midea-lua, lua/0xDB: T_0000_DB_33.lua,
+# T_0000_DB_41.lua and T_0000_DB_12376_2023092001.lua.
 PROFILE_MODEL = "38131140"
 PROFILE_SUBTYPE = 13145
 # Verified v33 write-control identities, as a frozenset of (model/sn8, subtype)
 # pairs mirroring V41_PROFILES. Add future verified v33 models here rather than
-# widening the gate; an identity here enables writes, so never auto-detect it.
+# widening the gate; an identity here enables the complete write surface, so
+# never auto-detect it.
 V33_PROFILES = frozenset({(PROFILE_MODEL, PROFILE_SUBTYPE)})
+# MF200DWB (#402) matches T_0000_DB_41.lua status and accepts a 22-byte
+# Start/Pause command with all other fields set to 0xFF.
+PROFILE_V41_MF200DWB = ("38124206", 0)
+# These identities keep legacy Power and use only the no-change Start/Pause
+# encoder. Neither has a verified complete parameter write profile.
+SAFE_START_ONLY_PROFILES = frozenset({("38124205", 298), PROFILE_V41_MF200DWB})
 PROFILE_V41_MODEL = "38132386"
 PROFILE_V41_SUBTYPE = 0
 # Front-load washer-dryer MF200D80WB/T-A1 (South America). Its cloud plugin
@@ -58,6 +65,7 @@ PROFILE_V41_MD10L7PRO_SUBTYPE = 13914
 V66_PROFILES = frozenset({("38130798", 12376)})
 V41_PROFILES = frozenset(
     {
+        PROFILE_V41_MF200DWB,
         (PROFILE_V41_MODEL, PROFILE_V41_SUBTYPE),
         (PROFILE_V41_WASHER_DRYER_MODEL, PROFILE_V41_WASHER_DRYER_SUBTYPE),
         (PROFILE_V41_MD10L7PRO_MODEL, PROFILE_V41_MD10L7PRO_SUBTYPE),
@@ -149,6 +157,7 @@ class DBProfile(StrEnum):
     legacy = "legacy"
     v33_write = "v33-write"
     v66_write = "v66-write"
+    v41_basic = "v41-basic"
     v41_readonly = "v41-readonly"
 
 
@@ -895,10 +904,11 @@ class DBControls:
         """
         if not self.body:
             raise ValueError("Keep the appliance powered on before start")
-        body = parameter_body()
-        body[STATUS_OFFSET] = START_COMMAND if start else PAUSE_COMMAND
-        body[FUNCTION_FLAGS_OFFSET] = self.body[FUNCTION_FLAGS_OFFSET]
-        return MessageParameters(protocol_version, body)
+        return safe_start_message(
+            start=start,
+            protocol_version=protocol_version,
+            function_flags=self.body[FUNCTION_FLAGS_OFFSET],
+        )
 
     def _encode(self, attr: ControlAttributes, value: bool | float | str) -> bytearray:
         """Encode a verified select option, preserving all other fields."""
@@ -1033,6 +1043,27 @@ class DBControls:
             CLOUD_PROGRAM_START:CLOUD_PROGRAM_END
         ]
         return body
+
+
+def safe_start_message(
+    *,
+    start: bool,
+    protocol_version: int,
+    function_flags: int | None = None,
+) -> MessageParameters:
+    """Start or pause without replaying the washer's parameter snapshot.
+
+    DB Lua profiles use 0xFF as the no-change sentinel. Replaying the 13-byte
+    status slice used by ``MessageStart`` turns status and feature bits into a
+    new parameter command (the failure reported in midea_ac_lan#703). The
+    verified v33 profile may preserve its packed function byte; a start-only
+    profile leaves that byte unchanged as well by retaining the 0xFF sentinel.
+    """
+    parameters = parameter_body()
+    parameters[STATUS_OFFSET] = START_COMMAND if start else PAUSE_COMMAND
+    if function_flags is not None:
+        parameters[FUNCTION_FLAGS_OFFSET] = function_flags
+    return MessageParameters(protocol_version, parameters)
 
 
 # T_0000_DB_12376_2023092001.lua: bodyBytes[6] packs soakCount and dryer, [12] is

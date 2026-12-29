@@ -33,8 +33,8 @@ PAUSE_COMMAND = 0
 type ControlValue = bool | int | str | None
 
 
-# Only the DB v33 control profile is verified for writes. DB v41 is decoded
-# read-only. Verify each profile before enabling commands for another model.
+# Only v33 enables parameter writes. v41 status support alone does not
+# authorize any commands.
 # Protocol reference: wuwentao/midea-lua, lua/0xDB/T_0000_DB_33.lua and
 # T_0000_DB_41.lua.
 PROFILE_MODEL = "38131140"
@@ -44,11 +44,12 @@ PROFILE_SUBTYPE = 13145
 # widening the gate; an identity here enables the complete write surface, so
 # never auto-detect it.
 V33_PROFILES = frozenset({(PROFILE_MODEL, PROFILE_SUBTYPE)})
-# The front-load washer reported in midea_ac_lan#703 uses the same DB control
-# framing, but its cloud identity is not a verified complete v33 write profile.
-# Give it only the no-change Start/Pause workaround until a model-specific Lua
-# download confirms the complete writable feature set.
-SAFE_START_ONLY_PROFILES = frozenset({("38124205", 298)})
+# MF200DWB (#402) matches T_0000_DB_41.lua status and accepts a 22-byte
+# Start/Pause command with all other fields set to 0xFF.
+PROFILE_V41_MF200DWB = ("38124206", 0)
+# These identities keep legacy Power and use only the no-change Start/Pause
+# encoder. Neither has a verified complete parameter write profile.
+SAFE_START_ONLY_PROFILES = frozenset({("38124205", 298), PROFILE_V41_MF200DWB})
 PROFILE_V41_MODEL = "38132386"
 PROFILE_V41_SUBTYPE = 0
 # Front-load washer-dryer MF200D80WB/T-A1 (South America). Its cloud plugin
@@ -61,6 +62,7 @@ PROFILE_V41_MD10L7PRO_MODEL = "38131780"
 PROFILE_V41_MD10L7PRO_SUBTYPE = 13914
 V41_PROFILES = frozenset(
     {
+        PROFILE_V41_MF200DWB,
         (PROFILE_V41_MODEL, PROFILE_V41_SUBTYPE),
         (PROFILE_V41_WASHER_DRYER_MODEL, PROFILE_V41_WASHER_DRYER_SUBTYPE),
         (PROFILE_V41_MD10L7PRO_MODEL, PROFILE_V41_MD10L7PRO_SUBTYPE),
@@ -151,6 +153,7 @@ class DBProfile(StrEnum):
 
     legacy = "legacy"
     v33_write = "v33-write"
+    v41_basic = "v41-basic"
     v41_readonly = "v41-readonly"
 
 

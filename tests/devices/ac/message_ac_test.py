@@ -1180,6 +1180,18 @@ class TestMessageSubProtocolSet:
 
         assert msg.body[14] & 0x80
 
+    def test_sub_protocol_set_preserves_aux_flags_and_remove_odor(self) -> None:
+        """Preserve bus-shared byte-4 flags and byte-36 remove-odor bit."""
+        msg = MessageSubProtocolSet(protocol_version=ProtocolVersion.V1)
+        msg.bb_aux_flags = 0x09  # new_wind_machine (0x08) | autoHumi (0x01)
+        msg.fresh_air_remove_odor = True
+
+        assert msg.body[10] == 0x09
+        assert msg.body[42] == 0x88
+
+        msg.wired_follow_me = True
+        assert msg.body[10] == 0x49
+
 
 class TestMessageSet:
     """Test Message General Set."""
@@ -3495,6 +3507,30 @@ class TestMessageACResponse:
         assert full_body.power is True
         assert full_body.humidify is True
         assert full_body.target_humidity == 50
+
+    def test_bb_0x11_parses_aux_flags_and_remove_odor_length_guard(self) -> None:
+        """Parse byte-4 aux flags and guard byte-36 remove-odor against trailer."""
+        # 6-byte BB head + 37-byte body: index 36 is the kept trailer byte.
+        short = bytearray(6 + 37)
+        short[5] = 0x11
+        short[6 + 4] = 0x08  # new_wind_machine
+        short[6 + 36] = 0x80  # trailer byte, must not be parsed
+
+        short_body = SubProtocolBody(short)
+
+        assert short_body.bb_aux_flags == 0x08
+        assert not hasattr(short_body, "bb_fresh_air_remove_odor")
+
+        # 6-byte BB head + 38-byte body: index 36 is payload, index 37 is trailer.
+        full = bytearray(6 + 38)
+        full[5] = 0x20
+        full[6 + 4] = 0x09
+        full[6 + 36] = 0x80
+
+        full_body = SubProtocolBody(full)
+
+        assert full_body.bb_aux_flags == 0x09
+        assert full_body.bb_fresh_air_remove_odor is True
 
     def test_captured_bb_0x11_humidify_zero_target(self) -> None:
         """Test that a zero X11 target humidity is reported as unknown."""

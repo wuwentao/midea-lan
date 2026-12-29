@@ -978,11 +978,16 @@ class TestGetDeviceInfo:
 
     @pytest.mark.parametrize(
         ("sn", "reply"),
-        [(None, _legacy_device_info_reply(11)), ("SN", b"\x12\x34")],
-        ids=["no serial number", "no result code"],
+        [
+            (None, _legacy_device_info_reply(11)),
+            ("SN", b"\x12\x34"),
+            ("SN", _legacy_device_info_reply(0)),
+            ("SN", _legacy_device_info_reply(12)),
+        ],
+        ids=["no serial number", "no result code", "success", "other error"],
     )
     def test_get_device_info_no_fallback(self, sn: str | None, reply: bytes) -> None:
-        """Without a serial number or a result code, nothing more is sent."""
+        """Only the known SK-101 rejection with a serial permits a retry."""
         response, sock = self._get_device_info(sn, [reply])
         assert response == bytearray(reply)
         sock.sendall.assert_called_once_with(bytes(DEVICE_INFO_MSG))

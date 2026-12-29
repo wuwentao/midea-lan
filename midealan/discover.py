@@ -20,7 +20,6 @@ from .exceptions import ElementMissing, MideaLanError
 from .legacy import (
     LEGACY_MAGIC,
     LEGACY_MIN_FRAME_LENGTH,
-    LEGACY_RESULT_OK,
     build_login,
     frame_length,
     frame_result,
@@ -35,6 +34,8 @@ BYTES_2_PORT_LENGTH = 4
 DISCOVERY_LENGTH_HEADER = 8
 _DISCOVERY_LENGTH_SLICE = slice(4, 6)
 DEVICE_INFO_TIMEOUT = 8.0
+# Only result 11 was observed when SK-101 rejected DEVICE_INFO_MSG.
+_SK101_DISCOVERY_REJECTION = 11
 BROADCAST_MSG = bytearray(
     [
         0x5A,
@@ -465,7 +466,7 @@ def _parse_discover_response(
     security = LocalSecurity()
     data, addr = sock.recvfrom(DISCOVERY_RECV_BUFFER)
     ip = addr[0]
-    _LOGGER.debug("Received response from %s: %s", addr, data.hex())
+    _LOGGER.debug("Received discovery response from %s (%d bytes)", addr, len(data))
     if len(data) >= DISCOVERY_MIN_RESPONSE_LENGTH and (
         data[:2].hex() == "5a5a"
         or data[:2].hex() == "8370"
@@ -694,15 +695,18 @@ def _discover_receive_loop(
                     # request -- not a support problem.
                     _LOGGER.debug(
                         "Skipping device (type 0x%02x) not in the requested "
-                        "discover_type filter: %s",
+                        "discover_type filter",
                         device.get("type", 0),
-                        device,
                     )
                     continue
                 found_devices[device_id] = device
                 support = device.get("support", SUPPORT_SUPPORTED)
                 if support == SUPPORT_SUPPORTED:
-                    _LOGGER.debug("Found a supported device: %s", device)
+                    _LOGGER.debug(
+                        "Found supported device (type 0x%02x, protocol %s)",
+                        device.get("type", 0),
+                        device.get("protocol"),
+                    )
                 else:
                     # Surface the device anyway, but make the reason explicit so
                     # a user whose device "isn't found" can see why midealan
@@ -772,7 +776,12 @@ def get_device_info(
         bytes(DEVICE_INFO_MSG),
         deadline,
     )
+    # A missing or partial reply is not evidence of SK-101 support.
     if sn and _module_rejected_login(response):
+        _LOGGER.debug(
+            "V1 device-info request rejected (result %d), retrying SK-101 login",
+            frame_result(bytes(response)),
+        )
         # Leave half the remaining scan time for other UDP responders.
         now = time.monotonic()
         retry_deadline = now + (deadline - now) / 2
@@ -780,6 +789,7 @@ def get_device_info(
         response = _request_device_info(device_ip, device_port, login, retry_deadline)
         # Propagate failed retries so the scan skips this SK-101 announcement.
         parse_login_reply(bytes(response), login)
+        _LOGGER.debug("SK-101 discovery login verified")
     return response
 
 
@@ -789,7 +799,7 @@ def _module_rejected_login(response: bytearray) -> bool:
         len(frame) >= LEGACY_MIN_FRAME_LENGTH
         and is_login_reply_header(frame)
         and frame_length(frame) == len(frame)
-        and frame_result(frame) != LEGACY_RESULT_OK
+        and frame_result(frame) == _SK101_DISCOVERY_REJECTION
     )
 
 

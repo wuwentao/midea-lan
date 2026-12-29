@@ -181,6 +181,7 @@ BOOLEAN_FIELDS = {
     47: "sys_energy_ana_en",
     48: "hmi_energy_ana_set_en",
 }
+CURVE_TYPE_FIELDS = {45: "zone1_curve_type", 46: "zone2_curve_type"}
 TEMPERATURE_FIELDS = {
     6: "room_target_temp",
     7: "dhw_target_temp",
@@ -400,6 +401,7 @@ class C3QuintupleBasicBody(MessageBody):
         values = _read_fields(body)
         self.quintuple_basic = bool(values)
         self.quintuple_arrays = {}
+        self._parse_curve_types(values)
         for tag, name in BOOLEAN_FIELDS.items():
             if tag in values:
                 raw = values[tag][0]
@@ -455,6 +457,13 @@ class C3QuintupleBasicBody(MessageBody):
             for name in names:
                 if value is not None or name in TEMPERATURE_SENSOR_FIELDS:
                     setattr(self, name, value)
+
+    def _parse_curve_types(self, values: dict[int, bytes]) -> None:
+        """Expose the selected curve numbers independently of their enable flags."""
+        for tag, name in CURVE_TYPE_FIELDS.items():
+            if tag in values:
+                raw = values[tag][0]
+                setattr(self, name, None if raw == INVALID_BYTE else raw)
 
 
 SILENT_LEVELS = ("level_1", "level_2", "level_3")
@@ -2371,6 +2380,8 @@ class MessageC3Response(MessageResponse):
     aux_heat_on: bool
     defrost_valve_on: bool
     defrost_state: bool | None
+    zone1_curve_type: int | None
+    zone2_curve_type: int | None
     fact_req_solar_on: bool
     fact_req_ther_cool_on: bool
     cool_run: bool

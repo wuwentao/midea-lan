@@ -3200,6 +3200,65 @@ def full_status(changes: dict[int, bytes]) -> bytes:
     return frame(bytes(body), MessageType.query)
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "expected_first", "expected_second"),
+    [(5, 6, 5, 6), (0, 8, 0, 8), (255, 2, None, 2), (3, 255, 3, None)],
+)
+def test_curve_types_sequential(
+    first: int,
+    second: int,
+    expected_first: int | None,
+    expected_second: int | None,
+) -> None:
+    """Curve numbers are raw U8 values, not the existing enable flags."""
+    assert 10 + sum(BASIC_SIZES[:45]) == 72
+    assert 10 + sum(BASIC_SIZES[:46]) == 73
+    d = device()
+    status = d.process_message(
+        full_status(
+            {8: bytes(1), 9: bytes((1,)), 45: bytes((first,)), 46: bytes((second,))},
+        ),
+    )
+    assert status[A.zone1_curve_type] == expected_first
+    assert status[A.zone2_curve_type] == expected_second
+    assert status[A.zone1_curve] is False
+    assert status[A.zone2_curve] is True
+
+
+def test_curve_types_sparse_and_invalid() -> None:
+    """Sparse valid fields update only their own zone; malformed TLVs do not."""
+    d = device()
+    d.process_message(full_status({45: bytes((5,)), 46: bytes((2,))}))
+    envelope = "002010ffffffff01ffff"
+    status = d.process_message(
+        frame(bytes.fromhex(envelope + "002d0106"), MessageType.query),
+    )
+    assert status[A.zone1_curve_type] == 6
+    assert A.zone2_curve_type not in status
+    assert d.attributes[A.zone2_curve_type] == 2
+
+    status = d.process_message(frame(bytes.fromhex(envelope + "002e01ff")))
+    assert status[A.zone2_curve_type] is None
+    assert d.attributes[A.zone1_curve_type] == 6
+    for malformed in ("002d020005", "002d0107002e0100ff", "002e01"):
+        status = d.process_message(frame(bytes.fromhex(envelope + malformed)))
+        assert A.zone1_curve_type not in status
+        assert A.zone2_curve_type not in status
+    assert d.attributes[A.zone1_curve_type] == 6
+    assert d.attributes[A.zone2_curve_type] is None
+
+
+@pytest.mark.parametrize("model", ["17100003", "171000AU", "171H120F"])
+def test_curve_types_other_models_unchanged(model: str) -> None:
+    """Do not decode these model-specific curve numbers on other models."""
+    response = MessageC3Response(
+        full_status({45: bytes((5,)), 46: bytes((2,))}),
+        model=model,
+    )
+    assert not hasattr(response, "zone1_curve_type")
+    assert not hasattr(response, "zone2_curve_type")
+
+
 def test_selectors_alone_cannot_enable_controls() -> None:
     """Mode/type TLVs must not authorize constructor temperature defaults."""
     d = device()

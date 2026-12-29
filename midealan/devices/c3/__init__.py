@@ -78,6 +78,8 @@ class DeviceAttributes(StrEnum):
     dhw_power = "dhw_power"
     zone1_curve = "zone1_curve"
     zone2_curve = "zone2_curve"
+    zone1_curve_type = "zone1_curve_type"
+    zone2_curve_type = "zone2_curve_type"
     disinfect = "disinfect"
     fast_dhw = "fast_dhw"
     zone_temp_type = "zone_temp_type"
@@ -302,6 +304,8 @@ class MideaC3Device(MideaDevice):
                 DeviceAttributes.dhw_power: False,
                 DeviceAttributes.zone1_curve: False,
                 DeviceAttributes.zone2_curve: False,
+                DeviceAttributes.zone1_curve_type: None,
+                DeviceAttributes.zone2_curve_type: None,
                 DeviceAttributes.disinfect: False,
                 DeviceAttributes.fast_dhw: False,
                 DeviceAttributes.zone_temp_type: [False, False],

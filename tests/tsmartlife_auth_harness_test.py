@@ -310,7 +310,7 @@ class TestTSmartLifeAuthHarness(IsolatedAsyncioTestCase):
         """The inherited v1 get_cloud_keys() path correctly parses tokens.
 
         Forces v2 to come back empty so this specifically exercises v1
-        token/key parsing (method 1 + method 2), independent of which
+        token/key parsing (methods 1, 2, and 0), independent of which
         endpoint is tried first -- that ordering question belongs to the
         stage4 tests below. Same base-class parsing path
         tests/cloud_test.py already covers
@@ -322,6 +322,7 @@ class TestTSmartLifeAuthHarness(IsolatedAsyncioTestCase):
             [
                 self.responses["meijucloud_get_keys1.json"],
                 self.responses["meijucloud_get_keys2.json"],
+                self.responses["cloud_invalid_response.json"],
             ],
         )
 
@@ -343,7 +344,7 @@ class TestTSmartLifeAuthHarness(IsolatedAsyncioTestCase):
         assert keys[2]["token"] == "method2_return_token2"
         requests = _token_requests(session)
         v1 = [u for u, _ in requests if u.endswith("/v1/iot/secure/getToken")]
-        assert len(v1) == 2, "v1 must still be reachable as the fallback path"
+        assert len(v1) == 3, "v1 must still be reachable as the fallback path"
 
     # ------------------------------------------------------------------
     # Stage 4: get_cloud_keys() -- v2 path (EXPOSES the concrete failure
@@ -431,6 +432,7 @@ class TestTSmartLifeAuthHarness(IsolatedAsyncioTestCase):
             [
                 self.responses["meijucloud_get_keys1.json"],
                 self.responses["meijucloud_get_keys2.json"],
+                self.responses["cloud_invalid_response.json"],
             ],
         )
 
@@ -453,8 +455,8 @@ class TestTSmartLifeAuthHarness(IsolatedAsyncioTestCase):
         requests = _token_requests(session)
         v2 = [u for u, _ in requests if u.endswith("/v2/iot/secure/getToken")]
         v1 = [u for u, _ in requests if u.endswith("/v1/iot/secure/getToken")]
-        assert len(v2) == 2, "v2 must be tried for both UDP-ID methods first"
-        assert len(v1) == 2, "v1 fallback must still run for both methods"
+        assert len(v2) == 3, "v2 must be tried for all UDP-ID methods first"
+        assert len(v1) == 3, "v1 fallback must still run for all methods"
 
     async def test_stage4_v1_fallback_handles_malformed_v2_responses(self) -> None:
         """Malformed v2 responses must not prevent the v1 fallback."""
@@ -470,6 +472,7 @@ class TestTSmartLifeAuthHarness(IsolatedAsyncioTestCase):
                     [
                         self.responses["meijucloud_get_keys1.json"],
                         self.responses["meijucloud_get_keys2.json"],
+                        self.responses["cloud_invalid_response.json"],
                     ],
                 )
 
@@ -496,8 +499,8 @@ class TestTSmartLifeAuthHarness(IsolatedAsyncioTestCase):
                 requests = _token_requests(session)
                 v2 = [u for u, _ in requests if u.endswith("/v2/iot/secure/getToken")]
                 v1 = [u for u, _ in requests if u.endswith("/v1/iot/secure/getToken")]
-                assert len(v2) == 2, "v2 must be tried for both UDP-ID methods first"
-                assert len(v1) == 2, "v1 fallback must still run for both methods"
+                assert len(v2) == 3, "v2 must be tried for all UDP-ID methods first"
+                assert len(v1) == 3, "v1 fallback must still run for all methods"
 
     # ------------------------------------------------------------------
     # Stage 5: LAN V3 handoff shape contract (static only -- no device,
@@ -522,6 +525,7 @@ class TestTSmartLifeAuthHarness(IsolatedAsyncioTestCase):
             [
                 self.responses["meijucloud_get_keys1.json"],
                 self.responses["meijucloud_get_keys2.json"],
+                self.responses["cloud_invalid_response.json"],
             ],
         )
 

@@ -32,6 +32,10 @@ from .security import (
 from .tls import CertBundle, build_csr, generate_ec_keypair
 
 SN8_MIN_SERIAL_LENGTH = 17
+# IoLIFE SstKeyManager.deviceIdToUdpKeyId uses an eight-byte little-endian ID.
+# Keep the existing six-byte candidates first when collecting setup credentials.
+PRIMARY_UDP_ID_METHODS = (1, 2)
+UDP_ID_METHODS = (*PRIMARY_UDP_ID_METHODS, 0)
 
 # Login failures are commonly caused by a temporary cloud or account-side
 # rejection. Retrying immediately can trigger account security controls,
@@ -362,15 +366,19 @@ def _parse_token_list(
     udp_id: str | None,
 ) -> dict[str, str] | None:
     """Return the last matching token/key pair without logging credentials."""
-    tokens = (response or {}).get("tokenlist") or []
+    tokens = response.get("tokenlist") if isinstance(response, Mapping) else None
+    if not isinstance(tokens, list):
+        tokens = []
     _LOGGER.debug("get_cloud_keys() returned %s token entries", len(tokens))
     result = None
-    for token in tokens:
-        if token["udpId"] == udp_id:
-            result = {
-                "token": token["token"].lower(),
-                "key": token["key"].lower(),
-            }
+    for entry in tokens:
+        # A malformed later response must not invalidate earlier candidates.
+        if not isinstance(entry, Mapping) or entry.get("udpId") != udp_id:
+            continue
+        token = entry.get("token")
+        key = entry.get("key")
+        if isinstance(token, str) and isinstance(key, str):
+            result = {"token": token.lower(), "key": key.lower()}
     return result
 
 
@@ -616,7 +624,7 @@ class MideaCloud:
     async def get_cloud_keys(self, appliance_id: int) -> dict[int, dict[str, Any]]:
         """Get keys for device."""
         result = {}
-        for method in [1, 2]:
+        for method in UDP_ID_METHODS:
             udp_id = self._security.get_udp_id(appliance_id, method)
             data = self._make_general_data()
             # The MSmartHome ("SmartHome") cloud rejects getToken with
@@ -1107,13 +1115,13 @@ class MeijuCloud(MideaCloud):
         string the v1 endpoint accepted makes it answer `1002 none parameter is
         found`.
 
-        Falls back to the inherited v1 implementation when v2 yields nothing, so
-        this stays a no-op for clouds or accounts the old endpoint still serves.
+        Falls back to the inherited v1 implementation when v2 yields no primary
+        method, merging a method 0 result so v1 methods 1 and 2 remain available.
         """
         homes = await self.list_home()
         result: dict[int, dict[str, Any]] = {}
         for home_id in homes or {}:
-            for method in [1, 2]:
+            for method in UDP_ID_METHODS:
                 udp_id = self._security.get_udp_id(appliance_id, method)
                 data = self._make_general_data()
                 data.update(
@@ -1129,16 +1137,16 @@ class MeijuCloud(MideaCloud):
                 )
                 if keys := _parse_token_list(response, udp_id):
                     result[method] = keys
-            if result:
-                break
-        if not result:
-            _LOGGER.debug(
-                "v2 getToken returned no keys for appliance_id %s, "
-                "falling back to the v1 endpoint",
-                appliance_id,
-            )
-            return await super().get_cloud_keys(appliance_id)
-        return result
+            # A method 0 match alone must not hide another home's primary IDs.
+            if any(method in result for method in PRIMARY_UDP_ID_METHODS):
+                return {m: result[m] for m in UDP_ID_METHODS if m in result}
+        _LOGGER.debug(
+            "v2 getToken returned no primary keys for appliance_id %s, "
+            "falling back to the v1 endpoint",
+            appliance_id,
+        )
+        fallback = await super().get_cloud_keys(appliance_id)
+        return fallback | result
 
     async def list_appliances(
         self,
@@ -1703,7 +1711,14 @@ class MideaAirCloud(MideaCloud):
         if response is None:
             # No reply arrived after all retries; already logged above.
             return None
-        error_code = int(response["errorCode"])
+        # A malformed reply for one UDP ID must not discard earlier matches.
+        raw_code = response.get("errorCode") if isinstance(response, dict) else None
+        if isinstance(raw_code, bool) or not isinstance(raw_code, (int, str)):
+            return None
+        try:
+            error_code = int(raw_code)
+        except ValueError:
+            return None
         if error_code == 0:
             if "result" in response:
                 return cast("dict[str, Any]", response["result"])
@@ -1961,8 +1976,9 @@ class TSmartLifeCloud(SmartHomeCloud):
         docstring already states any v1/v2 variant is acceptable, so this
         tries v2 first (matching the native `{"applianceCodes": [`
         list-form template found in the app's protection SDK) and falls
-        back to the inherited v1 implementation when v2 yields nothing --
-        the same safety-net shape as MeijuCloud.get_cloud_keys(), minus
+        back to the inherited v1 implementation when v2 yields no primary method,
+        merging any method 0 result -- the same safety-net shape as
+        MeijuCloud.get_cloud_keys(), minus
         the `homegroupId` field: TSmartLife's real list-home endpoint is
         unconfirmed (SmartHomeCloud never overrides the inherited
         MideaCloud.list_home() static placeholder), so sending a
@@ -1974,7 +1990,7 @@ class TSmartLifeCloud(SmartHomeCloud):
         answer v2, not something the live verification itself exercised.)
         """
         result: dict[int, dict[str, Any]] = {}
-        for method in [1, 2]:
+        for method in UDP_ID_METHODS:
             udp_id = self._security.get_udp_id(appliance_id, method)
             data = self._make_general_data()
             data.update({"udpid": udp_id, "applianceCodes": [str(appliance_id)]})
@@ -1987,13 +2003,14 @@ class TSmartLifeCloud(SmartHomeCloud):
                 response = None
             if keys := _parse_token_list(response, udp_id):
                 result[method] = keys
-        if not result:
+        if not any(method in result for method in PRIMARY_UDP_ID_METHODS):
             _LOGGER.debug(
-                "v2 getToken returned no keys for appliance_id %s, "
+                "v2 getToken returned no primary keys for appliance_id %s, "
                 "falling back to the v1 endpoint",
                 appliance_id,
             )
-            return await super().get_cloud_keys(appliance_id)
+            fallback = await super().get_cloud_keys(appliance_id)
+            return fallback | result
         return result
 
 

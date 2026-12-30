@@ -2546,6 +2546,36 @@ class MideaACDevice(MideaDevice):
         self._attributes.update(cleared)
         self.update_all({str(key): value for key, value in cleared.items()})
 
+    def _prepare_mode_change(
+        self,
+        message: MessageSubProtocolSet | StateSet,
+        mode: int,
+    ) -> tuple[
+        Any,
+        tuple[Any, Any, dict[DeviceAttributes, tuple[bool | int, float]], int, int],
+    ]:
+        """Prepare the common full-state fields for an HVAC mode transition."""
+        previous_mode = self._attributes[DeviceAttributes.mode]
+        message.power = True
+        message.mode = mode
+        # A stale DRY flag can block a mode transition on some AC firmware.
+        message.dry = False
+        if previous_mode == DRY_MODE:
+            message.fan_speed = 102
+        return previous_mode, self._set_pending_mode_state(mode)
+
+    def _commit_mode_change(self, previous_mode: Any) -> None:
+        """Keep cached full-state fields aligned with the successfully sent frame."""
+        updates: dict[str, Any] = {}
+        if self._attributes[DeviceAttributes.dry]:
+            self._attributes[DeviceAttributes.dry] = False
+            updates[DeviceAttributes.dry.value] = False
+        if previous_mode == DRY_MODE:
+            self._attributes[DeviceAttributes.fan_speed] = 102
+            updates[DeviceAttributes.fan_speed.value] = 102
+        if updates:
+            self.update_all(updates)
+
     def _set_pending_mode_state(
         self,
         mode: int,
@@ -2932,23 +2962,10 @@ class MideaACDevice(MideaDevice):
                 aux_heat_cache_sync = self._apply_legacy_aux_heating(message, attr)
                 self._clear_timers_on_power_change(message, attr, value)
                 if attr == DeviceAttributes.mode:
-                    previous_mode = self._attributes[DeviceAttributes.mode]
-                    setattr(message, str(DeviceAttributes.power.value), True)
-                    # Reset dry flag when changing mode to avoid conflicts
-                    # The dry flag (byte 9, bit 0x04) can block mode changes
-                    # when transitioning from DRY mode to other modes
-                    message.dry = False
-                    # Force fan_speed to AUTO when leaving DRY mode
-                    if self._attributes[DeviceAttributes.mode] == DRY_MODE:
-                        message.fan_speed = 102
-                    # Optimistically reflect the commanded state in the cache so
-                    # an immediate follow-up write (e.g. set_target_temperature,
-                    # which serializes a full packet from make_message_uniq_set)
-                    # is built from power=True and the new mode. Without this the
-                    # follow-up reuses the stale last-confirmed power=False and
-                    # turns the unit back off before the mode response arrives.
-                    # https://github.com/midea-lan/midea-local/issues/495
-                    previous_mode_state = self._set_pending_mode_state(int(value))
+                    previous_mode, previous_mode_state = self._prepare_mode_change(
+                        message,
+                        int(value),
+                    )
         if message is not None:
             try:
                 self.build_send(message)
@@ -2958,6 +2975,7 @@ class MideaACDevice(MideaDevice):
                 raise
             self._mirror_sent_air_records(message)
             if attr == DeviceAttributes.mode:
+                self._commit_mode_change(previous_mode)
                 temperature_limit_updates = (
                     self._refresh_temperature_limits_after_mode_change(
                         previous_mode,
@@ -2991,6 +3009,7 @@ class MideaACDevice(MideaDevice):
         self.reject_toshiba_write()
         message: MessageSubProtocolSet | StateSet = self.make_message_uniq_set()
         message.target_temperature = target_temperature
+        previous_mode: Any = None
         previous_mode_state: (
             tuple[
                 Any,
@@ -3002,15 +3021,24 @@ class MideaACDevice(MideaDevice):
             | None
         ) = None
         if mode is not None:
-            message.power = True
-            message.mode = mode
-            previous_mode_state = self._set_pending_mode_state(mode)
+            previous_mode, previous_mode_state = self._prepare_mode_change(
+                message,
+                mode,
+            )
         try:
             self.build_send(message)
         except Exception:
             if previous_mode_state is not None:
                 self._restore_pending_mode_state(previous_mode_state)
             raise
+        if mode is not None:
+            self._commit_mode_change(previous_mode)
+            temperature_limit_updates = self._refresh_temperature_limits_after_mode_change(
+                previous_mode,
+                mode,
+            )
+            if temperature_limit_updates:
+                self.update_all(temperature_limit_updates)
 
     def set_swing(self, swing_vertical: bool, swing_horizontal: bool) -> None:
         """Midea AC device set swing."""

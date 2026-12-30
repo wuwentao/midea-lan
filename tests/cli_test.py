@@ -101,7 +101,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             ) as mock_cloud_keys,
             patch.object(mock_cloud, "login", side_effect=[True, False]),
         ):
-            keys = await self.cli._get_keys(0)
+            keys = {k: v async for k, v in self.cli._get_keys(0)}
             assert len(keys) == 3
             assert keys[0]["key"] == "key0"
             assert keys[1]["key"] == "key1"
@@ -114,12 +114,49 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             mock_cloud_keys.assert_called_once_with(0)
             mock_cloud_keys.reset_mock()
 
-            keys = await self.cli._get_keys(0)
+            keys = {k: v async for k, v in self.cli._get_keys(0)}
             assert len(keys) == 1
             assert keys[99]["key"] == "key99"
             assert keys[99]["token"] == "token99"
             mock_default_keys.assert_called_once()
             mock_cloud_keys.assert_not_called()
+
+    async def test_discovery_requests_keys_on_demand(self) -> None:
+        """A successful status reply avoids every subsequent token request."""
+        cloud = SmartHomeCloud("SmartHome", MagicMock(), "user", "password")
+        udp_id = "ab" * 16
+        device = {
+            "device_id": 100,
+            "protocol": ProtocolVersion.V3,
+            "type": 0xAC,
+            "ip_address": "192.0.2.1",
+            "port": 6444,
+            "model": "",
+            "sn": "",
+            "mac": "",
+            "udp_id": udp_id,
+        }
+        dev = MagicMock()
+        dev.connect = AsyncMock(return_value=True)
+        dev.refresh_status = AsyncMock()
+        response = {"tokenlist": [{"udpId": udp_id, "token": "aa", "key": "bb"}]}
+        with (
+            patch("midealan.cli.discover", return_value={100: device}),
+            patch("midealan.cli.device_selector", return_value=dev) as select,
+            patch.object(self.cli, "_get_cloud", return_value=cloud),
+            patch.object(cloud, "login", return_value=True),
+            patch.object(cloud, "_api_request", return_value=response) as request,
+        ):
+            assert await self.cli.discover() == [dev]
+            request.assert_awaited_once()
+            assert request.await_args_list[0].kwargs["data"]["udpid"] == udp_id
+            assert select.call_args.kwargs["token"] == "aa"
+            request.reset_mock()
+            dev.refresh_status.side_effect = [AuthException, None]
+            assert await self.cli.discover() == [dev]
+            # No derived ID matched the response. The default comes last.
+            assert request.await_count == 4
+            assert select.call_args.kwargs["token"] != "aa"
 
     async def test_get_cert_bundle_no_credentials(self) -> None:
         """Without user credentials cert provisioning is refused."""

@@ -3033,9 +3033,11 @@ class MideaACDevice(MideaDevice):
             raise
         if mode is not None:
             self._commit_mode_change(previous_mode)
-            temperature_limit_updates = self._refresh_temperature_limits_after_mode_change(
-                previous_mode,
-                mode,
+            temperature_limit_updates = (
+                self._refresh_temperature_limits_after_mode_change(
+                    previous_mode,
+                    mode,
+                )
             )
             if temperature_limit_updates:
                 self.update_all(temperature_limit_updates)

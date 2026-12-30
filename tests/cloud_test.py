@@ -4146,7 +4146,7 @@ async def test_invalid_primary_does_not_block_udp_fallback(cloud_name: str) -> N
     """Reject malformed v2 primary credentials before deciding on fallback."""
     cloud = get_midea_cloud(cloud_name, Mock(), "account", "password")
     assert cloud is not None
-    bad = {"tokenlist": [{"udpId": UDP_IDS[1], "token": "abc", "key": "bb"}]}
+    bad = {"tokenlist": [{"udpId": UDP_IDS[1], "token": "abc", "key": "cc"}]}
     good = {"tokenlist": [{"udpId": UDP_IDS[1], "token": "aa", "key": "bb"}]}
     with (
         patch.object(cloud, "list_home", return_value={1: "A", 2: "B"}),
@@ -4156,7 +4156,9 @@ async def test_invalid_primary_does_not_block_udp_fallback(cloud_name: str) -> N
             side_effect=[bad, None, None, good, None, None],
         ),
     ):
-        assert [m async for m, _ in cloud.iter_cloud_keys(100, UDP_IDS[1])] == [1]
+        assert [pair async for pair in cloud.iter_cloud_keys(100, UDP_IDS[1])] == [
+            (1, {"token": "aa", "key": "bb"}),
+        ]
 
 
 @pytest.mark.asyncio

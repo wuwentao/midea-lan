@@ -4138,3 +4138,52 @@ async def test_advertised_udp_id_retries_other_homes() -> None:
             (c.kwargs["data"]["homegroupId"], c.kwargs["data"]["udpid"])
             for c in request.await_args_list
         ] == [(h, UDP_IDS[m]) for h in ("1", "2") for m in (0, 1, 2)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud_name", ["美的美居", "TSmartLife"])
+async def test_invalid_primary_does_not_block_udp_fallback(cloud_name: str) -> None:
+    """Reject malformed v2 primary credentials before deciding on fallback."""
+    cloud = get_midea_cloud(cloud_name, Mock(), "account", "password")
+    assert cloud is not None
+    bad = {"tokenlist": [{"udpId": UDP_IDS[1], "token": "abc", "key": "bb"}]}
+    good = {"tokenlist": [{"udpId": UDP_IDS[1], "token": "aa", "key": "bb"}]}
+    with (
+        patch.object(cloud, "list_home", return_value={1: "A", 2: "B"}),
+        patch.object(
+            cloud,
+            "_api_request",
+            side_effect=[bad, None, None, good, None, None],
+        ),
+    ):
+        assert [m async for m, _ in cloud.iter_cloud_keys(100, UDP_IDS[1])] == [1]
+
+
+@pytest.mark.asyncio
+async def test_bulk_meiju_preserves_last_v2_match() -> None:
+    """Later v2 method 0 wins over an earlier home and v1."""
+    cloud = get_midea_cloud("美的美居", Mock(), "account", "password")
+    assert isinstance(cloud, MeijuCloud)
+    replies = [
+        {"tokenlist": [{"udpId": UDP_IDS[0], "token": token, "key": "bb"}]}
+        for token in ("aa", "cc", "dd")
+    ]
+    with (
+        patch.object(cloud, "list_home", return_value={1: "A", 2: "B"}),
+        patch.object(
+            cloud,
+            "_api_request",
+            side_effect=[
+                None,
+                None,
+                replies[0],
+                None,
+                None,
+                replies[1],
+                None,
+                None,
+                replies[2],
+            ],
+        ),
+    ):
+        assert await cloud.get_cloud_keys(100) == {0: {"token": "cc", "key": "bb"}}

@@ -73,9 +73,11 @@ def _build_v2_packet(
     return bytes(header) + encrypt_data + b"\x00" * 16
 
 
-def _build_v3_packet(device_id: int = DEVICE_ID) -> bytes:
+def _build_v3_packet(device_id: int = DEVICE_ID, udp_id: bytes = bytes(16)) -> bytes:
     """Build a v3 discover response packet wrapping a v2 packet."""
-    return b"\x83\x70" + b"\x00" * 6 + _build_v2_packet(device_id) + b"\x00" * 16
+    inner = bytearray(_build_v2_packet(device_id))
+    inner[4:6] = len(inner).to_bytes(2, "little")
+    return b"\x83\x70" + bytes(6) + inner + udp_id
 
 
 def _mock_sock_with(data: bytes, ip: str = DEVICE_IP) -> MagicMock:
@@ -222,6 +224,36 @@ class TestParseDiscoverResponse:
             "support_reason": "",
         }
 
+    def test_discovered_udp_id(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Preserve leading zeros and wire order without logging the identifier."""
+        udp_id = bytes(range(16))
+        data = _build_v3_packet(udp_id=udp_id)
+        with caplog.at_level("DEBUG"):
+            device_id, device = _parse_discover_response(_mock_sock_with(data), {})
+        assert device is not None
+        assert device["udp_id"] == udp_id.hex()
+        assert udp_id.hex() not in caplog.text
+        duplicate = _build_v3_packet(udp_id=bytes(reversed(udp_id)))
+        assert _parse_discover_response(
+            _mock_sock_with(duplicate),
+            {device_id: device},
+        ) == (0, None)
+
+    def test_inconsistent_inner_length(self) -> None:
+        """Keep a decodable device even if its trailer cannot be identified."""
+        data = bytearray(_build_v3_packet(udp_id=bytes(range(16))))
+        data[12:14] = bytes(2)
+        _, device = _parse_discover_response(_mock_sock_with(bytes(data)), {})
+        assert device is not None
+        assert "udp_id" not in device
+
+    @pytest.mark.parametrize("size", [0, 1, 15, 17])
+    def test_incomplete_udp_id(self, size: int) -> None:
+        """A missing or misaligned trailer must not expose inner frame bytes."""
+        data = _build_v3_packet(udp_id=bytes(range(1, size + 1)))
+        _, device = _parse_discover_response(_mock_sock_with(data), {})
+        assert device is None or "udp_id" not in device
+
     def test_parse_extended_fields(self) -> None:
         """Test every extended identity field decodes at the right offset.
 
@@ -301,6 +333,7 @@ class TestParseDiscoverResponse:
         data = b"\x83\x70" + b"\x00" * 118
         assert _parse_discover_response(_mock_sock_with(data), {}) == (0, None)
         assert "Unexpected 8370 discovery response" in caplog.text
+        assert data.hex() not in caplog.text
 
     def test_parse_decrypt_failure(self) -> None:
         """Test undecryptable encrypt_data is reported as unsupported."""
@@ -347,6 +380,7 @@ class TestParseDiscoverResponse:
         assert device["udp_version"] == 4
         assert device["protocol"] == 3
         assert device["sn_encrypted"] is True
+        assert "udp_id" not in device
         # 0xAC has a package, but udp_version >= 4 means the TLS transport, so
         # the verdict is experimental rather than fully supported.
         assert device["support"] == SUPPORT_EXPERIMENTAL

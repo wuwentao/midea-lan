@@ -344,7 +344,9 @@ class MideaCLI:
                         device_list.append(dev)
                         success = True
                     except AuthException:
-                        _LOGGER.debug("Unable to connect with key: %s", key)
+                        _LOGGER.debug(
+                            "Device rejected the current credential candidate.",
+                        )
                     except SocketException:
                         _LOGGER.exception("Device socket closed.")
                     except NoSupportedProtocol:
@@ -357,6 +359,8 @@ class MideaCLI:
                     finally:
                         if not success:
                             dev.close_socket()
+                    if success:
+                        break
         return device_list
 
     def message(self) -> None:

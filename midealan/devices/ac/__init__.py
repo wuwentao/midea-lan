@@ -31,6 +31,7 @@ from .message import (
     BB_STANDARD_FRESH_AIR_DEFAULT_SPEED,
     BB_STANDARD_FRESH_AIR_OFF,
     BB_STANDARD_FRESH_AIR_ON,
+    BB_WIRED_FOLLOW_ME_MASK,
     CapabilitiesAdditionalQuery,
     CapabilitiesQuery,
     CapabilityTag,
@@ -742,6 +743,8 @@ class MideaACDevice(MideaDevice):
         self._used_subprotocol: bool = self._model_capabilities.uses_bb_protocol
         self._bb_sn8_flag: bool = False
         self._bb_timer: bool = False
+        self._bb_aux_flags: int = 0
+        self._bb_fresh_air_remove_odor: bool = False
         # decoded B5 capability flags (accumulated across B5 frames). Values are
         # mostly booleans, but some are ints (e.g. rate_select level count) or a
         # nested per-mode setpoint-limit map (the "temperature" key).
@@ -1288,6 +1291,10 @@ class MideaACDevice(MideaDevice):
                 self._bb_sn8_flag = message.sn8_flag
             if hasattr(message, "timer"):
                 self._bb_timer = message.timer
+            if hasattr(message, "bb_aux_flags"):
+                self._bb_aux_flags = message.bb_aux_flags
+            if hasattr(message, "bb_fresh_air_remove_odor"):
+                self._bb_fresh_air_remove_odor = message.bb_fresh_air_remove_odor
         if self._model_capabilities.has_bb_fresh_air and hasattr(
             message,
             "bb_fresh_air_power",
@@ -2035,7 +2042,15 @@ class MideaACDevice(MideaDevice):
                 message.fresh_air_fan_speed = speed
         message.sn8_flag = self._bb_sn8_flag
         message.timer = self._bb_timer
+        self._refresh_bb_aux_flags(message)
         return message
+
+    def _refresh_bb_aux_flags(self, message: MessageSubProtocolSet) -> None:
+        """Preserve shared BB state while leaving wired Follow Me to its setter."""
+        message.bb_aux_flags = self._bb_aux_flags
+        if self._model_capabilities.has_bb_wired_follow_me:
+            message.bb_aux_flags &= ~BB_WIRED_FOLLOW_ME_MASK
+        message.fresh_air_remove_odor = self._bb_fresh_air_remove_odor
 
     def build_send(
         self,
@@ -2178,6 +2193,8 @@ class MideaACDevice(MideaDevice):
         with self._pending_mode_state_lock:
             if self._writer is not writer:
                 return
+            # X11/X20 may have updated bytes 4 and 36 while this write was queued.
+            self._refresh_bb_aux_flags(cmd)
             now = time.monotonic()
             pending = (
                 self._pending_bb_airflow.copy()

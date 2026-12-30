@@ -47,6 +47,10 @@ BB_BASIC_FAN_SPEED_INDEX = 7
 BB_WIRED_FOLLOW_ME_INDEX = 4
 BB_WIRED_FOLLOW_ME_MASK = 0x40
 BB_WIRED_FOLLOW_ME_MIN_PAYLOAD = 16
+BB_AUX_FLAGS_INDEX = 4
+BB_FRESH_AIR_REMOVE_ODOR_INDEX = 36
+BB_FRESH_AIR_REMOVE_ODOR_MASK = 0x80
+BB_SET_TAIL_FLAG = 0x08
 BB_FOLLOW_ME_CONTROL_MASK = 0x10
 BB_HUMIDIFY_INDEX = 4
 BB_HUMIDIFY_MASK = 0x01
@@ -1269,6 +1273,8 @@ class MessageSubProtocolSet(MessageSubProtocol):
         self.prompt_tone = False
         self.follow_me = False
         self.wired_follow_me = False
+        self.bb_aux_flags = 0
+        self.fresh_air_remove_odor = False
         self.bb_airflow = False
         self.swing_vertical: bool | None = None
         self.swing_horizontal: bool | None = None
@@ -1297,13 +1303,23 @@ class MessageSubProtocolSet(MessageSubProtocol):
 
         prompt_tone = 0x01 if self.prompt_tone else 0
         timer = 0x04 if (self.sn8_flag and self.timer) else 0
+        # Preserve bus-shared byte-4 flags (e.g. autoHumi 0x01, manuHumi 0x02,
+        # new_wind_machine 0x08) and byte-36 fresh_air_remove_odor (0x80) from
+        # the last X11/X20 reply instead of zeroing them on regular AC writes
+        # (vendor JZ Lua T_0000_AC_22396945_2025102801.lua bodyBytes[4]/[36]).
+        aux_flags = self.bb_aux_flags & MAX_BYTE_VALUE
+        if self.wired_follow_me:
+            aux_flags |= BB_WIRED_FOLLOW_ME_MASK
+        tail_flag = BB_SET_TAIL_FLAG | (
+            BB_FRESH_AIR_REMOVE_ODOR_MASK if self.fresh_air_remove_odor else 0
+        )
         body = bytearray(
             [
                 0x02 | boost_mode | power | dry,
                 aux_heating,
                 sleep_mode,
                 0x00,
-                BB_WIRED_FOLLOW_ME_MASK if self.wired_follow_me else 0,
+                aux_flags,
                 mode,
                 target_temperature,
                 fan_speed,
@@ -1336,7 +1352,7 @@ class MessageSubProtocolSet(MessageSubProtocol):
                 0x00,
                 0x00,
                 0x00,
-                0x08,
+                tail_flag,
             ],
         )
         if self.bb_airflow:
@@ -2841,6 +2857,7 @@ class SubProtocolBody(MessageBody):
             self.boost_mode = (subprotocol_body[0] & 0x20) > 0
             self.aux_heating = (subprotocol_body[1] & 0x40) > 0
             self.sleep_mode = (subprotocol_body[2] & 0x80) > 0
+            self._parse_aux_flags(subprotocol_body)
             try:
                 self.mode = BB_AC_MODES.index(subprotocol_body[5] + 1)
             except ValueError:
@@ -2948,6 +2965,20 @@ class SubProtocolBody(MessageBody):
                 ]
         elif data_type in (ListTypes.X13, ListTypes.X21):
             pass
+
+    def _parse_aux_flags(self, subprotocol_body: bytearray) -> None:
+        """Decode bus-shared byte-4 flags and byte-36 remove-odor state."""
+        # Byte 4 holds bus-shared peripheral flags (autoHumi 0x01, manuHumi
+        # 0x02, wind_strength 0x04, new_wind_machine 0x08, follow_body_sense
+        # 0x40, etc.; vendor JZ Lua T_0000_AC_22396945_2025102801.lua).
+        self.bb_aux_flags = subprotocol_body[BB_AUX_FLAGS_INDEX]
+        # Require one extra byte past index 36 so a short frame cannot expose
+        # its kept BB trailer byte as fresh_air_remove_odor.
+        if len(subprotocol_body) > BB_FRESH_AIR_REMOVE_ODOR_INDEX + 1:
+            self.bb_fresh_air_remove_odor = (
+                subprotocol_body[BB_FRESH_AIR_REMOVE_ODOR_INDEX]
+                & BB_FRESH_AIR_REMOVE_ODOR_MASK
+            ) > 0
 
     def parse_airflow(self) -> None:
         """Decode the central AC louver controls from a complete BB payload."""

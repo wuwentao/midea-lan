@@ -3019,17 +3019,18 @@ def test_c3_diagnostic_reset_cannot_interrupt_close(
         assert d.attributes[A.ibh1_observed_runtime] == 20
         assert d.attributes[A.ibh2_observed_runtime] == 20
 
+        snapshots: list[dict[str, Any]] = []
+
         def subscriber(status: dict[str, Any]) -> None:
-            """Check all diagnostics were reset before dispatch."""
-            assert status[A.ibh1_on] is None
-            assert status[A.sv3_position_calibrated] is False
-            assert status[A.ibh1_runtime_fresh] is False
-            assert status[A.ibh2_runtime_fresh] is False
-            assert not d._ibh1_reports
-            assert d._feature_query_index == 0
-            assert d.attributes[A.sv3_estimated_angle] is None
-            assert d.attributes[A.ibh1_current_operation_duration] is None
-            assert d.attributes[A.ibh2_current_operation_duration] is None
+            """Record callback-time state before optionally raising."""
+            snapshots.append(
+                {
+                    "status": dict(status),
+                    "ibh1_reports": dict(d._ibh1_reports),
+                    "feature_query_index": d._feature_query_index,
+                    "attributes": dict(d.attributes),
+                },
+            )
             if fail_notification:
                 raise RuntimeError("subscriber failed")
 
@@ -3043,6 +3044,20 @@ def test_c3_diagnostic_reset_cannot_interrupt_close(
             assert d._writer is None
         writer.close.assert_called_once_with()
         update.assert_called_once()
+        # Assert outside the callback: teardown intentionally catches errors.
+        assert len(snapshots) == 1
+        snapshot = snapshots[0]
+        status = snapshot["status"]
+        assert status[A.ibh1_on] is None
+        assert status[A.sv3_position_calibrated] is False
+        assert status[A.ibh1_runtime_fresh] is False
+        assert status[A.ibh2_runtime_fresh] is False
+        assert not snapshot["ibh1_reports"]
+        assert snapshot["feature_query_index"] == 0
+        attributes = snapshot["attributes"]
+        assert attributes[A.sv3_estimated_angle] is None
+        assert attributes[A.ibh1_current_operation_duration] is None
+        assert attributes[A.ibh2_current_operation_duration] is None
         assert d._buffer == b""
         assert d.attributes[A.ibh1_observed_runtime] == 20
         assert d.attributes[A.ibh2_observed_runtime] == 20

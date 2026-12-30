@@ -1,8 +1,63 @@
 """Midea lan packet builder."""
 
 from datetime import UTC, datetime
+from itertools import count
+from struct import Struct
 
 from .security import LocalSecurity
+
+_RELAY_HEADER = Struct("<2sBBHHI8s6s14x")
+_RELAY_TRAILER = 16
+_RELAY_COMMAND = 0x20
+_RELAY_SEQUENCE = count(1)
+
+
+def build_relay_packet(device_id: int, frame: bytes) -> bytes:
+    """Wrap plaintext UART for direct cloud relay without LAN encryption."""
+    now = datetime.now(tz=UTC).astimezone()
+    # The relay timestamp uses the low millisecond byte and a zero-based month.
+    stamp = bytes(
+        (
+            (now.microsecond // 1000) & 0xFF,
+            now.second,
+            now.minute,
+            now.hour % 12,
+            now.day,
+            now.month - 1,
+            now.year % 100,
+            now.year // 100,
+        ),
+    )
+    size = _RELAY_HEADER.size + len(frame) + _RELAY_TRAILER
+    header = _RELAY_HEADER.pack(
+        b"ZZ",
+        1,
+        0,
+        size,
+        _RELAY_COMMAND,
+        next(_RELAY_SEQUENCE) & 0xFFFFFFFF,
+        stamp,
+        device_id.to_bytes(6, "little"),
+    )
+    return header + frame + bytes(_RELAY_TRAILER)
+
+
+def parse_relay_packet(device_id: int, packet: bytes) -> bytes:
+    """Validate the direct relay envelope before dispatching UART bytes."""
+    if len(packet) <= _RELAY_HEADER.size + _RELAY_TRAILER:
+        msg = "Truncated relay reply"
+        raise ValueError(msg)
+    magic, version, flags, size, _, _, _, target = _RELAY_HEADER.unpack_from(packet)
+    if (
+        magic != b"ZZ"
+        or version != 1
+        or flags
+        or size != len(packet)
+        or target != device_id.to_bytes(6, "little")
+    ):
+        msg = "Invalid relay reply"
+        raise ValueError(msg)
+    return packet[_RELAY_HEADER.size : -_RELAY_TRAILER]
 
 
 class PacketBuilder:

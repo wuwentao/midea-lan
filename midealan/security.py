@@ -310,6 +310,32 @@ class MideaAirSecurity(CloudSecurity):
         sha.update((urlparse(url).path + payload + self._login_key).encode("ascii"))
         return sha.hexdigest()
 
+    def relay_keys(
+        self,
+        token: str,
+        random_data: str | None,
+        *,
+        modern: bool,
+    ) -> tuple[bytes, bytes | None]:
+        """Unwrap the session material with the login endpoint's key format."""
+        digest = (
+            sha256(self._login_key.encode()).hexdigest()
+            if modern
+            else md5(self._login_key.encode(), usedforsecurity=False).hexdigest()
+        )
+        key = digest[:AES_KEY_LENGTH].encode()
+        iv = digest[AES_KEY_LENGTH:LUA_CBC_IV_END].encode() if modern else None
+        session_key = self.aes_decrypt_bytes(token, key, iv)
+        session_iv = (
+            self.aes_decrypt_bytes(random_data, key, iv) if random_data else None
+        )
+        if len(session_key) != AES_KEY_LENGTH or (
+            session_iv is not None and len(session_iv) != AES_KEY_LENGTH
+        ):
+            msg = "Invalid relay session material"
+            raise ValueError(msg)
+        return session_key, session_iv
+
     def decrypt_appliance_lua_cbc(self, data: str) -> str:
         """Decrypt an appliance lua file served by the ``luaGetCbc`` endpoint.
 

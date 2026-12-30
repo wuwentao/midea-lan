@@ -21,7 +21,7 @@ from midealan.cli import (
     get_config_file_path,
     main,
 )
-from midealan.cloud import SmartHomeCloud
+from midealan.cloud import MideaAirCloud, SmartHomeCloud
 from midealan.const import ProtocolVersion
 from midealan.device import AuthException, NoSupportedProtocol
 from midealan.discover import _extract_mac
@@ -527,7 +527,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             "port": 6444,
             "model": "AC123000",
             "device_subtype": 44204,
-            "manufacturer_code": 0,
+            "manufacturer_code": 8,
             "sn": "0000AC12300000001234567890ABCDEF",
             "mac": "1234567890AB",
         }
@@ -551,10 +551,22 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         # Probed exactly once (single empty-credential entry), told cloud_only.
         device_selector_mock.assert_called_once()
         assert device_selector_mock.call_args.kwargs["cloud_only"] is True
+        assert device_selector_mock.call_args.kwargs["manufacturer_code"] == "0008"
         # No LAN socket is opened; the cloud probe stands in for connect().
         mock_device_instance.connect.assert_not_called()
         mock_device_instance.refresh_status.assert_awaited_once_with(True)
         assert result == [mock_device_instance]
+
+    async def test_direct_cloud_control_login(self) -> None:
+        """Choose the direct relay endpoint before authenticating."""
+        self.namespace.cloud_control = True
+        cloud = MagicMock(spec=MideaAirCloud)
+        cloud.login = AsyncMock(return_value=True)
+        with patch.object(self.cli, "_get_cloud", return_value=cloud):
+            assert await self.cli._ensure_cloud_for_control()
+        cloud.enable_cloud_control.assert_called_once_with()
+        self.namespace.password = ""
+        assert not await self.cli._ensure_cloud_for_control()
 
     async def test_discover_cloud_control_without_login_aborts(self) -> None:
         """--cloud-control aborts (no LAN fallback) when the cloud login fails.

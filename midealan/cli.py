@@ -17,6 +17,7 @@ from colorlog import ColoredFormatter
 
 from midealan.cloud import (
     SUPPORTED_CLOUDS,
+    MideaAirCloud,
     MideaCloud,
     get_default_cloud,
     get_midea_cloud,
@@ -163,7 +164,12 @@ class MideaCLI:
         """
         if not getattr(self.namespace, "cloud_control", False):
             return True
+        if not self._has_user_credentials():
+            _LOGGER.error("Cloud control requires --cloud, --username and --password.")
+            return False
         cloud = await self._get_cloud()
+        if isinstance(cloud, MideaAirCloud):
+            cloud.enable_cloud_control()
         if not await cloud.login():
             _LOGGER.error(
                 "Cloud control requires a cloud login, but authentication "
@@ -324,6 +330,7 @@ class MideaCLI:
                     customize="",
                     mac=device["mac"],
                     serial_number=device["sn"],
+                    manufacturer_code=f"{device.get('manufacturer_code') or 0:04x}",
                     cloud_name=getattr(self.namespace, "cloud_name", None),
                     protocol_code=device.get("protocol_code"),
                     cert_bundle=cert_bundle,
@@ -367,6 +374,17 @@ class MideaCLI:
                             dev.close_socket()
                     if success:
                         break
+            else:
+                if (
+                    not cloud_control
+                    and device["protocol"] == ProtocolVersion.V3
+                    and not device.get("sn_encrypted")
+                ):
+                    _LOGGER.warning(
+                        "LAN setup failed after trying available credentials. "
+                        "Check connectivity or retry discover --cloud-control "
+                        "with your app account to query through the cloud.",
+                    )
         return device_list
 
     def message(self) -> None:
@@ -958,6 +976,11 @@ def main() -> NoReturn:
         help="Get device SN with host ip.",
         default=False,
         action=BooleanOptionalAction,
+    )
+    discover_parser.add_argument(
+        "--cloud-control",
+        action="store_true",
+        help="Discover on LAN, then query status only through your app account.",
     )
     discover_parser.set_defaults(func=cli.discover)
 

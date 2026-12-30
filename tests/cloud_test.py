@@ -4189,3 +4189,80 @@ async def test_bulk_meiju_preserves_last_v2_match() -> None:
         ),
     ):
         assert await cloud.get_cloud_keys(100) == {0: {"token": "cc", "key": "bb"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name",
+    ["Toshiba Iolife", "NetHome Plus", "Midea Air", "Ariston Clima"],
+)
+@pytest.mark.parametrize("with_iv", [False, True])
+async def test_direct_cloud_relay(name: str, *, with_iv: bool) -> None:
+    """Check each direct backend against independently wrapped session data."""
+    cloud = get_midea_cloud(name, Mock(), "test", "test")
+    assert isinstance(cloud, MideaAirCloud)
+    cloud.enable_cloud_control()
+    with pytest.raises(CloudAuthError):
+        await cloud.send_transparent(123, b"test")
+    modern = name != "Toshiba Iolife"
+    suffix = "/new" if modern else ""
+    app = cloud._app_key.encode()
+    digest = (
+        (sha256(app) if modern else md5(app, usedforsecurity=False))
+        .hexdigest()
+        .encode()
+    )
+    key, iv = b"k" * 16, b"i" * 16 if with_iv else None
+
+    def wrap(value: bytes) -> str:
+        cipher = (
+            AES.new(digest[:16], AES.MODE_CBC, digest[16:32])
+            if modern
+            else AES.new(digest[:16], AES.MODE_ECB)
+        )
+        return cipher.encrypt(pad(value, 16)).hex()
+
+    login = {
+        "accessToken": wrap(key),
+        "sessionId": "test",
+        "userId": "test",
+        "randomData": wrap(iv) if iv else None,
+    }
+    with patch.object(
+        cloud,
+        "_api_request",
+        side_effect=[{"loginId": "test"}, login],
+    ) as api:
+        assert await cloud.login()
+        assert api.await_args is not None
+        assert api.await_args.kwargs["endpoint"] == "/v1/user/login" + suffix
+    with patch.object(cloud, "_api_request", return_value=None) as api:
+        assert await cloud.send_transparent(123, b"test") is None
+        assert api.await_args is not None
+        call = api.await_args.kwargs
+        assert call["endpoint"] == TRANSPARENT_SEND_ALIAS + suffix
+        data = call["data"]
+        assert data["applianceId"] == "123"
+        assert data["funId"] == "0008"
+        assert data["src"] == (cloud._app_id if modern else "203")
+        packet = dec_string_to_bytes(
+            cloud._security.aes_decrypt(data["order"], key, iv),
+        )
+        assert packet[:8] == bytes.fromhex("5a5a01003c002000")
+        assert packet[20:40] == bytes([123]) + bytes(19)
+        assert packet[40:] == b"test" + bytes(16)
+        api.return_value = {"reply": data["order"]}
+        assert await cloud.send_transparent(123, b"test") == b"test"
+        for bad in (b"short", packet[:-1], packet[:20] + bytes(20) + packet[40:]):
+            api.return_value = {
+                "reply": cloud._security.aes_encrypt(
+                    bytes_to_dec_string(bad),
+                    key,
+                    iv,
+                ).hex(),
+            }
+            with pytest.raises(CloudError, match="Invalid direct"):
+                await cloud.send_transparent(123, b"test")
+        cloud.set_access_token(wrap(b"short"))
+        with pytest.raises(CloudAuthError):
+            await cloud.send_transparent(123, b"test")

@@ -5,7 +5,7 @@ from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -3000,6 +3000,52 @@ def test_ibh1_reconnect_accepts_new_fallback() -> None:
         assert d.attributes[A.ibh1_on] is None
         clock.return_value = 12
         assert d.process_message(ibh_frame(0, 0, "20b0"))["ibh1_on"] is False
+
+
+@pytest.mark.parametrize("fail_notification", [False, True])
+def test_c3_diagnostic_reset_cannot_interrupt_close(
+    fail_notification: bool,
+) -> None:
+    """Complete resets and close the writer even when a subscriber fails."""
+    d = device()
+    d.set_customize(
+        '{"sv3_travel_seconds":20,"ibh_runtime_enabled":true,"ibh1_power_kw":3}',
+    )
+    with patch("midealan.devices.c3.monotonic") as clock:
+        for now in (0, 20):
+            clock.return_value = now
+            d.process_message(ibh_frame(1, 1))
+        assert d.attributes[A.sv3_position_calibrated] is True
+        assert d.attributes[A.ibh1_observed_runtime] == 20
+        assert d.attributes[A.ibh2_observed_runtime] == 20
+
+        def subscriber(status: dict[str, Any]) -> None:
+            """Check all diagnostics were reset before dispatch."""
+            assert status[A.ibh1_on] is None
+            assert status[A.sv3_position_calibrated] is False
+            assert status[A.ibh1_runtime_fresh] is False
+            assert status[A.ibh2_runtime_fresh] is False
+            assert not d._ibh1_reports
+            assert d._feature_query_index == 0
+            assert d.attributes[A.sv3_estimated_angle] is None
+            assert d.attributes[A.ibh1_current_operation_duration] is None
+            assert d.attributes[A.ibh2_current_operation_duration] is None
+            if fail_notification:
+                raise RuntimeError("subscriber failed")
+
+        update = Mock(side_effect=subscriber)
+        writer = Mock()
+        d.register_update(update)
+        d._buffer = b"partial frame"
+        d._feature_query_index = 2
+        with patch.object(d, "_writer", writer):
+            d.close_socket()
+            assert d._writer is None
+        writer.close.assert_called_once_with()
+        update.assert_called_once()
+        assert d._buffer == b""
+        assert d.attributes[A.ibh1_observed_runtime] == 20
+        assert d.attributes[A.ibh2_observed_runtime] == 20
 
 
 def test_ibh_partial_report_only_updates_present_stage() -> None:

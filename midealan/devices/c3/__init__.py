@@ -599,12 +599,13 @@ class MideaC3Device(MideaDevice):
         """Reconfirm model-specific sensor capabilities after reconnecting."""
         super().reset_init_query()
         # A previous connection's 2F10 must not mask a new 20B0 report.
+        changed: dict[str, Any] = {}
         if self._ibh1_reports:
             self._ibh1_reports.clear()
             self._attributes[DeviceAttributes.ibh1_on] = None
-            self.update_all({DeviceAttributes.ibh1_on: None})
-        self._reset_sv3_estimate()
-        self._reset_ibh_runtime()
+            changed[DeviceAttributes.ibh1_on] = None
+        changed.update(self._reset_sv3_estimate())
+        changed.update(self._reset_ibh_runtime())
         self._room_sensor_enabled = None
         self._tbt1_probe_enabled = None
         self._tbt2_probe_enabled = None
@@ -612,6 +613,17 @@ class MideaC3Device(MideaDevice):
         with self._171000au_pending_lock:
             self._171000au_pending_mode = None
             self._171000au_pending_target = None
+
+        # Finish invalidating all connection state before calling subscribers.
+        # Subscriber errors must not prevent the detached writer from closing.
+        if changed:
+            try:
+                self.update_all(changed)
+            except Exception:
+                _LOGGER.exception(
+                    "[%s] C3 diagnostic reset notification failed",
+                    self.device_id,
+                )
 
     def build_send(
         self,
@@ -1032,15 +1044,14 @@ class MideaC3Device(MideaDevice):
         ]
         return values
 
-    def _reset_ibh_runtime(self) -> None:
+    def _reset_ibh_runtime(self) -> dict[str, Any]:
         """Preserve settled totals but drop incomplete intervals on reconnect."""
         with self._ibh_runtime_lock:
             if not self._ibh_runtime_trackers:
-                return
+                return {}
             for tracker in self._ibh_runtime_trackers.values():
                 tracker.reset_continuity()
-            changed = self._store_ibh_runtime(monotonic())
-        self.update_all(changed)
+            return self._store_ibh_runtime(monotonic())
 
     def _update_ibh_runtime(self, message: MessageC3Response) -> dict[str, Any]:
         """Account from raw 2F10 before the primary-state fallback is applied."""
@@ -1082,15 +1093,13 @@ class MideaC3Device(MideaDevice):
         if changed:
             self.update_all(changed)
 
-    def _reset_sv3_estimate(self) -> None:
+    def _reset_sv3_estimate(self) -> dict[str, Any]:
         """Invalidate the estimate whenever the transport is reset."""
         with self._sv3_lock:
             if self._sv3_estimator is None:
-                return
+                return {}
             self._sv3_estimator.reset()
-            changed = self._store_sv3_estimate(Sv3Estimate())
-        if changed:
-            self.update_all(changed)
+            return self._store_sv3_estimate(Sv3Estimate())
 
     def _update_sv3_estimate(self, message: MessageC3Response) -> dict[str, Any]:
         """Consume only verified SV3 samples and expire on subsequent messages."""

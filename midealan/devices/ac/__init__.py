@@ -28,9 +28,12 @@ from .message import (
     AIR_RECORD_SPEED_INDEX,
     AIR_RECORD_SPEEDS,
     BB_AIRFLOW_DIRECTION_CODES,
+    BB_DRY_MODES,
     BB_STANDARD_FRESH_AIR_DEFAULT_SPEED,
     BB_STANDARD_FRESH_AIR_OFF,
     BB_STANDARD_FRESH_AIR_ON,
+    BB_SWITCHES,
+    BB_WIND,
     BB_WIRED_FOLLOW_ME_MASK,
     FRESH_AIR_1_RECORD_LENGTH,
     FRESH_AIR_LENGTH,
@@ -157,6 +160,8 @@ class DeviceAttributes(StrEnum):
     indoor_temperature = "indoor_temperature"
     outdoor_temperature = "outdoor_temperature"
     indirect_wind = "indirect_wind"
+    cool_hot_sense = "cool_hot_sense"
+    nobody_energy_save = "nobody_energy_save"
     wind_straight = "wind_straight"
     wind_avoid = "wind_avoid"
     indoor_humidity = "indoor_humidity"
@@ -335,6 +340,7 @@ AC_MODEL_CAPABILITIES = {
     ("22396559", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
     ("22396563", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
     ("22396569", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
+    ("22396923", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
     ("22396713", 1): ACModelCapabilities(
         uses_bb_protocol=True,
         has_standard_bb_fresh_air=True,
@@ -731,6 +737,8 @@ class MideaACDevice(MideaDevice):
         self._pending_bb_airflow: dict[DeviceAttributes, tuple[bool, int, float]] = {}
         self._pending_standard_fresh_air: tuple[bool, int, float] | None = None
         self._standard_fresh_air_state_known = False
+        self._bb_settings: bytes | None = None
+        self._dry_modes: list[str] = []
         self._bb_airflow_writer: StreamWriter | None = None
         self._bb_airflow_raw_angles: dict[DeviceAttributes, int] = {}
         self._fresh_air_version: DeviceAttributes | None = None
@@ -863,6 +871,15 @@ class MideaACDevice(MideaDevice):
             effective_minimum = profile_minimum
             effective_maximum = profile_maximum
         return max(effective_minimum, min(effective_maximum, celsius))
+
+    @property
+    def _has_bb_airflow(self) -> bool:
+        return self._model_capabilities.has_bb_airflow or self._bb_settings is not None
+
+    @property
+    def dry_modes(self) -> list[str]:
+        """Return BB dry variants after a complete status report."""
+        return self._dry_modes.copy()
 
     @property
     def fresh_air_fan_speeds(self) -> list[str]:
@@ -1232,10 +1249,8 @@ class MideaACDevice(MideaDevice):
         status = self.process_toshiba_message(msg)
         if status is not None:
             return status
-        if self._model_capabilities.has_bb_airflow:
-            with self._pending_mode_state_lock:
-                return self._process_midea_message(msg)
-        return self._process_midea_message(msg)
+        with self._pending_mode_state_lock:
+            return self._process_midea_message(msg)
 
     def process_toshiba_frame(self, frame: ToshibaFrame) -> dict[str, Any] | None:
         """Decode Toshiba-specific status bodies verified against Lua."""
@@ -1260,7 +1275,15 @@ class MideaACDevice(MideaDevice):
             power_analysis_method=self._power_analysis_method,
             new_protocol_temperature=self._uses_new_protocol_temperature,
             wired_follow_me=self._model_capabilities.has_bb_wired_follow_me,
-            bb_airflow=self._model_capabilities.has_bb_airflow,
+            bb_airflow=self._has_bb_airflow,
+            # 22259015 writes mode at X20[0], not X20[5]. Dedicated
+            # fresh-air writers also have their own frame preservation rules.
+            standard_controls=(
+                self._model_key[0] != "22259015"
+                and not self._model_capabilities.has_bb_fresh_air
+                and not self._model_capabilities.has_standard_bb_fresh_air
+            ),
+            bb_settings_known=self._bb_settings is not None,
             standard_fresh_air=(self._model_capabilities.has_standard_bb_fresh_air),
         )
         self._fix_c0_temperature(message)
@@ -1290,6 +1313,16 @@ class MideaACDevice(MideaDevice):
             self._timers_in_new_protocol = True
         is_stale_c0_timer = self._timers_in_new_protocol and body_type == ListTypes.C0
 
+        if isinstance(getattr(message, "bb_settings", None), bytes):
+            self._bb_settings = message.bb_settings
+            if hasattr(message, "bb_dry_modes"):
+                self._dry_modes = message.bb_dry_modes
+            # Only X11 advertises supported controls. Echoes cannot add them.
+            if message.bb_is_status:
+                for name in BB_SWITCHES:
+                    if not hasattr(message, name):
+                        continue
+                    self._attributes.setdefault(DeviceAttributes(name), None)
         if hasattr(message, "used_subprotocol"):
             self._used_subprotocol = True
             if hasattr(message, "sn8_flag"):
@@ -1360,7 +1393,7 @@ class MideaACDevice(MideaDevice):
                 ):
                     continue
                 if (
-                    self._model_capabilities.has_bb_airflow
+                    self._has_bb_airflow
                     and body_type != ListTypes.BB
                     and attr
                     in {
@@ -1424,7 +1457,7 @@ class MideaACDevice(MideaDevice):
                         self._pending_mode_state_generation += 1
                     new_status[str(attr)] = self._attributes[attr]
         self._confirm_wired_follow_me(message)
-        if self._model_capabilities.has_bb_airflow:
+        if self._has_bb_airflow:
             self._update_bb_airflow(message)
         if has_fresh_air:
             if self._attributes[DeviceAttributes.fresh_air_power]:
@@ -2047,7 +2080,8 @@ class MideaACDevice(MideaDevice):
         message.dry = self._attributes[DeviceAttributes.dry]
         message.eco_mode = self._attributes[DeviceAttributes.eco_mode]
         message.sleep_mode = self._attributes[DeviceAttributes.sleep_mode]
-        message.bb_airflow = self._model_capabilities.has_bb_airflow
+        message.bb_airflow = self._has_bb_airflow
+        message.bb_settings = self._bb_settings
         if self._model_capabilities.has_standard_bb_fresh_air:
             fresh_air = self._standard_fresh_air_for_write(time.monotonic())
             if fresh_air is not None:
@@ -2211,6 +2245,7 @@ class MideaACDevice(MideaDevice):
                 return
             # X11/X20 may have updated bytes 4 and 36 while this write was queued.
             self._refresh_bb_aux_flags(cmd)
+            cmd.bb_settings = self._bb_settings
             now = time.monotonic()
             pending = (
                 self._pending_bb_airflow.copy()
@@ -2245,6 +2280,9 @@ class MideaACDevice(MideaDevice):
 
             def confirm_write() -> None:
                 # Publish before a callback can issue another full-state write.
+                if cmd.bb_settings is not None:
+                    # Keep subsequent writes on this stream from undoing a toggle.
+                    self._bb_settings = bytes(cmd.body[6:-2])
                 self._bb_airflow_writer = writer
                 self._pending_bb_airflow = pending
                 if on_sent is not None:
@@ -2800,6 +2838,37 @@ class MideaACDevice(MideaDevice):
                 time.monotonic() + WIRED_FOLLOW_ME_WRITE_GRACE_PERIOD,
             )
             return
+        if (
+            attr == DeviceAttributes.mode
+            and isinstance(value, str)
+            and not value.isdecimal()
+        ):
+            if value not in self._dry_modes:
+                return
+            value = next(code for code, name in BB_DRY_MODES.items() if name == value)
+        if (
+            self._bb_settings is not None
+            and attr == DeviceAttributes.mode
+            and value in (6, 7)
+            and BB_DRY_MODES[int(value)] not in self._dry_modes
+        ):
+            return
+        if self._used_subprotocol and attr in BB_SWITCHES:
+            if (
+                self._bb_settings is None
+                or attr not in self._attributes
+                or not isinstance(value, bool)
+            ):
+                return
+            command = self.make_subprotocol_message_set()
+            command.bb_switch_change = (attr, value)
+            if value and attr in BB_WIND:
+                command.swing_vertical = False
+                command.swing_horizontal = False
+                command.wind_ud_angle = 0
+                command.wind_lr_angle = 0
+            self.build_send(command)
+            return
         # if nat a sensor
         message: (
             ToggleDisplay
@@ -2895,7 +2964,7 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.fresh_air_exhaust_mode,
             }:
                 message = self.make_subprotocol_fresh_air_set(attr, value)
-            elif self._model_capabilities.has_bb_airflow and attr in {
+            elif self._has_bb_airflow and attr in {
                 DeviceAttributes.wind_ud_angle,
                 DeviceAttributes.wind_lr_angle,
             }:
@@ -3037,7 +3106,7 @@ class MideaACDevice(MideaDevice):
         """Midea AC device set swing."""
         self.reject_toshiba_write()
         message: MessageSubProtocolSet | StateSet = self.make_message_uniq_set()
-        if isinstance(message, StateSet) or self._model_capabilities.has_bb_airflow:
+        if isinstance(message, StateSet) or self._has_bb_airflow:
             message.swing_vertical = swing_vertical
             message.swing_horizontal = swing_horizontal
         self.build_send(message)

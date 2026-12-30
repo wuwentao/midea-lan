@@ -7,7 +7,7 @@ import logging
 import re
 import time
 from asyncio import Lock
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -45,6 +45,9 @@ _ACCOUNT_LOOKUP_ERRORS = (
 # Keep the existing six-byte candidates first when collecting setup credentials.
 PRIMARY_UDP_ID_METHODS = (1, 2)
 UDP_ID_METHODS = (*PRIMARY_UDP_ID_METHODS, 0)
+# Local label only, never sent as a method to the cloud.
+_DISCOVERY_UDP_ID = -1
+_KeyCandidate = tuple[int, dict[str, str]]
 
 # Login failures are commonly caused by a temporary cloud or account-side
 # rejection. Retrying immediately can trigger account security controls,
@@ -120,7 +123,13 @@ AUTH_ERROR_CODES = frozenset({40001, 40002, 44001})
 # password material, access tokens, or session identifiers. Log only that the
 # exchange completed, including in cloud-specific request overrides.
 SENSITIVE_AUTH_ENDPOINTS = frozenset(
-    {"/v1/user/login/id/get", "/v1/user/login", "/mj/user/login"},
+    {
+        "/v1/user/login/id/get",
+        "/v1/user/login",
+        "/mj/user/login",
+        "/v1/iot/secure/getToken",
+        "/v2/iot/secure/getToken",
+    },
 )
 
 # udp_version>=4 "TLS" appliances (and many newer devices) are controlled by the
@@ -631,10 +640,59 @@ class MideaCloud:
         return DEFAULT_KEYS
 
     async def get_cloud_keys(self, appliance_id: int) -> dict[int, dict[str, Any]]:
-        """Get keys for device."""
-        result = {}
+        """Collect all derived candidates in the original compatibility order."""
+        keys: dict[int, dict[str, Any]] = {}
+        methods = self._udp_id_methods(appliance_id)
+        async for method, pair in self._iter_cloud_keys(appliance_id, methods):
+            keys.setdefault(method, pair)
+        return {method: keys[method] for method in UDP_ID_METHODS if method in keys}
+
+    def _udp_id_methods(self, appliance_id: int) -> dict[str, int]:
+        """Keep the first method when derived IDs coincide."""
+        methods: dict[str, int] = {}
         for method in UDP_ID_METHODS:
-            udp_id = self._security.get_udp_id(appliance_id, method)
+            derived = self._security.get_udp_id(appliance_id, method)
+            if derived is not None:
+                methods.setdefault(derived, method)
+        return methods
+
+    async def iter_cloud_keys(
+        self,
+        appliance_id: int,
+        udp_id: str | None = None,
+    ) -> AsyncIterator[_KeyCandidate]:
+        """Yield credentials on demand. Stop consuming after LAN success.
+
+        An advertised ID is an unverified hint. Keep its known method label
+        when possible and never request an ID twice in one home/API scope.
+        """
+        methods = self._udp_id_methods(appliance_id)
+        if (
+            isinstance(udp_id, str)
+            and re.fullmatch(r"[a-fA-F0-9]{32}", udp_id)
+            and int(udp_id, 16)
+        ):
+            preferred = udp_id.lower()
+            methods = {preferred: methods.get(preferred, _DISCOVERY_UDP_ID), **methods}
+        seen: set[tuple[str, str]] = set()
+        async for method, pair in self._iter_cloud_keys(appliance_id, methods):
+            # Different homes or API versions can return the same credentials.
+            # A malformed response must not abort device construction.
+            identity = (pair["token"], pair["key"])
+            if identity in seen or not all(
+                re.fullmatch(r"(?:[a-f0-9]{2})+", value) for value in identity
+            ):
+                continue
+            seen.add(identity)
+            yield method, pair
+
+    async def _iter_cloud_keys(
+        self,
+        appliance_id: int,
+        methods: dict[str, int],
+    ) -> AsyncIterator[_KeyCandidate]:
+        """Request one v1 candidate at a time."""
+        for udp_id, method in methods.items():
             data = self._make_general_data()
             # The MSmartHome ("SmartHome") cloud rejects getToken with
             # 3004 "value is illegal" unless the appliance id is also sent as
@@ -646,8 +704,7 @@ class MideaCloud:
                 data=data,
             )
             if keys := _parse_token_list(response, udp_id):
-                result[method] = keys
-        return result
+                yield method, keys
 
     @property
     def _cert_private_key_alias(self) -> str:
@@ -1113,7 +1170,11 @@ class MeijuCloud(MideaCloud):
             return homes
         return None
 
-    async def get_cloud_keys(self, appliance_id: int) -> dict[int, dict[str, Any]]:
+    async def _iter_cloud_keys(
+        self,
+        appliance_id: int,
+        methods: dict[str, int],
+    ) -> AsyncIterator[_KeyCandidate]:
         """Get keys for device from the Meiju cloud.
 
         Meiju retired the `/v1/iot/secure/getToken` endpoint the base class uses:
@@ -1130,10 +1191,9 @@ class MeijuCloud(MideaCloud):
         method, merging a method 0 result so v1 methods 1 and 2 remain available.
         """
         homes = await self.list_home()
-        result: dict[int, dict[str, Any]] = {}
         for home_id in homes or {}:
-            for method in UDP_ID_METHODS:
-                udp_id = self._security.get_udp_id(appliance_id, method)
+            primary = False
+            for udp_id, method in methods.items():
                 data = self._make_general_data()
                 data.update(
                     {
@@ -1147,17 +1207,13 @@ class MeijuCloud(MideaCloud):
                     data=data,
                 )
                 if keys := _parse_token_list(response, udp_id):
-                    result[method] = keys
-            # A method 0 match alone must not hide another home's primary IDs.
-            if any(method in result for method in PRIMARY_UDP_ID_METHODS):
-                return {m: result[m] for m in UDP_ID_METHODS if m in result}
-        _LOGGER.debug(
-            "v2 getToken returned no primary keys for appliance_id %s, "
-            "falling back to the v1 endpoint",
-            appliance_id,
-        )
-        fallback = await super().get_cloud_keys(appliance_id)
-        return fallback | result
+                    primary |= method in PRIMARY_UDP_ID_METHODS
+                    yield method, keys
+            # A method 0 or unknown ID must not hide a later home's primary IDs.
+            if primary:
+                return
+        async for candidate in super()._iter_cloud_keys(appliance_id, methods):
+            yield candidate
 
     async def list_appliances(
         self,
@@ -2040,7 +2096,11 @@ class TSmartLifeCloud(SmartHomeCloud):
             password=password,
         )
 
-    async def get_cloud_keys(self, appliance_id: int) -> dict[int, dict[str, Any]]:
+    async def _iter_cloud_keys(
+        self,
+        appliance_id: int,
+        methods: dict[str, int],
+    ) -> AsyncIterator[_KeyCandidate]:
         """Get keys for device, trying the v2 endpoint before falling back to v1.
 
         Found both `/v1/iot/secure/getToken` and `/v2/iot/secure/getToken`
@@ -2052,7 +2112,7 @@ class TSmartLifeCloud(SmartHomeCloud):
         list-form template found in the app's protection SDK) and falls
         back to the inherited v1 implementation when v2 yields no primary method,
         merging any method 0 result -- the same safety-net shape as
-        MeijuCloud.get_cloud_keys(), minus
+        MeijuCloud._iter_cloud_keys(), minus
         the `homegroupId` field: TSmartLife's real list-home endpoint is
         unconfirmed (SmartHomeCloud never overrides the inherited
         MideaCloud.list_home() static placeholder), so sending a
@@ -2063,9 +2123,8 @@ class TSmartLifeCloud(SmartHomeCloud):
         addition for any TSmartLife deployment whose backend might only
         answer v2, not something the live verification itself exercised.)
         """
-        result: dict[int, dict[str, Any]] = {}
-        for method in UDP_ID_METHODS:
-            udp_id = self._security.get_udp_id(appliance_id, method)
+        primary = False
+        for udp_id, method in methods.items():
             data = self._make_general_data()
             data.update({"udpid": udp_id, "applianceCodes": [str(appliance_id)]})
             try:
@@ -2076,16 +2135,11 @@ class TSmartLifeCloud(SmartHomeCloud):
             except (KeyError, TypeError, ValueError):
                 response = None
             if keys := _parse_token_list(response, udp_id):
-                result[method] = keys
-        if not any(method in result for method in PRIMARY_UDP_ID_METHODS):
-            _LOGGER.debug(
-                "v2 getToken returned no primary keys for appliance_id %s, "
-                "falling back to the v1 endpoint",
-                appliance_id,
-            )
-            fallback = await super().get_cloud_keys(appliance_id)
-            return fallback | result
-        return result
+                primary |= method in PRIMARY_UDP_ID_METHODS
+                yield method, keys
+        if not primary:
+            async for candidate in super()._iter_cloud_keys(appliance_id, methods):
+                yield candidate
 
 
 class ToshibaIOLife(MideaAirCloud):

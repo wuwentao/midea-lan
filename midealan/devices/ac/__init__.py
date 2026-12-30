@@ -742,6 +742,7 @@ class MideaACDevice(MideaDevice):
         self._ieco_number: int = 1
         self._default_temperature_step: float = 0.5
         self._temperature_step: float = 0.5
+        self._customize_temperature_step = False
         self._used_subprotocol: bool = self._model_capabilities.uses_bb_protocol
         self._bb_sn8_flag: bool = False
         self._bb_timer: bool = False
@@ -1582,6 +1583,7 @@ class MideaACDevice(MideaDevice):
         if not hasattr(message, "capabilities"):
             return {}
         self._capabilities.update(message.capabilities)
+        temperature_step_update = self._update_temperature_step_from_capabilities()
 
         additional_pending = self._capability_addition_query
         if additional_pending:
@@ -1610,7 +1612,28 @@ class MideaACDevice(MideaDevice):
         )
         # Publish the effective (merged) map so downstream consumers see the
         # customize overrides too; it is already a fresh dict per access.
-        return {"capabilities": self.capabilities}
+        return {"capabilities": self.capabilities, **temperature_step_update}
+
+    def _update_temperature_step_from_capabilities(self) -> dict[str, float]:
+        """Apply B5-reported decimal setpoint support unless customized.
+
+        The B5 temperature capability's decimals flag indicates whether
+        half-degree setpoints are supported. An explicit temperature_step
+        customize value always takes precedence.
+        """
+        if self._customize_temperature_step:
+            return {}
+        temperature = self._capabilities.get("temperature")
+        if not isinstance(temperature, dict):
+            return {}
+        decimals = temperature.get("decimals")
+        if not isinstance(decimals, bool):
+            return {}
+        temperature_step = 0.5 if decimals else 1.0
+        if self._temperature_step == temperature_step:
+            return {}
+        self._temperature_step = temperature_step
+        return {"temperature_step": temperature_step}
 
     @property
     def capabilities(self) -> dict[str, CapabilityValue]:
@@ -3024,6 +3047,7 @@ class MideaACDevice(MideaDevice):
     def set_customize(self, customize: str) -> None:
         """Midea AC device set custommize."""
         self._temperature_step = self._default_temperature_step
+        self._customize_temperature_step = False
         self._power_analysis_method = self._default_power_analysis_method
         self._customize_min_temperature = None
         self._customize_max_temperature = None
@@ -3033,6 +3057,7 @@ class MideaACDevice(MideaDevice):
                 params = json.loads(customize)
                 if params and "temperature_step" in params:
                     self._temperature_step = params.get("temperature_step")
+                    self._customize_temperature_step = True
                 if params and "power_analysis_method" in params:
                     self._power_analysis_method = params.get("power_analysis_method")
                 if params and "min_temperature" in params:
@@ -3083,8 +3108,9 @@ class MideaACDevice(MideaDevice):
                     self._customize_capabilities = normalized_caps
             except Exception:
                 _LOGGER.exception("[%s] Set customize error", self.device_id)
-            self.update_all({"temperature_step": self._temperature_step})
-            self.update_all(self._refresh_temperature_limits())
+        self._update_temperature_step_from_capabilities()
+        self.update_all({"temperature_step": self._temperature_step})
+        self.update_all(self._refresh_temperature_limits())
         # Publish the merged capabilities map so downstream consumers (e.g., Home
         # Assistant) are notified whenever customize overrides change it.
         self.update_all({"capabilities": self.capabilities})

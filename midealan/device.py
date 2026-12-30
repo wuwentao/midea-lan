@@ -105,12 +105,11 @@ PERIODIC_QUERY_DELAY = 0.1
 # rather than genuinely unsupported. Give every probe reply one more chance
 # before recording it in _unsupported_protocol.
 QUERY_PROBE_RETRIES = 2
-# Upper bound for the reconnect backoff. The exponential ramp keeps a device
-# that is really gone (powered off, unplugged, no longer on the LAN) from being
-# probed in a tight loop, but the ceiling also applies to the outage this loop
-# is entered for when the appliance is reachable and only missed the protocol
-# probe (issue #658). A recovered device must not have to wait for a ten-minute
-# backoff -- users reloaded the integration by hand instead.
+# A failed TCP dial can mean a seasonal appliance is unplugged (#1355).
+# Keep reachable devices with failed protocol probes (#658) and cloud
+# probes on the shorter retry schedule.
+INITIAL_RECONNECT_SLEEP = 5
+MAX_OFFLINE_SLEEP = 600
 MAX_RECONNECT_SLEEP = 60
 # Cloud-only run mode pays a much larger and more variable round-trip than a LAN
 # frame: every query/control is an HTTPS POST to the Midea cloud (the library
@@ -282,6 +281,7 @@ class MideaDevice:
         # state the service loop needs.
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+        self._last_dial_succeeded = False
         # Synchronous setters may inspect the connection from an executor while
         # the event loop connects or closes it. Protect endpoint/loop snapshots
         # and synchronous session publication/reset; never hold this lock while
@@ -674,6 +674,7 @@ class MideaDevice:
                 exc_info=e,
             )
         finally:
+            self._last_dial_succeeded = stream_writer is not None
             # Failed logins stay pending until detachment, never briefly plain.
             if not connected:
                 self._close_failed_connection(stream_writer)
@@ -2769,33 +2770,31 @@ class MideaDevice:
             self.set_available(fresh)
 
     async def _connect_loop(self) -> None:
-        """Connect loop until device online."""
-        # connect loop until online
-        connection_retries = 0
-        while self._writer is None and self._is_run:
+        """Retry until connected or stopped, warning once per outage."""
+        sleep_time = 0
+        while self._writer is None and self._should_run():
             _LOGGER.debug("[%s] Socket is None, try to connect", self._device_id)
-            # Re-check _should_run(): close() may have requested shutdown after
-            # the while guard was evaluated, so skip opening a connection /
-            # network I/O once teardown is in progress.
-            if self._should_run() and await self.connect(check_protocol=True) is False:
-                connection_retries += 1
-                # Sleep time with exponential backoff, capped by
-                # MAX_RECONNECT_SLEEP so an appliance that comes back is retried
-                # long before the old ten-minute ceiling.
-                sleep_time = min(
-                    5 * (2 ** (connection_retries - 1)),
-                    MAX_RECONNECT_SLEEP,
-                )
-                _LOGGER.warning(
-                    "[%s] Unable to connect, sleep %s seconds and retry",
-                    self._device_id,
-                    sleep_time,
-                )
-                # sleep and reconnect loop until device online
-                for _ in range(sleep_time):
-                    if not self._should_run():
-                        break
-                    await asyncio.sleep(1)
+            if await self.connect(check_protocol=True):
+                if sleep_time:
+                    _LOGGER.info("[%s] Connection restored", self._device_id)
+                return
+
+            limit = (
+                MAX_RECONNECT_SLEEP if self._last_dial_succeeded else MAX_OFFLINE_SLEEP
+            )
+            log = _LOGGER.debug if sleep_time else _LOGGER.warning
+            sleep_time = (
+                min(sleep_time * 2, limit) if sleep_time else INITIAL_RECONNECT_SLEEP
+            )
+            log(
+                "[%s] Unable to connect, sleep %s seconds and retry",
+                self._device_id,
+                sleep_time,
+            )
+            for _ in range(sleep_time):
+                if not self._should_run() or self._writer is not None:
+                    break
+                await asyncio.sleep(1)
 
     async def _supervise(self) -> None:
         """Service task brief description.

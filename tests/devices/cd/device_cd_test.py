@@ -817,6 +817,22 @@ class TestMideaCDDevice:
         assert status[DeviceAttributes.max_temperature.value] == 65.0
         assert status[DeviceAttributes.min_temperature.value] == 38.0
 
+    @pytest.mark.parametrize("customize", ["", '{"lua_protocol":"new"}'])
+    def test_2530002b_preserves_half_degree_current_temperature(
+        self,
+        customize: str,
+    ) -> None:
+        """Keep half-degree tank readings without converting outdoor values."""
+        device = _make_device(model="2530002B", customize=customize)
+        body = _general_body()
+        body[4] = 125
+        body[8] = 38
+
+        status = device.process_message(_build_message(MessageType.query, body))
+
+        assert status[DeviceAttributes.current_temperature.value] == 47.5
+        assert status[DeviceAttributes.outdoor_temperature.value] == 38.0
+
     def test_process_message_rsjrac08_real_status_frame(self) -> None:
         """Decode a real RSJRAC08 status frame (Midea MCHW-50VN3A).
 

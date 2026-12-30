@@ -311,6 +311,9 @@ class MideaCDDevice(MideaDevice):
         # fahrenheit to celsius
         if self._fahrenheit or force_fahrenheit:
             return self.fahrenheit_to_celsius(value, True if force_fahrenheit else None)
+        # Only washBoxTemp (X01 byte 4) uses half-degree steps on 2530002B.
+        if force_old and self.model == "2530002B":
+            return self._mixed_temperature_value(value, OLD_PROTOCOL_TEMPERATURE_OFFSET)
         # celsius old protocol
         if self._lua_protocol == LuaProtocol.old or force_old:
             return round(

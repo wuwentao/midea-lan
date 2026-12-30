@@ -1532,7 +1532,9 @@ class TestMideaACDevice:
         """Do not infer precision from incomplete or malformed B5 data."""
         self.device.set_customize("")
         update = self.device._update_capabilities(
-            SimpleNamespace(capabilities={"temperature": {"cool": {"min": 17, "max": 30}}}),
+            SimpleNamespace(
+                capabilities={"temperature": {"cool": {"min": 17, "max": 30}}},
+            ),
         )
         assert self.device.temperature_step == 0.5
         assert "temperature_step" not in update

@@ -1646,6 +1646,11 @@ class MideaACDevice(MideaDevice):
         return {**self._capabilities, **self._customize_capabilities}
 
     @property
+    def capabilities_reported(self) -> bool:
+        """Whether the device has replied to a B5 capability query."""
+        return self._support_capability or self._support_capability_addition
+
+    @property
     def supported_hvac_modes(self) -> list[str]:
         """Return list of supported HVAC modes for Home Assistant.
 

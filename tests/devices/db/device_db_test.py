@@ -1329,3 +1329,60 @@ def test_v66_scheduling_error_discards_pending_write() -> None:
     assert device.get_attribute("parameter_controls_available") is False
     device.process_message(frame(TD100_MIXED))
     assert device.get_parameter_options("wash_time_control")
+
+
+@pytest.mark.parametrize(
+    ("detail", "phase", "status"),
+    [
+        (3, "wash", "running"),
+        (4, "rinse", "running"),
+        (5, "spin", "running"),
+        (18, "dry", "running"),
+        (20, "soft_keep", "running"),
+        (7, "finish", "finish"),
+        (100, "pause", "pause"),
+        (255, None, "pop_up"),
+    ],
+)
+def test_db24_relay_status(detail: int, phase: str | None, status: str) -> None:
+    """Decode DB24 process detail without overriding other washer profiles."""
+    args = device_args("0000000C", 9216)
+    args["manufacturer_code"] = "0008"
+    device = MideaDBDevice(customize="", **args)
+    body = toshiba_body()
+    body[19:28] = bytes([detail, 1, 2, 0x50, 125, 0, 0, 0, 0x67])
+    result = device.process_message(
+        bytes(encode_toshiba_frame(DeviceType.DB, 0x8003, body)),
+    )
+    assert result["progress"] == phase
+    assert result["status"] == status
+    assert result["start"] == (status == "running")
+    assert result["error_code"] == 513
+    assert result["time_remaining"] == 125
+    for field in (
+        "door_open",
+        "drain_filter_clean",
+        "remain_time_adjust",
+        "over_capacity",
+        "tub_water_exist",
+    ):
+        assert result[field] is True
+
+
+@pytest.mark.asyncio
+async def test_db24_cloud_refresh_uses_only_toshiba_queries() -> None:
+    """Probe and refresh without sending a generic Midea appliance query."""
+    args = device_args("0000000C", 9216)
+    args["manufacturer_code"] = "0008"
+    device = MideaDBDevice(customize="", **args)
+    frames = []
+
+    async def send(frame: bytes) -> bytes:
+        frames.append(frame)
+        return bytes(encode_toshiba_frame(DeviceType.DB, 0x8003, toshiba_body()))
+
+    device.set_cloud_only()
+    device.set_cloud_send_factory(send)
+    await device.refresh_status(True)
+    assert frames == [bytes.fromhex("55aacc330f0001db000000000000030000e687")]
+    assert device.attributes[DeviceAttributes.status] == "power_on"

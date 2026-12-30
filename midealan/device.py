@@ -1878,6 +1878,11 @@ class MideaDevice:
         # Stage 1: the appliance query. When its reply will be awaited (checked
         # pass), later stages are appended only after it, so they see the
         # protocol version it reports. Otherwise they are seeded below.
+        # A known Toshiba relay speaks UART directly. Avoid sending the
+        # unrelated Midea AA appliance probe on every cloud refresh.
+        self._appliance_query = self._appliance_query and not (
+            self._cloud_only and self.toshiba_protocol and self.TOSHIBA_SUPPORTED
+        )
         if self._appliance_query:
             cmds.append(MessageQueryAppliance(self.device_type))
             queued.add("MessageQueryAppliance")

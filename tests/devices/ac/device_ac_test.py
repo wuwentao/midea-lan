@@ -1123,6 +1123,25 @@ class TestMideaACDevice:
             assert message.power is True
             assert message.mode == 4  # HEAT_MODE
 
+    def test_aux_heat_mode_refreshes_limits_when_forcing_heat(self) -> None:
+        """A forced HEAT transition also refreshes mode-dependent limits."""
+        with (
+            patch.object(self.device, "build_send"),
+            patch.object(
+                self.device,
+                "_refresh_temperature_limits_after_mode_change",
+                return_value={"min_temperature": 18},
+            ) as refresh_limits,
+            patch.object(self.device, "update_all") as update_all,
+        ):
+            self.device.set_attribute(
+                DeviceAttributes.aux_heat_mode.value,
+                "aux_heat",
+            )
+
+        refresh_limits.assert_called_once_with(0, 4)
+        assert update_all.call_args.args[0]["min_temperature"] == 18
+
     def test_set_aux_heat_mode_from_dry_clears_dry_and_fan(self) -> None:
         """Forcing heat from DRY clears the dry flag and forces fan to AUTO."""
         self.device._attributes[DeviceAttributes.mode] = 3  # DRY_MODE

@@ -2494,6 +2494,7 @@ class MideaACDevice(MideaDevice):
             aux_heat_mode = AUX_HEAT_MODE_AUX_HEAT
         else:
             aux_heat_mode = AUX_HEAT_MODE_OFF
+        previous_mode = self._attributes[DeviceAttributes.mode]
         updates: dict[str, Any] = {
             DeviceAttributes.aux_heating.value: aux_heating,
             DeviceAttributes.aux_heat_mode.value: aux_heat_mode,
@@ -2507,6 +2508,12 @@ class MideaACDevice(MideaDevice):
         if force_heat and aux_heat_mode != AUX_HEAT_MODE_OFF:
             updates[DeviceAttributes.power.value] = True
             updates[DeviceAttributes.mode.value] = HEAT_MODE
+            updates.update(
+                self._refresh_temperature_limits_after_mode_change(
+                    previous_mode,
+                    HEAT_MODE,
+                ),
+            )
         for key, cached in updates.items():
             self._attributes[DeviceAttributes(key)] = cached
         self.update_all(updates)

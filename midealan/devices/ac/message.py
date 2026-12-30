@@ -55,6 +55,9 @@ BB_FOLLOW_ME_CONTROL_MASK = 0x10
 BB_HUMIDIFY_INDEX = 4
 BB_HUMIDIFY_MASK = 0x01
 BB_TARGET_HUMIDITY_INDEX = 13
+BB_INDOOR_PM25_INDEX = 24
+BB_INDOOR_TVOC_INDEX = 26
+BB_INDOOR_CO2_INDEX = 28
 BB_INDOOR_TEMPERATURE_HIGH_INDEX = 8
 BB_INDOOR_HUMIDITY_INDEX = 30
 BB_SN8_FLAG_INDEX = 80
@@ -2966,7 +2969,10 @@ class SubProtocolBody(MessageBody):
                     self.indoor_temperature = (
                         subprotocol_body[7] + subprotocol_body[8] * 256
                     ) / 100
-            if subprotocol_body_len > BB_INDOOR_HUMIDITY_INDEX:
+            # X10 includes both BB trailer bytes before the outer checksum.
+            if subprotocol_body_len > BB_INDOOR_HUMIDITY_INDEX + 1:
+                self._parse_air_quality(subprotocol_body)
+            if subprotocol_body_len > BB_INDOOR_HUMIDITY_INDEX + 2:
                 self.indoor_humidity = (
                     subprotocol_body[30] if subprotocol_body[30] != 0 else None
                 )
@@ -2994,6 +3000,26 @@ class SubProtocolBody(MessageBody):
                 ]
         elif data_type in (ListTypes.X13, ListTypes.X21):
             pass
+
+    def _parse_air_quality(self, payload: bytearray) -> None:
+        """Decode BB X10 messageBytes[24..29] before indoor humidity."""
+        pm25 = int.from_bytes(
+            payload[BB_INDOOR_PM25_INDEX:BB_INDOOR_TVOC_INDEX],
+            "little",
+        )
+        tvoc = int.from_bytes(
+            payload[BB_INDOOR_TVOC_INDEX:BB_INDOOR_CO2_INDEX],
+            "little",
+        )
+        co2 = int.from_bytes(
+            payload[BB_INDOOR_CO2_INDEX:BB_INDOOR_HUMIDITY_INDEX],
+            "little",
+        )
+
+        # Treat all-ones padding as unavailable, never as 65535 ppm.
+        self.indoor_pm25 = None if pm25 == MAX_DOUBLE_BYTE_VALUE else pm25
+        self.indoor_tvoc = None if tvoc == MAX_DOUBLE_BYTE_VALUE else tvoc
+        self.indoor_co2 = None if co2 == MAX_DOUBLE_BYTE_VALUE else co2
 
     def _parse_aux_flags(self, subprotocol_body: bytearray) -> None:
         """Decode bus-shared byte-4 flags and byte-36 remove-odor state."""

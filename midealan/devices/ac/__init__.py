@@ -160,6 +160,9 @@ class DeviceAttributes(StrEnum):
     wind_straight = "wind_straight"
     wind_avoid = "wind_avoid"
     indoor_humidity = "indoor_humidity"
+    indoor_pm25 = "indoor_pm25"
+    indoor_tvoc = "indoor_tvoc"
+    indoor_co2 = "indoor_co2"
     humidify = "humidify"
     target_humidity = "target_humidity"
     purify = "purify"
@@ -238,6 +241,11 @@ C0_TEMPERATURE_DIVISOR = 2
 C0_TEMPERATURE_DECIMAL_FACTOR = 0.1
 
 
+BB_AIR_QUALITY_ATTRIBUTES = (
+    DeviceAttributes.indoor_pm25,
+    DeviceAttributes.indoor_tvoc,
+    DeviceAttributes.indoor_co2,
+)
 BB_AIRFLOW_AXES = (
     (DeviceAttributes.swing_vertical, DeviceAttributes.wind_ud_angle),
     (DeviceAttributes.swing_horizontal, DeviceAttributes.wind_lr_angle),
@@ -1346,6 +1354,12 @@ class MideaACDevice(MideaDevice):
                 bool(message.fresh_air_power),
                 int(message.fresh_air_fan_speed),
             )
+        # Empty X10 slots are common on controllers without an air sensor.
+        # Register each channel independently and retain later zero readings.
+        for channel in BB_AIR_QUALITY_ATTRIBUTES:
+            reading = getattr(message, channel, None)
+            if isinstance(reading, int) and reading:
+                self._attributes.setdefault(channel, None)
         for attr in self._attributes:
             if hasattr(message, str(attr)):
                 if ignore_standard_fresh_air and attr in {
@@ -2831,6 +2845,7 @@ class MideaACDevice(MideaDevice):
             DeviceAttributes.indoor_temperature,
             DeviceAttributes.outdoor_temperature,
             DeviceAttributes.indoor_humidity,
+            *BB_AIR_QUALITY_ATTRIBUTES,
             # humidify is read-only on plain ACs, but air-capable models toggle
             # the humidify record through the air dispatch below, so it is not
             # excluded here; _make_air_record_set is a no-op (returns None) when

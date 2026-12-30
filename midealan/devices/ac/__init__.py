@@ -742,7 +742,7 @@ class MideaACDevice(MideaDevice):
         self._ieco_number: int = 1
         self._default_temperature_step: float = 0.5
         self._temperature_step: float = 0.5
-        self._customize_temperature_step = False
+        self._customize_temperature_step: bool = False
         self._used_subprotocol: bool = self._model_capabilities.uses_bb_protocol
         self._bb_sn8_flag: bool = False
         self._bb_timer: bool = False
@@ -3108,9 +3108,12 @@ class MideaACDevice(MideaDevice):
                     self._customize_capabilities = normalized_caps
             except Exception:
                 _LOGGER.exception("[%s] Set customize error", self.device_id)
-        self._update_temperature_step_from_capabilities()
-        self.update_all({"temperature_step": self._temperature_step})
-        self.update_all(self._refresh_temperature_limits())
+        temperature_step_update = self._update_temperature_step_from_capabilities()
+        if customize:
+            self.update_all({"temperature_step": self._temperature_step})
+            self.update_all(self._refresh_temperature_limits())
+        elif temperature_step_update:
+            self.update_all(temperature_step_update)
         # Publish the merged capabilities map so downstream consumers (e.g., Home
         # Assistant) are notified whenever customize overrides change it.
         self.update_all({"capabilities": self.capabilities})

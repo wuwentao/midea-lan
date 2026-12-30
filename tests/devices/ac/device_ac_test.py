@@ -3481,6 +3481,37 @@ class TestMideaACDevice:
             self.device._used_subprotocol = True
             self.device.set_target_temperature(22.5, 1)
 
+    @pytest.mark.parametrize("setter", ["attribute", "temperature"])
+    def test_mode_change_clears_dry_state_for_follow_up_full_write(
+        self,
+        setter: str,
+    ) -> None:
+        """Both mode entry points must keep the next full frame in sync."""
+        self.device._attributes[DeviceAttributes.mode] = DRY_MODE
+        self.device._attributes[DeviceAttributes.dry] = True
+        self.device._attributes[DeviceAttributes.fan_speed] = 40
+
+        with patch.object(self.device, "build_send") as mock_build_send:
+            if setter == "attribute":
+                self.device.set_attribute(DeviceAttributes.mode.value, 4)
+            else:
+                self.device.set_target_temperature(22, 4)
+
+            first_message = mock_build_send.call_args[0][0]
+            assert first_message.mode == 4
+            assert first_message.dry is False
+            assert first_message.fan_speed == 102
+            assert self.device.attributes[DeviceAttributes.dry] is False
+            assert self.device.attributes[DeviceAttributes.fan_speed] == 102
+
+            # A second full-state write before the next device report must not
+            # restore the stale DRY flag or the pre-transition fan speed.
+            self.device.set_target_temperature(21, None)
+            follow_up = mock_build_send.call_args[0][0]
+            assert follow_up.dry is False
+            assert follow_up.fan_speed == 102
+            assert follow_up.mode == 4
+
     def test_process_message_ignores_stale_c0_temperatures_after_new_protocol(
         self,
     ) -> None:

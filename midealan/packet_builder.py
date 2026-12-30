@@ -7,6 +7,7 @@ from struct import Struct
 from .security import LocalSecurity
 
 _RELAY_HEADER = Struct("<2sBBHHI8s6s14x")
+_RELAY_DEVICE_ID_BYTES = 6
 _RELAY_TRAILER = 16
 _RELAY_COMMAND = 0x20
 _RELAY_SEQUENCE = count(1)
@@ -29,6 +30,7 @@ def build_relay_packet(device_id: int, frame: bytes) -> bytes:
         ),
     )
     size = _RELAY_HEADER.size + len(frame) + _RELAY_TRAILER
+    # The API uses the full appliance ID, but the datagram stores its low six bytes.
     header = _RELAY_HEADER.pack(
         b"ZZ",
         1,
@@ -37,7 +39,7 @@ def build_relay_packet(device_id: int, frame: bytes) -> bytes:
         _RELAY_COMMAND,
         next(_RELAY_SEQUENCE) & 0xFFFFFFFF,
         stamp,
-        device_id.to_bytes(6, "little"),
+        device_id.to_bytes(8, "little")[:_RELAY_DEVICE_ID_BYTES],
     )
     return header + frame + bytes(_RELAY_TRAILER)
 
@@ -53,7 +55,7 @@ def parse_relay_packet(device_id: int, packet: bytes) -> bytes:
         or version != 1
         or flags
         or size != len(packet)
-        or target != device_id.to_bytes(6, "little")
+        or target != device_id.to_bytes(8, "little")[:_RELAY_DEVICE_ID_BYTES]
     ):
         msg = "Invalid relay reply"
         raise ValueError(msg)

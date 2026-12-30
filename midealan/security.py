@@ -234,6 +234,13 @@ class MeijuCloudSecurity(CloudSecurity):
         return md_second.hexdigest()
 
 
+def _iam_digest(login_id: str, data: str, login_key: str) -> str:
+    """Compute the IAM login field shared by SmartHome and Toshiba Iolife."""
+    first = md5(data.encode(), usedforsecurity=False).hexdigest()
+    second = md5(first.encode(), usedforsecurity=False).hexdigest()
+    return sha256((login_id + second + login_key).encode()).hexdigest()
+
+
 class MSmartCloudSecurity(CloudSecurity):
     """MSmart Cloud Security."""
 
@@ -272,14 +279,7 @@ class MSmartCloudSecurity(CloudSecurity):
         produces identical bytes, keeping the resulting hash backward
         compatible.
         """
-        md = md5()
-        md.update(data.encode("utf-8"))
-        md_second = md5()
-        md_second.update(md.hexdigest().encode("utf-8"))
-        login_hash = login_id + md_second.hexdigest() + self._login_key
-        sha = sha256()
-        sha.update(login_hash.encode("utf-8"))
-        return sha.hexdigest()
+        return _iam_digest(login_id, data, self._login_key)
 
     def set_aes_keys(
         self,
@@ -378,6 +378,10 @@ class MideaAirSecurity(CloudSecurity):
 
 class ToshibaIOLifeSecurity(MideaAirSecurity):
     """Toshiba IOLife security."""
+
+    def encrypt_iam_password(self, login_id: str, data: str) -> str:
+        """Return the additional password field for IoLIFE relay login."""
+        return _iam_digest(login_id, data, self._login_key)
 
     def decrypt_appliance_sn(self, encrypted_sn: str, access_token: str) -> str:
         """Decrypt a Toshiba IOLife appliance serial number."""

@@ -4236,6 +4236,17 @@ async def test_direct_cloud_relay(name: str, *, with_iv: bool) -> None:
         assert await cloud.login()
         assert api.await_args is not None
         assert api.await_args.kwargs["endpoint"] == "/v1/user/login" + suffix
+        fields = api.await_args.kwargs["data"]
+        assert fields["src"] == ("17" if modern else "203")
+        assert fields["appId"] == cloud._app_id
+        if modern:
+            assert fields["encryptVersion"] == "1"
+            assert "iampwd" not in fields
+        else:
+            assert fields["language"] == "ja_JP"
+            first = md5(b"test", usedforsecurity=False).hexdigest().encode()
+            second = md5(first, usedforsecurity=False).hexdigest().encode()
+            assert fields["iampwd"] == sha256(b"test" + second + app).hexdigest()
     with patch.object(cloud, "_api_request", return_value=None) as api:
         assert await cloud.send_transparent(123, b"test") is None
         assert api.await_args is not None
@@ -4244,7 +4255,7 @@ async def test_direct_cloud_relay(name: str, *, with_iv: bool) -> None:
         data = call["data"]
         assert data["applianceId"] == "123"
         assert data["funId"] == "0008"
-        assert data["src"] == (cloud._app_id if modern else "203")
+        assert data["src"] == ("17" if modern else "203")
         packet = dec_string_to_bytes(
             cloud._security.aes_decrypt(data["order"], key, iv),
         )
@@ -4266,3 +4277,18 @@ async def test_direct_cloud_relay(name: str, *, with_iv: bool) -> None:
         cloud.set_access_token(wrap(b"short"))
         with pytest.raises(CloudAuthError):
             await cloud.send_transparent(123, b"test")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["", "/new"])
+async def test_direct_relay_timeout_is_not_replayed(suffix: str) -> None:
+    """A missing response does not imply the appliance missed the command."""
+    session = Mock()
+    session.request = AsyncMock(side_effect=TimeoutError)
+    cloud = get_midea_cloud("Midea Air", session, "test", "test")
+    assert isinstance(cloud, MideaAirCloud)
+    assert (
+        await cloud._api_request(TRANSPARENT_SEND_ALIAS + suffix, {"order": "test"})
+        is None
+    )
+    session.request.assert_awaited_once()

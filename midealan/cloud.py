@@ -1874,8 +1874,11 @@ class MideaAirCloud(MideaCloud):
             "clientType": "1",
             "appId": self._app_id,
         }
+        # Direct relay clients send the service source separately from appId.
         if self._iolife_relay:
             data.update({"src": "203", "language": "ja_JP"})
+        elif self._modern_relay:
+            data["src"] = "17"
         if self._session_id is not None:
             data.update({"sessionId": self._session_id})
         return data
@@ -1979,7 +1982,16 @@ class MideaAirCloud(MideaCloud):
                 },
             )
             if self._iolife_relay:
-                data.update({"pushType": "4", "pushToken": "false"})
+                data.update(
+                    {
+                        "pushType": "4",
+                        "pushToken": "false",
+                        "iampwd": self._security.encrypt_iam_password(
+                            self._login_id,
+                            self._password,
+                        ),
+                    },
+                )
             if self._modern_relay:
                 data.update(
                     {"encryptVersion": "1", "pushToken": "false", "pushType": "5"},

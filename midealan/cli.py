@@ -980,7 +980,10 @@ def main() -> NoReturn:
     discover_parser.add_argument(
         "--cloud-control",
         action="store_true",
-        help="Discover on LAN, then query status only through your app account.",
+        help=(
+            "Discover devices on the LAN, then query their status through the cloud "
+            "using your app account."
+        ),
     )
     discover_parser.set_defaults(func=cli.discover)
 

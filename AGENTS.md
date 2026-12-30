@@ -12,7 +12,7 @@ message encoding/decoding. Python ≥ 3.12 (CI tests 3.12–3.14).
 
 The dev environment uses [uv](https://docs.astral.sh/uv/). Bootstrap it with
 `./scripts/setup.sh` (Linux/macOS/WSL2) or `scripts\setup.ps1` (Windows), which creates a
-`.venv`, installs everything (runtime + dev + types) from `requirements-all.txt`, and
+`.venv`, installs the project and development dependency group from `pyproject.toml`, and
 installs the [prek](https://github.com/j178/prek) hooks. Prefix commands with `uv run` to
 use that environment.
 

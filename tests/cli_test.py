@@ -54,6 +54,14 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         )
         self.cli.namespace = self.namespace
 
+    async def asyncTearDown(self) -> None:
+        """Close sessions created by tests that call cloud helpers directly."""
+        session = getattr(self.cli, "session", None)
+        if session is not None and hasattr(session, "close"):
+            result = session.close()
+            if hasattr(result, "__await__"):
+                await result
+
     async def test_get_cloud(self) -> None:
         """Test get cloud."""
         mock_session_instance = AsyncMock()
@@ -236,6 +244,25 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
                 for line in logs.output
             )
             refresh_status_mock.reset_mock()
+
+            # Stop at the first successful status query, including method 0.
+            mock_device_selector.assert_called_once()
+            mock_device_selector.reset_mock()
+            mock_cloud_instance.get_cloud_keys.return_value = {
+                method: {"token": f"token{method}", "key": f"key{method}"}
+                for method in (1, 2, 0)
+            }
+            mock_device_instance.connect.side_effect = [False, False, True]
+            assert await self.cli.discover() == [mock_device_instance]
+            assert [
+                call.kwargs["token"] for call in mock_device_selector.call_args_list
+            ] == ["token1", "token2", "token0"]
+            refresh_status_mock.assert_awaited_once_with(True)
+            refresh_status_mock.reset_mock()
+            mock_device_instance.connect.side_effect = None
+            mock_cloud_instance.get_cloud_keys.return_value = {
+                0: {"token": "token", "key": "key"},
+            }
 
             # V3 device where refresh_status raises: each failure is caught and
             # the device is simply not added to the list.

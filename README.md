@@ -336,6 +336,8 @@ retain a contributor fork/branch. This avoids waiting
 for a library release. Maintainers periodically publish `midea-lan` and `midea_ac_lan`
 based on merged PRs: they generate the changelog, update the integration manifest to
 the released library version containing the merged changes, and publish the integration release.
+Each generated release starts with a dedicated `⚠ BREAKING CHANGES` section for every
+breaking PR; GitHub Release notes are extracted from that same changelog section.
 
 ### Adding a new device
 

@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [2026.12.0](https://github.com/wuwentao/midea-lan/compare/v2026.11.0...v2026.12.0) (2026-12-15)
 
+### ⚠ BREAKING CHANGES
+- **device:** MideaDevice.open(), close(), connect() and refresh_status() are now coroutines and must be awaited. MideaDevice no longer subclasses threading.Thread; callers open the device on a running event loop instead of starting a background thread. [#335](https://github.com/wuwentao/midea-lan/pull/335) by [@wuwentao](https://github.com/wuwentao) ([d52cf71](https://github.com/wuwentao/midea-lan/commit/d52cf7159d7b1a01835e3b94c08725a2690b1269))
+
 ### Features
 - **tls:** Add udp_version>=4 cert/ECDH LAN control [#267](https://github.com/wuwentao/midea-lan/pull/267) by [@wuwentao](https://github.com/wuwentao) ([c163894](https://github.com/wuwentao/midea-lan/commit/c163894b90ff1bd4118508ad2a732fbb2310d8b2))
 - **cli:** Download protocols by device identity [#341](https://github.com/wuwentao/midea-lan/pull/341) by [@wuwentao](https://github.com/wuwentao) ([c3f615b](https://github.com/wuwentao/midea-lan/commit/c3f615b898125ae240ac29332ff9a873744430ca))
@@ -58,9 +61,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **ac:** Honor Lua Fahrenheit setpoint tables by [@wuwentao](https://github.com/wuwentao) ([a32abdd](https://github.com/wuwentao/midea-lan/commit/a32abdd2aeec4c5bc9f5873fe05caf434c873e47))
 - **e2:** Refresh heating target after power on [#361](https://github.com/wuwentao/midea-lan/pull/361) by [@wuwentao](https://github.com/wuwentao) ([50b7e30](https://github.com/wuwentao/midea-lan/commit/50b7e30bfa964752eee5bf4d688771ed5a826ef4))
 - **cloud:** Guard session invalidation by generation [#378](https://github.com/wuwentao/midea-lan/pull/378) by [@wuwentao](https://github.com/wuwentao) ([3125554](https://github.com/wuwentao/midea-lan/commit/3125554bdd8b7912c629094574ab3e3b4cdf11c5))
-
-### Refactor
-- **device:** Migrate LAN transport from threads to asyncio [#335](https://github.com/wuwentao/midea-lan/pull/335) [**BREAKING**] by [@wuwentao](https://github.com/wuwentao) ([d52cf71](https://github.com/wuwentao/midea-lan/commit/d52cf7159d7b1a01835e3b94c08725a2690b1269))
 
 ### Documentation
 - Add contributors to release changelog [#324](https://github.com/wuwentao/midea-lan/pull/324) by [@wuwentao](https://github.com/wuwentao) ([866a470](https://github.com/wuwentao/midea-lan/commit/866a47076f8c577bc314f79679cb762527600e81))

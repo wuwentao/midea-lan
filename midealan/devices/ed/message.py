@@ -142,6 +142,7 @@ class NewSetTags(IntEnum):
     tea_bar_cooling = 0x0500
     # Water purifier controls from the official ED Lua encoder.
     wash = 0x0300  # setbytes(0x00, 0x03, 0x01/0x00, seconds...)
+    out_water = 0x0200  # setbytes(0x00, 0x02, on/off, water kind, quantity)
     antifreeze = 0x0503  # setbytes(0x03, 0x05, 0x01/0x00)
     heat = 0x0400  # setbytes(0x00, 0x04, 0x01/0x00)
     cur_quantify = 0x020D  # setbytes(0x0D, 0x02, value, 0x00, 0x00)
@@ -398,6 +399,7 @@ class MessageNewSet(MessageEDBase):
         # Water purifier controls from the official ED Lua encoder.
         self.wash: bool | None = None
         self.wash_seconds: int | None = None
+        self.water_output: bool | None = None
         self.antifreeze: bool | None = None
         self.heat: bool | None = None
         self.cur_quantify: int | None = None
@@ -582,6 +584,16 @@ class MessageNewSet(MessageEDBase):
                         if self.wash and self.wash_seconds is not None
                         else 0x00
                     ),
+                ),
+            )
+        if self.water_output is not None:
+            pack_count += 1
+            # The official Lua uses control.out_water at 0x00/0x02; all
+            # optional water-kind/quantity fields default to zero here.
+            payload.extend(
+                EDNewSetParamPack.pack(
+                    param=NewSetTags.out_water,
+                    value=0x01 if self.water_output else 0x00,
                 ),
             )
         if self.antifreeze is not None:

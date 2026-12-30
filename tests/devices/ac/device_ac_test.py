@@ -1536,6 +1536,15 @@ class TestMideaACDevice:
         assert self.device.temperature_step == 0.25
         assert "temperature_step" not in update
 
+    def test_clearing_temperature_step_customize_restores_b5_value(self) -> None:
+        """Removing an explicit override restores the device-reported increment."""
+        self.device._capabilities["temperature"] = {"decimals": False}
+        self.device.set_customize('{"temperature_step": 0.25}')
+        assert self.device.temperature_step == 0.25
+
+        self.device.set_customize("")
+        assert self.device.temperature_step == 1.0
+
     def test_b5_temperature_without_decimals_flag_keeps_default_step(self) -> None:
         """Do not infer precision from incomplete or malformed B5 data."""
         self.device.set_customize("")

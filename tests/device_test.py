@@ -5096,7 +5096,7 @@ class TestMideaDeviceLegacy:
         with (
             patch("asyncio.open_connection", return_value=(reader, writer)),
             patch(
-                "midealan.discover.get_device_info",
+                "midealan.discover._request_device_info",
                 return_value=bytearray.fromhex("5a5a011108002000"),
             ),
         ):
@@ -5120,7 +5120,7 @@ class TestMideaDeviceLegacy:
         with (
             patch("asyncio.open_connection", return_value=(reader, writer)),
             patch(
-                "midealan.discover.get_device_info",
+                "midealan.discover._request_device_info",
                 return_value=bytearray(_login_reply(11)),
             ),
         ):

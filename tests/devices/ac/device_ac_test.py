@@ -13,6 +13,7 @@ from midealan.crc8 import calculate
 from midealan.device import MideaDevice
 from midealan.devices.ac import (
     CAPABILITY_QUERY_RETRY_INTERVAL,
+    DRY_MODE,
     DeviceAttributes,
     MideaACDevice,
 )

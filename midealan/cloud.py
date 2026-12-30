@@ -32,6 +32,15 @@ from .security import (
 from .tls import CertBundle, build_csr, generate_ec_keypair
 
 SN8_MIN_SERIAL_LENGTH = 17
+# A failed request or malformed list cannot establish account membership.
+_ACCOUNT_LOOKUP_ERRORS = (
+    ClientError,
+    TimeoutError,
+    KeyError,
+    TypeError,
+    ValueError,
+    AttributeError,
+)
 # IoLIFE SstKeyManager.deviceIdToUdpKeyId uses an eight-byte little-endian ID.
 # Keep the existing six-byte candidates first when collecting setup credentials.
 PRIMARY_UDP_ID_METHODS = (1, 2)
@@ -1097,6 +1106,8 @@ class MeijuCloud(MideaCloud):
             data={},
         ):
             homes = {}
+            if not isinstance(response.get("homeList"), list):
+                return None
             for home in response["homeList"]:
                 homes.update({int(home["homegroupId"]): home["name"]})
             return homes
@@ -1159,9 +1170,19 @@ class MeijuCloud(MideaCloud):
             data=data,
         ):
             appliances = {}
-            for home in response.get("homeList") or []:
-                for room in home.get("roomList") or []:
-                    for appliance in room.get("applianceList"):
+            if not isinstance(response.get("homeList"), list):
+                return None
+            for home in response["homeList"]:
+                # Empty homes can omit roomList or return null.
+                rooms = home.get("roomList")
+                if rooms is None:
+                    continue
+                if not isinstance(rooms, list):
+                    return None
+                for room in rooms:
+                    if not isinstance(room.get("applianceList"), list):
+                        return None
+                    for appliance in room["applianceList"]:
                         model_number = _normalize_model_number(
                             appliance.get("modelNumber"),
                         )
@@ -1263,18 +1284,32 @@ class MeijuCloud(MideaCloud):
         self,
         device_id: int,
     ) -> dict[str, Any] | None:
-        """Get an account-owned Meiju device across all homes."""
-        homes = await self.list_home()
+        """Find a device in any Meiju home, even after a partial outage.
+
+        One match establishes membership. Only a complete scan can establish
+        absence, so defer reporting a failed home until all others are checked.
+        """
+        msg = "Unable to verify appliance ownership"
+        try:
+            homes = await self.list_home()
+        except _ACCOUNT_LOOKUP_ERRORS as exc:
+            raise CloudError(msg) from exc
         if homes is None:
-            msg = "Unable to verify appliance ownership"
             raise CloudError(msg)
+        incomplete = False
         for home_id in homes:
-            appliances = await self.list_appliances(home_id=str(home_id))
+            try:
+                appliances = await self.list_appliances(home_id=str(home_id))
+            except CloudAuthError:
+                raise
+            except (*_ACCOUNT_LOOKUP_ERRORS, CloudError):
+                appliances = None
             if appliances is None:
-                msg = "Unable to verify appliance ownership"
-                raise CloudError(msg)
-            if device_info := appliances.get(int(device_id)):
-                return device_info
+                incomplete = True
+            elif device_id in appliances:
+                return appliances[device_id]
+        if incomplete:
+            raise CloudError(msg)
         return None
 
     async def download_lua(
@@ -1532,11 +1567,14 @@ class SmartHomeCloud(MideaCloud):
         the device is absent. A failed request raises ``CloudError`` so callers
         do not misreport a transient cloud failure as missing account binding.
         """
-        appliances = await self.list_appliances(home_id=None)
+        msg = "Unable to verify appliance ownership"
+        try:
+            appliances = await self.list_appliances(home_id=None)
+        except _ACCOUNT_LOOKUP_ERRORS as exc:
+            raise CloudError(msg) from exc
         if appliances is None:
-            msg = "Unable to verify appliance ownership"
             raise CloudError(msg)
-        return appliances.get(int(device_id))
+        return appliances.get(device_id)
 
     async def list_appliances(
         self,
@@ -1549,6 +1587,8 @@ class SmartHomeCloud(MideaCloud):
             data=data,
         ):
             appliances = {}
+            if not isinstance(response.get("list"), list):
+                return None
             for appliance in response["list"]:
                 model_number = _normalize_model_number(appliance.get("modelNumber"))
                 device_info = {

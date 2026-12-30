@@ -1235,78 +1235,98 @@ class CloudTest(IsolatedAsyncioTestCase):
         device = await cloud.get_device_info(99)
         assert device is None
 
-    async def test_meijucloud_get_account_device_info(self) -> None:
-        """Distinguish Meiju membership absence from cloud lookup failure."""
-        cloud = get_midea_cloud(
-            "美的美居",
-            session=Mock(),
-            account="account",
-            password="password",
-        )
+    async def test_meiju_account_later_home(self) -> None:
+        """A later match is sufficient even if a previous home was unavailable."""
+        cloud = get_midea_cloud("美的美居", Mock(), "account", "password")
         assert isinstance(cloud, MeijuCloud)
-        with (
-            patch.object(
-                cloud,
-                "list_home",
-                new_callable=AsyncMock,
-                side_effect=[
-                    None,
-                    {1: "Home"},
-                    {1: "Home"},
-                    {1: "Home", 2: "Other"},
-                ],
-            ) as list_home,
-            patch.object(
-                cloud,
-                "list_appliances",
-                new_callable=AsyncMock,
-                side_effect=[None, {}, {}, {1: {"name": "Device"}}],
-            ) as list_appliances,
-        ):
-            with pytest.raises(CloudError, match="verify appliance ownership"):
-                await cloud.get_account_device_info(1)
-            with pytest.raises(CloudError, match="verify appliance ownership"):
-                await cloud.get_account_device_info(1)
-            assert await cloud.get_account_device_info(1) is None
-            assert await cloud.get_account_device_info(1) == {"name": "Device"}
-            list_home.assert_has_awaits(
-                [mock_call(), mock_call(), mock_call(), mock_call()],
-            )
-            list_appliances.assert_has_awaits(
-                [
-                    mock_call(home_id="1"),
-                    mock_call(home_id="1"),
+        device = {"name": "Device"}
+        first: object
+        for first in ({}, None, TimeoutError(), CloudError(), ValueError()):
+            with (
+                self.subTest(first=first),
+                patch.object(cloud, "list_home", return_value={1: "A", 2: "B", 3: "C"}),
+                patch.object(
+                    cloud,
+                    "list_appliances",
+                    side_effect=[first, {1: device}, {1: device}],
+                ) as appliances,
+            ):
+                assert await cloud.get_account_device_info(1) == device
+                assert appliances.await_args_list == [
                     mock_call(home_id="1"),
                     mock_call(home_id="2"),
-                ],
-            )
+                ]
 
-    async def test_get_account_device_info(self) -> None:
-        """Distinguish account membership absence from cloud lookup failure."""
-        cloud = get_midea_cloud(
-            "SmartHome",
-            session=Mock(),
-            account="account",
-            password="password",
-        )
+    async def test_meiju_account_incomplete(self) -> None:
+        """An incomplete scan cannot establish absence or mask auth errors."""
+        cloud = get_midea_cloud("美的美居", Mock(), "account", "password")
+        assert isinstance(cloud, MeijuCloud)
+        with patch.object(cloud, "list_home", return_value={1: "A", 2: "B"}):
+            with patch.object(cloud, "list_appliances", side_effect=[None, {}]) as scan:
+                with pytest.raises(CloudError, match="verify appliance ownership"):
+                    await cloud.get_account_device_info(1)
+                assert scan.await_count == 2
+            with patch.object(
+                cloud,
+                "list_appliances",
+                side_effect=CloudAuthError,
+            ) as scan:
+                with pytest.raises(CloudAuthError):
+                    await cloud.get_account_device_info(1)
+                scan.assert_awaited_once()
+
+    async def test_meiju_account_responses(self) -> None:
+        """Only successful empty lists or a complete miss establish absence."""
+        cloud = get_midea_cloud("美的美居", Mock(), "account", "password")
+        assert isinstance(cloud, MeijuCloud)
+        home = {"homeList": [{"homegroupId": "1", "name": "Home"}]}
+        replies: object
+        for replies in (
+            [None],
+            [{"homeList": None}],
+            [{"homeList": [{}]}],
+            [home, {"unexpected": True}],
+            [home, {"homeList": [{"roomList": "invalid"}]}],
+            [home, {"homeList": [{"roomList": [{}]}]}],
+        ):
+            with (
+                self.subTest(replies=replies),
+                patch.object(cloud, "_api_request", side_effect=replies),
+                pytest.raises(CloudError, match="verify appliance ownership"),
+            ):
+                await cloud.get_account_device_info(1)
+        with patch.object(
+            cloud,
+            "_api_request",
+            side_effect=[
+                {"homeList": []},
+                home,
+                {"homeList": []},
+            ],
+        ):
+            assert await cloud.get_account_device_info(1) is None
+            assert await cloud.get_account_device_info(1) is None
+
+    async def test_smarthome_account_device_info(self) -> None:
+        """SmartHome needs one account-wide list, without home enumeration."""
+        cloud = get_midea_cloud("SmartHome", Mock(), "account", "password")
         assert isinstance(cloud, SmartHomeCloud)
         with patch.object(
             cloud,
-            "list_appliances",
-            new_callable=AsyncMock,
-            side_effect=[None, {}, {1: {"name": "Device"}}],
-        ) as list_appliances:
-            with pytest.raises(CloudError, match="verify appliance ownership"):
-                await cloud.get_account_device_info(1)
+            "_api_request",
+            side_effect=[None, {"list": None}, {"list": [{}]}, {"list": []}],
+        ):
+            for _ in range(3):
+                with pytest.raises(CloudError, match="verify appliance ownership"):
+                    await cloud.get_account_device_info(1)
             assert await cloud.get_account_device_info(1) is None
+        with patch.object(
+            cloud,
+            "list_appliances",
+            return_value={1: {"name": "Device"}},
+        ) as scan:
             assert await cloud.get_account_device_info(1) == {"name": "Device"}
-            list_appliances.assert_has_awaits(
-                [
-                    mock_call(home_id=None),
-                    mock_call(home_id=None),
-                    mock_call(home_id=None),
-                ],
-            )
+            scan.assert_awaited_once_with(home_id=None)
 
     async def test_meijucloud_download_lua(self) -> None:
         """Test MeijuCloud download_lua."""

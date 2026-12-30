@@ -1,12 +1,13 @@
 """Test DB Device."""
 
+import asyncio
 import logging
 from unittest.mock import Mock, patch
 
 import pytest
 
 from midealan.const import DeviceType, ProtocolVersion
-from midealan.device import MideaDeviceInitKwargs
+from midealan.device import MideaDeviceInitKwargs, SendTracker
 from midealan.devices.db import DeviceAttributes, MideaDBDevice
 from midealan.devices.db.message import (
     AIR_PROGRAMS,
@@ -994,6 +995,7 @@ def test_td100_standby_snapshot_and_fallback() -> None:
     with patch.object(device, "build_send") as send:
         device.set_attribute("start", True)
         assert isinstance(send.call_args.args[0], MessageStart)
+        send.call_args.kwargs["on_sent"]()
         ack = bytearray(TD100_MIXED)
         ack[0] = 2
         ack[2] = 2
@@ -1036,6 +1038,8 @@ def test_v66_waits_for_confirmation_between_edits() -> None:
             device.set_attribute("start", True)
         device.set_attribute("start", False)
         assert send.call_count == 3
+        send.call_args_list[0].kwargs["on_sent"]()
+        send.call_args.kwargs["on_sent"]()
         device.process_message(frame(status))
         assert device.get_parameter_options("wash_time_control") == []
         assert "fast_wash" in device.get_parameter_options("program_control")
@@ -1089,7 +1093,8 @@ def test_v66_failed_dispatch_keeps_new_report() -> None:
     device = MideaDBDevice(customize="", **device_args("38130798", 12376))
     device.process_message(frame(TD100_MIXED))
 
-    def fail_after_report(_command: MessageParameters) -> None:
+    def fail_after_report(_command: MessageParameters, *, on_sent: SendTracker) -> None:
+        assert isinstance(on_sent, SendTracker)
         newer = bytearray(TD100_MIXED)
         newer[2] = 2
         device.process_message(frame(newer))
@@ -1142,6 +1147,7 @@ def test_v66_reconnect_discards_unsent_write() -> None:
     ):
         device.set_attribute("softener_control", "l2")
         sent = send.call_args_list[0].kwargs["on_sent"]
+        sent.writer = device._writer
     device.process_message(frame(TD100_MIXED))
     sent()
     assert device.get_attribute("parameter_controls_available") is True
@@ -1151,8 +1157,9 @@ def test_v66_unconfirmed_selection_can_be_retried_or_reset() -> None:
     """An ignored program request must not lock out selection or a power cycle."""
     device = MideaDBDevice(customize="", **device_args("38130798", 12376))
     device.process_message(frame(TD100_MIXED))
-    with patch.object(device, "build_send"):
+    with patch.object(device, "build_send") as send:
         device.set_attribute("program_control", "air_down")
+        send.call_args_list[0].kwargs["on_sent"]()
         status = bytearray(TD100_MIXED)
         status[4] = 21
         status[36] = 94
@@ -1160,6 +1167,7 @@ def test_v66_unconfirmed_selection_can_be_retried_or_reset() -> None:
         with pytest.raises(ValueError, match="before start"):
             device.set_attribute("start", True)
         device.set_attribute("program_control", "fast_wash")
+        send.call_args_list[2].kwargs["on_sent"]()
         status[1] = 0
         device.process_message(frame(status))
         device.process_message(frame(TD100_MIXED))
@@ -1175,9 +1183,11 @@ def test_v66_reconnect_program_selection(written: bool) -> None:
         with patch.object(device, "_writer", Mock()):
             device.set_attribute("program_control", "fast_wash")
             sent = send.call_args_list[0].kwargs["on_sent"]
+            sent.writer = device._writer
             if written:
                 sent()
             device.set_attribute("start", False)
+            send.call_args.kwargs["on_sent"].writer = device._writer
         with patch.object(device, "_writer", Mock()):
             device.process_message(frame(TD100_MIXED))
             if not written:
@@ -1211,3 +1221,111 @@ def test_v66_inline_pause_cannot_release_queued_edit() -> None:
         sent()
         device.process_message(frame(TD100_MIXED))
         device.set_attribute("start", True)
+
+
+@pytest.mark.parametrize(
+    "protocol",
+    [ProtocolVersion.V1, ProtocolVersion.V2, ProtocolVersion.V3, None],
+)
+def test_v66_reconnect_during_dispatch(protocol: ProtocolVersion | None) -> None:
+    """A reconnect during serialization must bind the replacement writer."""
+    args = device_args("38130798", 12376)
+    args["device_protocol"] = protocol or ProtocolVersion.V3
+    device = MideaDBDevice(customize="", **args)
+    device.process_message(frame(TD100_MIXED))
+    writer = Mock()
+    loop = Mock()
+    original = MessageParameters.serialize
+
+    def serialize(command: MessageParameters) -> bytearray:
+        device._writer = writer
+        return original(command)
+
+    with (
+        patch.object(device, "_writer", Mock()),
+        patch.object(device, "_tls_enabled", protocol is None),
+        patch.object(device, "_tls_codec", Mock()),
+        patch.object(device, "_security", Mock()),
+        patch.object(device, "_stream_loop", loop),
+        patch.object(MessageParameters, "serialize", serialize),
+    ):
+        device.set_attribute("program_control", "fast_wash")
+        callback, *args = loop.call_soon_threadsafe.call_args_list[0].args
+        device.process_message(frame(TD100_MIXED))
+        assert device.get_attribute("parameter_controls_available") is False
+        callback(*args)
+        writer.write.assert_called_once()
+        device.process_message(frame(TD100_MIXED))
+        with pytest.raises(ValueError, match="before start"):
+            device.set_attribute("start", True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("executor", [True, False])
+@pytest.mark.parametrize("outcome", ["sent", "failed", "cancelled"])
+async def test_v66_cloud_write_blocks_early_query(executor: bool, outcome: str) -> None:
+    """Only a report after cloud completion can authorize another edit."""
+    device = MideaDBDevice(customize="", **device_args("38130798", 12376))
+    device.process_message(frame(TD100_MIXED))
+    device.set_cloud_only()
+    device._loop = asyncio.get_running_loop()
+    device._is_run = True
+    queried = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+    original = SendTracker.cloud_finished
+
+    def finish(tracker: SendTracker, future: object) -> None:
+        original(tracker, future)
+        finished.set()
+
+    async def cloud(data: bytes) -> bytes | None:
+        if data[9] == MessageType.query:
+            device.process_message(frame(TD100_MIXED))
+            queried.set()
+            return None
+        await release.wait()
+        if outcome == "failed":
+            raise OSError
+        if outcome == "cancelled":
+            raise asyncio.CancelledError
+        return None
+
+    device.set_cloud_send_factory(cloud)
+    with patch.object(SendTracker, "cloud_finished", finish):
+        async with asyncio.timeout(5):
+            if executor:
+                await asyncio.to_thread(
+                    device.set_attribute,
+                    "program_control",
+                    "fast_wash",
+                )
+            else:
+                device.set_attribute("program_control", "fast_wash")
+            await queried.wait()
+            assert device.get_attribute("parameter_controls_available") is False
+            with pytest.raises(ValueError, match="standby"):
+                device.set_attribute("softener_control", "l2")
+            release.set()
+            await finished.wait()
+    assert device.get_attribute("parameter_controls_available") is False
+    device.process_message(frame(TD100_MIXED))
+    if outcome == "sent":
+        with pytest.raises(ValueError, match="before start"):
+            device.set_attribute("start", True)
+    else:
+        assert device.get_parameter_options("wash_time_control")
+
+
+def test_v66_scheduling_error_discards_pending_write() -> None:
+    """A failed scheduler cannot leave a permanent pending entry."""
+    device = MideaDBDevice(customize="", **device_args("38130798", 12376))
+    device.process_message(frame(TD100_MIXED))
+    with (
+        patch.object(device, "build_send", side_effect=RuntimeError),
+        pytest.raises(RuntimeError),
+    ):
+        device.set_attribute("program_control", "fast_wash")
+    assert device.get_attribute("parameter_controls_available") is False
+    device.process_message(frame(TD100_MIXED))
+    assert device.get_parameter_options("wash_time_control")

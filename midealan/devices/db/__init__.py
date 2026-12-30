@@ -6,7 +6,7 @@ from threading import RLock
 from typing import Any, ClassVar, Unpack
 
 from midealan.const import DeviceType
-from midealan.device import MideaDevice, MideaDeviceInitKwargs
+from midealan.device import MideaDevice, MideaDeviceInitKwargs, SendTracker
 from midealan.devices.toshiba import (
     TOSHIBA_WASHER_STATUS_RUNNING,
     decode_toshiba_washer_status,
@@ -330,7 +330,7 @@ class MideaDBDevice(MideaDevice):
         self._control_lock = RLock()
         self._control_epoch = 0
         self._expected_program: str | None = None
-        self._pending_writes: dict[int, object] = {}
+        self._pending_writes: dict[int, SendTracker] = {}
         is_v41 = any(
             self.subtype == subtype and model in (self.model, self.sn8)
             for model, subtype in V41_PROFILES
@@ -462,9 +462,9 @@ class MideaDBDevice(MideaDevice):
                 # The transport drops callbacks for replaced connections. A
                 # report on the current stream must follow all its writes.
                 self._pending_writes = {
-                    epoch: writer
-                    for epoch, writer in self._pending_writes.items()
-                    if writer is self._writer
+                    epoch: tracker
+                    for epoch, tracker in self._pending_writes.items()
+                    if tracker.writer is None or tracker.writer is self._writer
                 }
                 if self._pending_writes:
                     return new_status
@@ -565,31 +565,27 @@ class MideaDBDevice(MideaDevice):
         self._control_epoch += 1
         epoch = self._control_epoch
         self._attributes.update(controls.suspend_edits())
-        writer = self._writer
 
-        def sent() -> None:
+        def sent(success: bool) -> None:
             with self._control_lock:
                 # A pause on the stream loop can finish before an earlier
                 # queued edit. Only require a program that reached the wire.
                 if (
                     self._pending_writes.pop(epoch, None) is not None
+                    and success
                     and program is not None
                 ):
                     self._expected_program = program
 
+        tracker = SendTracker(sent)
+        self._pending_writes[epoch] = tracker
         try:
-            if writer is None:
-                self.build_send(command)
-                if program is not None:
-                    self._expected_program = program
-            else:
-                self._pending_writes[epoch] = writer
-                self.build_send(command, on_sent=sent)
-        except SocketException:
+            self.build_send(command, on_sent=tracker)
+        except Exception as exc:
             self._pending_writes.pop(epoch, None)
             # A synchronous missing-stream error precedes the write. A failed
             # follow-up query or a newer callback must never roll back a send.
-            if self._control_epoch == epoch:
+            if isinstance(exc, SocketException) and self._control_epoch == epoch:
                 controls.body = previous
                 controls.attributes[key] = available
                 self._attributes[key] = available

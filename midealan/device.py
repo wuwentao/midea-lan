@@ -138,6 +138,37 @@ type _V1TransportSnapshot = tuple[
 ]
 
 
+class SendTracker:
+    """Track a deferred stream write or cloud request through completion."""
+
+    def __init__(self, complete: Callable[[bool], None]) -> None:
+        """Start unbound until a deferred LAN send captures its writer."""
+        self.writer: asyncio.StreamWriter | None = None
+        self._complete: Callable[[bool], None] | None = complete
+
+    def __call__(self) -> None:
+        """Confirm transmission before processing a synchronous cloud reply."""
+        self._finish(True)
+
+    def cloud_finished(self, _future: object) -> None:
+        """Release failed or cancelled requests, including pre-start cancellation."""
+        self._finish(False)
+
+    def _finish(self, success: bool) -> None:
+        complete, self._complete = self._complete, None
+        if complete is not None:
+            complete(success)
+
+
+def _bind_writer(
+    callback: Callable[[], None] | None,
+    writer: asyncio.StreamWriter,
+) -> None:
+    """Bind the writer captured by the transport for this send."""
+    if isinstance(callback, SendTracker):
+        callback.writer = writer
+
+
 def _running_loop() -> asyncio.AbstractEventLoop | None:
     """Return the loop running in this thread, or None when off-loop.
 
@@ -1056,6 +1087,7 @@ class MideaDevice:
                 data.hex(),
             )
             raise SocketException
+        _bind_writer(on_sent, writer)
         if _running_loop() is not loop:
             # MSDatagram.encode advances per-session counters. Keep that state
             # change next to the write on the stream loop so heartbeat and
@@ -1120,6 +1152,7 @@ class MideaDevice:
             self._send_v1_snapshot(data, writer, loop, None, on_sent)
             return
         writer, loop = self._require_stream_connection(data)
+        _bind_writer(on_sent, writer)
         if _running_loop() is not loop:
             # Off the stream's owning loop (executor thread): asyncio transports
             # are not thread-safe, so hand the write to that loop. Capturing the
@@ -1174,6 +1207,7 @@ class MideaDevice:
         on_sent: Callable[[], None] | None,
     ) -> None:
         """Write one V1 frame only while its captured transport is current."""
+        _bind_writer(on_sent, writer)
         if _running_loop() is not loop:
             loop.call_soon_threadsafe(
                 self._run_scheduled_v1_send,
@@ -1247,6 +1281,7 @@ class MideaDevice:
         """Send message V3."""
         _ = query
         writer, loop = self._require_stream_connection(data)
+        _bind_writer(on_sent, writer)
         if _running_loop() is not loop:
             # encode_8370 advances the request counter, so defer both encoding
             # and writing to the stream loop as one ordered operation.
@@ -1357,6 +1392,7 @@ class MideaDevice:
             and self._cloud_send_factory is not None
             and self._reader is None
         ):
+            tracker = on_sent if isinstance(on_sent, SendTracker) else None
             # Pick the loop that will run the cloud coroutine *before* creating
             # it, so no un-awaited coroutine is left behind on any early exit.
             # The cloud branch is only reached with no socket, and connect()/
@@ -1391,10 +1427,17 @@ class MideaDevice:
                     # concurrent.futures.Future is intentionally discarded:
                     # calling .result() would block the executor thread on the
                     # cloud round-trip.
-                    asyncio.run_coroutine_threadsafe(
-                        self._run_cloud_send_and_dispatch(coro, None, generation),
+                    future = asyncio.run_coroutine_threadsafe(
+                        self._run_cloud_send_and_dispatch(
+                            coro,
+                            None,
+                            generation,
+                            tracker,
+                        ),
                         self._loop,
                     )
+                    if tracker is not None:
+                        future.add_done_callback(tracker.cloud_finished)
                     return
                 _LOGGER.debug(
                     "[%s] cloud send requested off the event loop with no "
@@ -1413,9 +1456,16 @@ class MideaDevice:
             # intervening close_socket() is recognized as stale and dropped.
             generation = self._cloud_send_generation
             coro = self._cloud_send_factory(bytes(data))
-            loop.create_task(
-                self._run_cloud_send_and_dispatch(coro, reply_future, generation),
+            task = loop.create_task(
+                self._run_cloud_send_and_dispatch(
+                    coro,
+                    reply_future,
+                    generation,
+                    tracker,
+                ),
             )
+            if tracker is not None:
+                task.add_done_callback(tracker.cloud_finished)
             return
         if self._tls_enabled:
             # The TLS transport CCM-wraps the bare appliance frame directly; it
@@ -1471,6 +1521,7 @@ class MideaDevice:
         coro: Coroutine[Any, Any, bytes | None],
         reply_future: asyncio.Future[bytes | None] | None,
         generation: int,
+        tracker: SendTracker | None = None,
     ) -> None:
         """Await the cloud-send coroutine, dispatch any reply, resolve the future.
 
@@ -1501,6 +1552,8 @@ class MideaDevice:
         reply: bytes | None = None
         try:
             reply = await coro
+            if tracker is not None:
+                tracker()
             # Skip dispatch when the waiter already gave up (future cancelled on
             # probe timeout) or the connection was reset since scheduling (stale
             # generation); a reply from an abandoned attempt must not update

@@ -316,6 +316,8 @@ PROPERTIES_TIMER_SWITCH_OFF = 0x00
 # Live self-clean state is carried by the same payload (byte 8 bit 2).
 NEW_PROTOCOL_SELF_CLEAN_BYTE = 8
 NEW_PROTOCOL_SELF_CLEAN_MASK = 0x04
+NEW_PROTOCOL_COOL_POWER_SAVING_BYTE = 33
+NEW_PROTOCOL_COOL_POWER_SAVING_MASK = 0x80
 # Lua reads screenDisplayNowValue at cursor + 15. The parsed 0x7e value starts
 # four bytes after the property cursor, so that field is value index 11.
 NEW_PROTOCOL_SCREEN_DISPLAY_BYTE = 11
@@ -499,6 +501,7 @@ class CapabilityTag(IntEnum):
     arom = 0x0069
     unknown_6d = 0x006D
     control_humidity = 0x007C
+    cool_power_saving = 0x0089
     has_cool_heat_amount = 0x0090
     has_icheck = 0x0091
     emergent_heat_wind = 0x0093
@@ -931,6 +934,7 @@ COMMON_TAGS: frozenset[int] = frozenset(
         CapabilityTag.fresh_air_2,  # 0x004B
         CapabilityTag.wind_around,  # 0x0059
         CapabilityTag.jet_cool,  # 0x0067
+        CapabilityTag.cool_power_saving,  # 0x0089
         CapabilityTag.out_silent,  # 0x00CD
         CapabilityTag.ieco,  # 0x00E3
         CapabilityTag.anion,  # 0x021E
@@ -1610,6 +1614,7 @@ class PropertiesSet(MessageACBase):
         self.degerming: bool | None = None
         self.light_sensitive: bool | None = None
         self.ieco: bool | None = None
+        self.cool_power_saving: bool | None = None
         self.ieco_number: int = 1
         # Countdown timers in minutes (0 = disarm).
         self.power_on_timer: int | None = None
@@ -1789,6 +1794,14 @@ class PropertiesSet(MessageACBase):
                         [0x00, self.ieco_number, 0x01 if self.ieco else 0x00],
                     )
                     + bytearray(IECO_SET_PADDING),
+                ),
+            )
+        if self.cool_power_saving is not None:
+            pack_count += 1
+            payload.extend(
+                NewProtocolMessageBody.pack(
+                    param=CapabilityTag.cool_power_saving,
+                    value=bytearray([int(self.cool_power_saving)]),
                 ),
             )
         if self.power_on_timer is not None:
@@ -1994,6 +2007,20 @@ def encode_properties_timer(minutes: int) -> bytearray:
 class PropertiesBody(NewProtocolMessageBody):
     """AC Bx message body. body[0] b0/b1, body[1] propertyNumber, cursor 2."""
 
+    def _parse_cool_power_saving(self, params: dict[int, bytearray]) -> None:
+        """Prefer direct B0/B1 state. B5 tag 0x0089 only advertises support."""
+        if CapabilityTag.cool_power_saving in params and self.body_type != ListTypes.B5:
+            self.cool_power_saving = params[CapabilityTag.cool_power_saving][0] > 0
+            return
+        # Model 22251649 also sends Lua cool_power_saving (cursor + 37)
+        # in 0x7e on default B1 polls and B5 notifications.
+        data = params.get(NEW_PROTOCOL_TEMPERATURE_TAG)
+        if data is not None and len(data) > NEW_PROTOCOL_COOL_POWER_SAVING_BYTE:
+            self.cool_power_saving = bool(
+                data[NEW_PROTOCOL_COOL_POWER_SAVING_BYTE]
+                & NEW_PROTOCOL_COOL_POWER_SAVING_MASK,
+            )
+
     def _parse_queried_states(self, params: dict[int, bytearray]) -> None:
         """Parse live states from queried property tags (B0/B1 bodies only).
 
@@ -2092,6 +2119,7 @@ class PropertiesBody(NewProtocolMessageBody):
             self.out_silent = params[CapabilityTag.out_silent][0] > 0
         if CapabilityTag.sound in params:
             self.sound = params[CapabilityTag.sound][0] > 0
+        self._parse_cool_power_saving(params)
         if CapabilityTag.error_code in params:
             self.error_code = params[CapabilityTag.error_code][0]
         if CapabilityTag.self_clean in params and self.body_type != ListTypes.B5:

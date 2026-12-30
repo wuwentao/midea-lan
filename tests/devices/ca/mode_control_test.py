@@ -387,6 +387,66 @@ def test_close_socket_clears_waiters_without_loop() -> None:
     assert not device._ca_x00_queries
 
 
+def test_scheduled_send_failure_runs_ca_close_cleanup() -> None:
+    """Conditional transport teardown still cancels CA reply waiters."""
+    device = _device()
+    loop = asyncio.new_event_loop()
+    future = loop.create_future()
+    writer = Mock()
+    writer.write.side_effect = RuntimeError("transport closed")
+    device._writer = writer
+    device._ca_x00_queries.append(future)
+    try:
+        device._run_scheduled_send(writer, lambda: b"frame")
+    finally:
+        loop.close()
+    assert future.cancelled()
+    assert not device._ca_x00_queries
+    writer.close.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_conditional_close_clears_waiters_when_update_raises() -> None:
+    """An availability callback failure cannot strand a detached CA waiter."""
+    device = _device()
+    writer = Mock()
+    device._writer = writer
+    device._stream_loop = asyncio.get_running_loop()
+    device._is_run = True
+    device._available = True
+    future = device._stream_loop.create_future()
+    device._ca_x00_queries.append(future)
+    device.register_update(Mock(side_effect=RuntimeError("update failed")))
+
+    with pytest.raises(RuntimeError, match="update failed"):
+        device._close_socket(expected_writer=writer)
+
+    writer.close.assert_called_once_with()
+    assert future.cancelled()
+    assert not device._ca_x00_queries
+    assert device._writer is None
+
+
+def test_conditional_close_ignores_stale_writer_and_waiters() -> None:
+    """A stale failure cannot close a replacement or cancel its waiter."""
+    device = _device()
+    loop = asyncio.new_event_loop()
+    future = loop.create_future()
+    stale_writer = Mock()
+    replacement = Mock()
+    device._writer = replacement
+    device._ca_x00_queries.append(future)
+    try:
+        assert device._close_socket(expected_writer=stale_writer) is False
+        assert not future.cancelled()
+    finally:
+        future.cancel()
+        loop.close()
+    assert device._writer is replacement
+    stale_writer.close.assert_not_called()
+    replacement.close.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_close_socket_clears_waiters_on_current_loop() -> None:
     """A close on the owning loop cancels waiters synchronously."""

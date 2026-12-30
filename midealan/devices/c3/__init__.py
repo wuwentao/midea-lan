@@ -598,6 +598,11 @@ class MideaC3Device(MideaDevice):
     def reset_init_query(self) -> None:
         """Reconfirm model-specific sensor capabilities after reconnecting."""
         super().reset_init_query()
+        # A previous connection's 2F10 must not mask a new 20B0 report.
+        if self._ibh1_reports:
+            self._ibh1_reports.clear()
+            self._attributes[DeviceAttributes.ibh1_on] = None
+            self.update_all({DeviceAttributes.ibh1_on: None})
         self._reset_sv3_estimate()
         self._reset_ibh_runtime()
         self._room_sensor_enabled = None

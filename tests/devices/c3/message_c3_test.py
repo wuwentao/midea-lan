@@ -2959,6 +2959,15 @@ def test_sv3_estimate_invalidates_on_loss_of_trust(reason: str) -> None:
         )
 
 
+def test_sv3_reset_without_observations_is_silent() -> None:
+    """Skip redundant callbacks while the estimate is already unknown."""
+    d = device()
+    d.set_customize('{"sv3_travel_seconds": 40}')
+    with patch.object(d, "update_all") as update:
+        d.reset_init_query()
+        update.assert_not_called()
+
+
 def test_sv3_estimate_ignores_set_and_missing_frames() -> None:
     """A settings acknowledgement cannot supply an observation."""
     d = device()
@@ -2980,6 +2989,30 @@ def ibh_frame(first: int, second: int, command: str = "2f10") -> bytes:
     else:
         body[90:92] = bytes((second, first))
     return frame(bytes(body), MessageType.notify1)
+
+
+def test_ibh1_reconnect_accepts_new_fallback() -> None:
+    """Pre-disconnect 2F10 must not override a new 20B0 observation."""
+    d = device()
+    with patch("midealan.devices.c3.monotonic", return_value=10) as clock:
+        assert d.process_message(ibh_frame(1, 0))["ibh1_on"] is True
+        d.reset_init_query()
+        assert d.attributes[A.ibh1_on] is None
+        clock.return_value = 12
+        assert d.process_message(ibh_frame(0, 0, "20b0"))["ibh1_on"] is False
+
+
+def test_ibh_partial_report_only_updates_present_stage() -> None:
+    """A 2F10 report ending at IBH1 cannot advance IBH2 accounting."""
+    d = device()
+    d.set_customize('{"ibh_runtime_enabled":true}')
+    with patch("midealan.devices.c3.monotonic", return_value=0) as clock:
+        d.process_message(ibh_frame(1, 1))
+        clock.return_value = 10
+        body = ibh_frame(1, 1)[10:-2]
+        d.process_message(frame(body, MessageType.notify1))
+        assert d.attributes[A.ibh1_observed_runtime] == 10
+        assert d.attributes[A.ibh2_observed_runtime] == 0
 
 
 def test_ibh_accounting_uses_only_raw_2f10() -> None:
@@ -3040,6 +3073,8 @@ def test_ibh_accounting_keeps_session_on_reconnect() -> None:
         "{}",
         '{"ibh_runtime_enabled":false,"ibh1_power_kw":3}',
         '{"ibh_runtime_enabled":true,"ibh1_power_kw":true}',
+        '{"ibh_runtime_enabled":true,"ibh1_power_kw":0}',
+        '{"ibh_runtime_enabled":true,"ibh_max_gap_seconds":true}',
         '{"ibh_runtime_enabled":true,"ibh_max_gap_seconds":0}',
     ],
 )

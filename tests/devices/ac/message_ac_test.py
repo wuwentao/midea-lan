@@ -2002,7 +2002,14 @@ class TestMessageACResponse:
     @pytest.mark.parametrize(("size", "flag_index"), [(6, 2), (7, 6)])
     @pytest.mark.parametrize(
         ("flag", "expected"),
-        [(0x00, False), (0x01, True), (0x02, False), (0x04, True), (0x05, True), (0x08, False)],
+        [
+            (0x00, False),
+            (0x01, True),
+            (0x02, False),
+            (0x04, True),
+            (0x05, True),
+            (0x08, False),
+        ],
     )
     def test_message_query_b5_temperature_decimals_flag_mask(
         self,
@@ -2019,7 +2026,9 @@ class TestMessageACResponse:
         body += bytearray(1)
 
         response = MessageACResponse(self.header + body)
-        assert response.capabilities["temperature"]["decimals"] is expected
+        temperature = response.capabilities["temperature"]
+        assert isinstance(temperature, dict)
+        assert temperature["decimals"] is expected
 
     def test_message_query_b5_temperature_too_short(self) -> None:
         """Test temperature capability is skipped when data is too short."""

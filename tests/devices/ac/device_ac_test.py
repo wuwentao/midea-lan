@@ -1502,6 +1502,14 @@ class TestMideaACDevice:
         assert self.device.attributes[DeviceAttributes.min_temperature] == 17
         assert self.device.attributes[DeviceAttributes.max_temperature] == 28
 
+    def test_capabilities_reported_tracks_b5_response(self) -> None:
+        """Expose when the device has returned its B5 capability information."""
+        assert not self.device.capabilities_reported
+        self.device._update_capabilities(
+            SimpleNamespace(capabilities={"sound": True}),
+        )
+        assert self.device.capabilities_reported
+
     def test_b5_temperature_decimals_updates_temperature_step(self) -> None:
         """Use the B5 decimals flag for half-degree versus whole-degree steps."""
         self.device.set_customize("")

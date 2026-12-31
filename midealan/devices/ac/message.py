@@ -2128,6 +2128,31 @@ def _air_reading(data: bytearray, offset: int) -> int | None:
     return None if value == MAX_DOUBLE_BYTE_VALUE else value
 
 
+B1_HEADER_SIZE = 2  # Body type and record count.
+B1_RECORD_HEADER_SIZE = 4  # Tag (LE16), status, value length.
+B1_TRAILER_SIZE = 3  # Message ID, inner CRC and frame checksum.
+
+
+def is_empty_b1_reply(frame: bytes) -> bool:
+    """Recognize complete AC query replies containing only zero-length records."""
+    start = MessageResponse.HEADER_LENGTH
+    body = frame[start:-B1_TRAILER_SIZE]
+    if (
+        len(body) < B1_HEADER_SIZE
+        or frame[start - 1] != MessageType.query
+        or body[0] != ListTypes.B1
+    ):
+        return False
+    # Q13 Lua advances by four bytes for an empty record (cursor + 3 == 0).
+    # A truncated reply can also yield an empty parameter dict.
+    records = body[B1_HEADER_SIZE:]
+    return (
+        body[1] > 0
+        and len(records) == body[1] * B1_RECORD_HEADER_SIZE
+        and not any(records[B1_RECORD_HEADER_SIZE - 1 :: B1_RECORD_HEADER_SIZE])
+    )
+
+
 class PropertiesBody(NewProtocolMessageBody):
     """AC Bx message body. body[0] b0/b1, body[1] propertyNumber, cursor 2."""
 

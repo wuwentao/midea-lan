@@ -506,6 +506,8 @@ B5_TEMPERATURE_HEAT_MAX_INDEX = 5
 B5_TEMPERATURE_DECIMALS_INDEX_LONG = 6
 B5_TEMPERATURE_DECIMALS_INDEX_SHORT = 2
 B5_TEMPERATURE_DECIMALS_SIZE_THRESHOLD = 6
+# OEM AC capability parser treats bits 0 and 2 as decimal-setpoint support.
+B5_TEMPERATURE_DECIMALS_MASK = 0x05
 
 # A B5 capability body ends with a trailing [flag, message_id, crc] block. The
 # device sets the flag byte non-zero to signal that a second (additional)
@@ -2604,7 +2606,7 @@ class CapabilityBody(NewProtocolMessageBody):
                         "max": temp_data[B5_TEMPERATURE_HEAT_MAX_INDEX]
                         / B5_TEMPERATURE_HALF_DEGREE,
                     },
-                    "decimals": temp_data[decimals_index] != 0,
+                    "decimals": bool(temp_data[decimals_index] & B5_TEMPERATURE_DECIMALS_MASK),
                 }
 
         # Manual parsing for tags with complex/special logic

@@ -28,6 +28,11 @@ use that environment.
 strict mode (`mypy.ini`). Fix all reported issues before committing — CI runs the full
 prek suite across the OS/Python matrix and blocks merge on failure.
 
+Keep `uv.lock` on official PyPI. Before committing a lockfile change, verify that
+registry entries use `https://pypi.org/simple` and artifact URLs start with
+`https://files.pythonhosted.org/`. Keep local network settings out of tracked
+files and GitHub Actions.
+
 ## Architecture
 
 The protocol is split into three layers; understanding a feature usually means reading

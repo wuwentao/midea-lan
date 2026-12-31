@@ -1302,6 +1302,62 @@ class TestMideaC3Device:
             assert new_status[name] == value, name
             assert self.device.attributes[DeviceAttributes[name]] == value, name
 
+    def test_quintuple_ibh1_source_priority(self) -> None:
+        """Use fresh valid 2F10, then 20B0, and expire both sources."""
+        device = MideaC3Device(
+            name="Test Device",
+            device_id=1,
+            ip_address="192.168.1.1",
+            port=12345,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V1,
+            model="17100007",
+            subtype=1,
+            customize="",
+        )
+        header = bytes.fromhex("aa00c300000000000004")
+        body20 = bytearray(92)
+        body20[1:3] = bytes.fromhex("20b0")
+        body2f = bytearray(155)
+        body2f[1:3] = bytes.fromhex("2f10")
+        with patch("midealan.devices.c3.monotonic", return_value=100.0) as clock:
+            body20[90:92] = bytes([1, 1])
+            status = device.process_message(header + body20 + bytes(1))
+            assert status["ibh1_on"] is True
+            assert status["ibh2_on"] is True
+
+            clock.return_value = 110.0
+            status = device.process_message(header + body2f + bytes(1))
+            assert status["ibh1_on"] is False
+            assert status["ibh2_on"] is False
+
+            clock.return_value = 120.0
+            status = device.process_message(header + body20 + bytes(1))
+            assert status["ibh1_on"] is False
+            assert status["ibh2_on"] is True
+
+            clock.return_value = 130.0
+            body2f[153] = 0xFF
+            status = device.process_message(header + body2f + bytes(1))
+            assert status["ibh1_on"] is True
+            assert status["ibh2_on"] is False
+
+            clock.return_value = 140.0
+            body2f[153] = 0
+            device.process_message(header + body2f + bytes(1))
+
+            clock.return_value = 441.0
+            status = device.process_message(header + body20 + bytes(1))
+            assert status["ibh1_on"] is True
+            assert device.attributes[DeviceAttributes.ibh1_on] is True
+
+            clock.return_value = 742.0
+            status = device.process_message(header + body20[:90] + bytes(1))
+            assert status["ibh1_on"] is None
+            assert device.attributes[DeviceAttributes.ibh1_on] is None
+            assert "ibh2_on" not in status
+
     def test_process_message_legacy_query_preserves_notify_pump_pwm(self) -> None:
         """Test unpopulated X10 PWM cannot overwrite an X05 push reading."""
         self.device._model = "171H120F"

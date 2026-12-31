@@ -5,7 +5,7 @@ from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -626,6 +626,22 @@ class TestMessageC3Response:
             ("20b0", 35, "1234", "odu_voltage", 0x1234),
             ("20b0", 37, "1234", "exv_current", 0x1234),
             ("20b0", 39, "0c", "odu_model", 12),
+            ("20b0", 59, "00", "defrost_state", False),
+            ("20b0", 59, "01", "defrost_state", True),
+            ("20b0", 59, "02", "defrost_state", None),
+            ("20b0", 59, "ff", "defrost_state", None),
+            ("20b0", 82, "00", "sv3_open", False),
+            ("20b0", 82, "01", "sv3_open", True),
+            ("20b0", 82, "02", "sv3_open", None),
+            ("20b0", 82, "ff", "sv3_open", None),
+            ("20b0", 90, "00", "ibh2_on", False),
+            ("20b0", 90, "01", "ibh2_on", True),
+            ("20b0", 90, "02", "ibh2_on", None),
+            ("20b0", 90, "ff", "ibh2_on", None),
+            ("20b0", 91, "00", "ibh1_on", False),
+            ("20b0", 91, "01", "ibh1_on", True),
+            ("20b0", 91, "02", "ibh1_on", None),
+            ("20b0", 91, "ff", "ibh1_on", None),
             ("20b0", 92, "0123", "temp_t1", 29.1),
             ("20b0", 94, "0123", "temp_tw2", 29.1),
             ("20b0", 96, "0123", "temp_t2", 29.1),
@@ -669,11 +685,31 @@ class TestMessageC3Response:
             ("2f10", 143, "0258", "dc_current", 6.0),
             ("2f10", 145, "01", "sv1_open", True),
             ("2f10", 146, "01", "sv2_open", True),
+            ("2f10", 147, "00", "sv3_open", False),
+            ("2f10", 147, "01", "sv3_open", True),
+            ("2f10", 147, "02", "sv3_open", None),
+            ("2f10", 147, "ff", "sv3_open", None),
+            ("2f10", 153, "00", "ibh1_on", False),
+            ("2f10", 153, "01", "ibh1_on", True),
+            ("2f10", 153, "02", "ibh1_on", None),
+            ("2f10", 153, "ff", "ibh1_on", None),
+            ("2f10", 154, "00", "ibh2_on", False),
+            ("2f10", 154, "01", "ibh2_on", True),
+            ("2f10", 154, "02", "ibh2_on", None),
+            ("2f10", 154, "ff", "ibh2_on", None),
             ("2f10", 148, "01", "pump_i_running", True),
             ("2f10", 149, "01", "pump_o_running", True),
             ("2f10", 150, "01", "pump_d_running", True),
             ("2f10", 157, "456789ab", "fan_total_run_time", 0x456789AB),
             ("2f10", 161, "56789abc", "pump_i_total_run_time", 0x56789ABC),
+            ("2f10", 165, "00000000", "ibh1_total_run_time", 0),
+            ("2f10", 165, "12345678", "ibh1_total_run_time", 0x12345678),
+            ("2f10", 165, "fffffffe", "ibh1_total_run_time", 0xFFFFFFFE),
+            ("2f10", 165, "ffffffff", "ibh1_total_run_time", None),
+            ("2f10", 169, "00000000", "ibh2_total_run_time", 0),
+            ("2f10", 169, "12345678", "ibh2_total_run_time", 0x12345678),
+            ("2f10", 169, "fffffffe", "ibh2_total_run_time", 0xFFFFFFFE),
+            ("2f10", 169, "ffffffff", "ibh2_total_run_time", None),
         ],
     )
     @pytest.mark.parametrize("complete", [False, True], ids=["short", "complete"])
@@ -706,6 +742,70 @@ class TestMessageC3Response:
             assert getattr(response, attribute) == expected
         else:
             assert not hasattr(response, attribute)
+
+    @pytest.mark.parametrize(("command", "offset"), [("20b0", 82), ("2f10", 147)])
+    @pytest.mark.parametrize(
+        ("model", "format_code", "message_type"),
+        [
+            ("17100007", 1, MessageType.notify1),
+            ("17100007", 2, MessageType.notify1),
+            ("17100003", 0, MessageType.notify1),
+            ("17100007", 0, MessageType.set),
+        ],
+    )
+    def test_message_x00_sv3_ignores_unverified_layouts(
+        self,
+        command: str,
+        offset: int,
+        model: str,
+        format_code: int,
+        message_type: MessageType,
+    ) -> None:
+        """Only sequential status telemetry for the verified model carries SV3."""
+        self.header[-1] = message_type
+        body = bytearray(offset + 1)
+        body[1:3] = bytes.fromhex(command)
+        body[7] = format_code
+        body[offset] = 1
+        response = MessageC3Response(
+            bytes(self.header + body + bytes([0x00])),
+            model=model,
+        )
+        assert not hasattr(response, "sv3_open")
+
+    @pytest.mark.parametrize(
+        ("command", "offset"),
+        [("20b0", 91), ("2f10", 154)],
+    )
+    @pytest.mark.parametrize(
+        ("model", "format_code", "message_type"),
+        [
+            ("17100007", 1, MessageType.notify1),
+            ("17100007", 2, MessageType.notify1),
+            ("17100003", 0, MessageType.notify1),
+            ("17100007", 0, MessageType.set),
+        ],
+    )
+    def test_message_x00_ibh_ignores_unverified_layouts(
+        self,
+        command: str,
+        offset: int,
+        model: str,
+        format_code: int,
+        message_type: MessageType,
+    ) -> None:
+        """Only verified sequential status frames may report IBH outputs."""
+        self.header[-1] = message_type
+        body = bytearray(offset + 1)
+        body[1:3] = bytes.fromhex(command)
+        body[7] = format_code
+        body[offset - 1 : offset + 1] = bytes([1, 1])
+        response = MessageC3Response(
+            bytes(self.header + body + bytes([0x00])),
+            model=model,
+        )
+        assert not hasattr(response, "ibh1_on")
+        assert not hasattr(response, "ibh2_on")
 
     @pytest.mark.parametrize(
         ("command", "offset"),
@@ -2767,6 +2867,288 @@ def frame(body: bytes, kind: MessageType = MessageType.set) -> bytes:
     return header + body + bytes((-sum((header + body)[1:]) & 0xFF,))
 
 
+def sv3_frame(
+    raw: int,
+    command: str = "20b0",
+    kind: MessageType = MessageType.notify1,
+) -> bytes:
+    """Construct an offline SV3 observation without other output fields."""
+    offset = 82 if command == "20b0" else 147
+    body = bytearray(offset + 1)
+    body[1:3] = bytes.fromhex(command)
+    body[offset] = raw
+    return frame(bytes(body), kind)
+
+
+def test_sv3_estimate_uses_valid_observations() -> None:
+    """Track model-specific native observations without any control commands."""
+    d = device()
+    d.set_customize('{"sv3_travel_seconds": 80}')
+    with patch("midealan.devices.c3.monotonic") as clock:
+        for now in (0, 20, 40, 60, 80):
+            clock.return_value = now
+            d.process_message(sv3_frame(0))
+        assert d.attributes[A.sv3_position_calibrated] is True
+        assert d.attributes[A.sv3_estimated_angle] == 90
+        assert d.attributes[A.sv3_estimated_percent] == 0
+        clock.return_value = 81
+        d.process_message(sv3_frame(1, "2f10"))
+        clock.return_value = 101
+        status = d.process_message(sv3_frame(1))
+        assert status[A.sv3_estimated_angle] == 67.5
+        assert status[A.sv3_estimated_percent] == 25
+        assert status[A.sv3_current_command_duration] == 20
+        assert d.attributes[A.sv3_last_closing_duration] == 81
+        clock.return_value = 111
+        d.process_message(sv3_frame(0))
+        assert d.attributes[A.sv3_last_opening_duration] == 30
+        clock.return_value = 112
+        d.process_message(sv3_frame(255))
+        assert d.attributes[A.sv3_position_calibrated] is False
+        assert d.attributes[A.sv3_estimated_percent] is None
+
+
+@pytest.mark.parametrize(
+    "customize",
+    [
+        "",
+        "{}",
+        '{"sv3_travel_seconds": true}',
+        '{"sv3_travel_seconds": 0}',
+        '{"sv3_travel_seconds": -1}',
+        '{"sv3_travel_seconds": "80"}',
+        '{"sv3_travel_seconds": 80, "sv3_max_gap_seconds": 0}',
+    ],
+)
+def test_sv3_estimate_requires_valid_opt_in(customize: str) -> None:
+    """Missing or invalid timing does not turn on the estimator."""
+    d = device()
+    d.set_customize(customize)
+    with patch("midealan.devices.c3.monotonic") as clock:
+        for now in (0, 20, 40, 60, 80):
+            clock.return_value = now
+            status = d.process_message(sv3_frame(0))
+            assert A.sv3_estimated_angle not in status
+        assert d.attributes[A.sv3_position_calibrated] is None
+        assert d.attributes[A.sv3_estimated_percent] is None
+
+
+@pytest.mark.parametrize("reason", ["gap", "reset", "customize", "disable"])
+def test_sv3_estimate_invalidates_on_loss_of_trust(reason: str) -> None:
+    """Do not carry a calibrated position across gaps or reconfiguration."""
+    d = device()
+    d.set_customize('{"sv3_travel_seconds": 40, "sv3_max_gap_seconds": 25}')
+    with patch("midealan.devices.c3.monotonic") as clock:
+        for now in (0, 20, 40):
+            clock.return_value = now
+            d.process_message(sv3_frame(1))
+        assert d.attributes[A.sv3_position_calibrated] is True
+        clock.return_value = 66
+        if reason == "gap":
+            d.process_message(frame(bytes.fromhex("00ffff"), MessageType.query))
+        elif reason == "reset":
+            d.reset_init_query()
+        elif reason == "customize":
+            d.set_customize('{"sv3_travel_seconds": 80}')
+        else:
+            d.set_customize("{}")
+        assert d.attributes[A.sv3_estimated_angle] is None
+        assert d.attributes[A.sv3_estimated_percent] is None
+        assert d.attributes[A.sv3_position_calibrated] is (
+            None if reason == "disable" else False
+        )
+
+
+def test_sv3_reset_without_observations_is_silent() -> None:
+    """Skip redundant callbacks while the estimate is already unknown."""
+    d = device()
+    d.set_customize('{"sv3_travel_seconds": 40}')
+    with patch.object(d, "update_all") as update:
+        d.reset_init_query()
+        update.assert_not_called()
+
+
+def test_sv3_estimate_ignores_set_and_missing_frames() -> None:
+    """A settings acknowledgement cannot supply an observation."""
+    d = device()
+    d.set_customize('{"sv3_travel_seconds": 40}')
+    with patch("midealan.devices.c3.monotonic") as clock:
+        for now in (0, 20, 40):
+            clock.return_value = now
+            d.process_message(sv3_frame(0, kind=MessageType.set))
+        assert d.attributes[A.sv3_position_calibrated] is False
+        assert d.attributes[A.sv3_current_command_duration] is None
+
+
+def ibh_frame(first: int, second: int, command: str = "2f10") -> bytes:
+    """Create distinct synthetic heater output observations."""
+    body = bytearray(155 if command == "2f10" else 92)
+    body[1:3] = bytes.fromhex(command)
+    if command == "2f10":
+        body[153:155] = bytes((first, second))
+    else:
+        body[90:92] = bytes((second, first))
+    return frame(bytes(body), MessageType.notify1)
+
+
+def test_ibh1_reconnect_accepts_new_fallback() -> None:
+    """Pre-disconnect 2F10 must not override a new 20B0 observation."""
+    d = device()
+    with patch("midealan.devices.c3.monotonic", return_value=10) as clock:
+        assert d.process_message(ibh_frame(1, 0))["ibh1_on"] is True
+        d.reset_init_query()
+        assert d.attributes[A.ibh1_on] is None
+        clock.return_value = 12
+        assert d.process_message(ibh_frame(0, 0, "20b0"))["ibh1_on"] is False
+
+
+@pytest.mark.parametrize("fail_notification", [False, True])
+def test_c3_diagnostic_reset_cannot_interrupt_close(
+    fail_notification: bool,
+) -> None:
+    """Complete resets and close the writer even when a subscriber fails."""
+    d = device()
+    d.set_customize(
+        '{"sv3_travel_seconds":20,"ibh_runtime_enabled":true,"ibh1_power_kw":3}',
+    )
+    with patch("midealan.devices.c3.monotonic") as clock:
+        for now in (0, 20):
+            clock.return_value = now
+            d.process_message(ibh_frame(1, 1))
+        assert d.attributes[A.sv3_position_calibrated] is True
+        assert d.attributes[A.ibh1_observed_runtime] == 20
+        assert d.attributes[A.ibh2_observed_runtime] == 20
+
+        snapshots: list[dict[str, Any]] = []
+
+        def subscriber(status: dict[str, Any]) -> None:
+            """Record callback-time state before optionally raising."""
+            snapshots.append(
+                {
+                    "status": dict(status),
+                    "ibh1_reports": dict(d._ibh1_reports),
+                    "feature_query_index": d._feature_query_index,
+                    "attributes": dict(d.attributes),
+                },
+            )
+            if fail_notification:
+                raise RuntimeError("subscriber failed")
+
+        update = Mock(side_effect=subscriber)
+        writer = Mock()
+        d.register_update(update)
+        d._buffer = b"partial frame"
+        d._feature_query_index = 2
+        with patch.object(d, "_writer", writer):
+            d.close_socket()
+            assert d._writer is None
+        writer.close.assert_called_once_with()
+        update.assert_called_once()
+        # Assert outside the callback: teardown intentionally catches errors.
+        assert len(snapshots) == 1
+        snapshot = snapshots[0]
+        status = snapshot["status"]
+        assert status[A.ibh1_on] is None
+        assert status[A.sv3_position_calibrated] is False
+        assert status[A.ibh1_runtime_fresh] is False
+        assert status[A.ibh2_runtime_fresh] is False
+        assert not snapshot["ibh1_reports"]
+        assert snapshot["feature_query_index"] == 0
+        attributes = snapshot["attributes"]
+        assert attributes[A.sv3_estimated_angle] is None
+        assert attributes[A.ibh1_current_operation_duration] is None
+        assert attributes[A.ibh2_current_operation_duration] is None
+        assert d._buffer == b""
+        assert d.attributes[A.ibh1_observed_runtime] == 20
+        assert d.attributes[A.ibh2_observed_runtime] == 20
+
+
+def test_ibh_partial_report_only_updates_present_stage() -> None:
+    """A 2F10 report ending at IBH1 cannot advance IBH2 accounting."""
+    d = device()
+    d.set_customize('{"ibh_runtime_enabled":true}')
+    with patch("midealan.devices.c3.monotonic", return_value=0) as clock:
+        d.process_message(ibh_frame(1, 1))
+        clock.return_value = 10
+        body = ibh_frame(1, 1)[10:-2]
+        d.process_message(frame(body, MessageType.notify1))
+        assert d.attributes[A.ibh1_observed_runtime] == 10
+        assert d.attributes[A.ibh2_observed_runtime] == 0
+
+
+def test_ibh_accounting_uses_only_raw_2f10() -> None:
+    """Fallback 20B0 and merged IBH1 states must not manufacture runtime."""
+    d = device()
+    d.set_customize('{"ibh_runtime_enabled":true,"ibh1_power_kw":3}')
+    with patch("midealan.devices.c3.monotonic") as clock:
+        for now, first, second, command in (
+            (0, 0, 0, "2f10"),
+            (10, 1, 0, "2f10"),
+            (20, 1, 1, "20b0"),
+            (40, 1, 1, "2f10"),
+            (70, 0, 0, "2f10"),
+        ):
+            clock.return_value = now
+            d.process_message(ibh_frame(first, second, command))
+        assert d.attributes[A.ibh1_observed_runtime] == 60
+        assert d.attributes[A.ibh2_observed_runtime] == 30
+        assert d.attributes[A.ibh1_estimated_energy] == pytest.approx(0.05)
+        assert d.attributes[A.ibh2_estimated_energy] is None
+        assert d.attributes[A.ibh1_last_operation_duration] == 60
+        clock.return_value = 80
+        d.process_message(ibh_frame(1, 0, "20b0"))
+        d.process_message(ibh_frame(255, 0))
+        assert d.attributes[A.ibh1_on] is True
+        assert d.attributes[A.ibh1_runtime_fresh] is False
+        assert d.attributes[A.ibh1_observed_runtime] == 60
+
+
+def test_ibh_accounting_keeps_session_on_reconnect() -> None:
+    """Preserve settled totals on reconnect and identical configuration."""
+    d = device()
+    settings = '{"ibh_runtime_enabled":true,"ibh1_power_kw":3}'
+    d.set_customize(settings)
+    session = d.attributes[A.ibh_runtime_session]
+    with patch("midealan.devices.c3.monotonic") as clock:
+        for now in (0, 20):
+            clock.return_value = now
+            d.process_message(ibh_frame(1, 0))
+        d.reset_init_query()
+        assert d.attributes[A.ibh1_observed_runtime] == 20
+        assert d.attributes[A.ibh1_runtime_fresh] is False
+        d.set_customize(settings)
+        assert d.attributes[A.ibh_runtime_session] == session
+        clock.return_value = 100
+        d.process_message(ibh_frame(1, 0))
+        assert d.attributes[A.ibh1_observed_runtime] == 20
+        d.set_customize('{"ibh_runtime_enabled":true,"ibh1_power_kw":6}')
+        assert d.attributes[A.ibh_runtime_session] != session
+        assert d.attributes[A.ibh1_observed_runtime] is None
+        d.set_customize("{}")
+        assert d.attributes[A.ibh_runtime_session] is None
+
+
+@pytest.mark.parametrize(
+    "customize",
+    [
+        "{}",
+        '{"ibh_runtime_enabled":false,"ibh1_power_kw":3}',
+        '{"ibh_runtime_enabled":true,"ibh1_power_kw":true}',
+        '{"ibh_runtime_enabled":true,"ibh1_power_kw":0}',
+        '{"ibh_runtime_enabled":true,"ibh_max_gap_seconds":true}',
+        '{"ibh_runtime_enabled":true,"ibh_max_gap_seconds":0}',
+    ],
+)
+def test_ibh_accounting_requires_valid_opt_in(customize: str) -> None:
+    """Do not enable accounting from an absent or invalid configuration."""
+    d = device()
+    d.set_customize(customize)
+    d.process_message(ibh_frame(1, 1))
+    assert d.attributes[A.ibh_runtime_session] is None
+    assert d.attributes[A.ibh1_observed_runtime] is None
+    assert d.attributes[A.ibh2_observed_runtime] is None
+
+
 def test_basic_query_matches_vendor_lua() -> None:
     """The tested UART query must remain byte-for-byte vendor compatible."""
     assert (
@@ -3098,6 +3480,65 @@ def full_status(changes: dict[int, bytes]) -> bytes:
         start = 10 + sum(BASIC_SIZES[:tag])
         body[start : start + len(value)] = value
     return frame(bytes(body), MessageType.query)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected_first", "expected_second"),
+    [(5, 6, 5, 6), (0, 8, 0, 8), (255, 2, None, 2), (3, 255, 3, None)],
+)
+def test_curve_types_sequential(
+    first: int,
+    second: int,
+    expected_first: int | None,
+    expected_second: int | None,
+) -> None:
+    """Curve numbers are raw U8 values, not the existing enable flags."""
+    assert 10 + sum(BASIC_SIZES[:45]) == 72
+    assert 10 + sum(BASIC_SIZES[:46]) == 73
+    d = device()
+    status = d.process_message(
+        full_status(
+            {8: bytes(1), 9: bytes((1,)), 45: bytes((first,)), 46: bytes((second,))},
+        ),
+    )
+    assert status[A.zone1_curve_type] == expected_first
+    assert status[A.zone2_curve_type] == expected_second
+    assert status[A.zone1_curve] is False
+    assert status[A.zone2_curve] is True
+
+
+def test_curve_types_sparse_and_invalid() -> None:
+    """Sparse valid fields update only their own zone; malformed TLVs do not."""
+    d = device()
+    d.process_message(full_status({45: bytes((5,)), 46: bytes((2,))}))
+    envelope = "002010ffffffff01ffff"
+    status = d.process_message(
+        frame(bytes.fromhex(envelope + "002d0106"), MessageType.query),
+    )
+    assert status[A.zone1_curve_type] == 6
+    assert A.zone2_curve_type not in status
+    assert d.attributes[A.zone2_curve_type] == 2
+
+    status = d.process_message(frame(bytes.fromhex(envelope + "002e01ff")))
+    assert status[A.zone2_curve_type] is None
+    assert d.attributes[A.zone1_curve_type] == 6
+    for malformed in ("002d020005", "002d0107002e0100ff", "002e01"):
+        status = d.process_message(frame(bytes.fromhex(envelope + malformed)))
+        assert A.zone1_curve_type not in status
+        assert A.zone2_curve_type not in status
+    assert d.attributes[A.zone1_curve_type] == 6
+    assert d.attributes[A.zone2_curve_type] is None
+
+
+@pytest.mark.parametrize("model", ["17100003", "171000AU", "171H120F"])
+def test_curve_types_other_models_unchanged(model: str) -> None:
+    """Do not decode these model-specific curve numbers on other models."""
+    response = MessageC3Response(
+        full_status({45: bytes((5,)), 46: bytes((2,))}),
+        model=model,
+    )
+    assert not hasattr(response, "zone1_curve_type")
+    assert not hasattr(response, "zone2_curve_type")
 
 
 def test_selectors_alone_cannot_enable_controls() -> None:
@@ -3648,6 +4089,147 @@ def test_sequential_buffer_probe_capabilities_remain_private() -> None:
         "_tbt2_probe_enabled": True,
         "_tbt1_probe_enabled": True,
     }
+
+
+@pytest.mark.parametrize(
+    ("command", "first_offset", "second_offset", "names"),
+    [
+        ("2f10", 165, 169, (A.ibh1_total_run_time, A.ibh2_total_run_time)),
+        (
+            "20a0",
+            58,
+            62,
+            (A.ibh1_total_run_time_20a0_raw, A.ibh2_total_run_time_20a0_raw),
+        ),
+    ],
+)
+def test_ibh_runtime_counters(
+    command: str,
+    first_offset: int,
+    second_offset: int,
+    names: tuple[A, A],
+) -> None:
+    """Keep independent raw counts and distinguish missing and invalid fields."""
+    d = device()
+    body = bytearray(second_offset + 4)
+    body[1:3] = bytes.fromhex(command)
+    body[first_offset : first_offset + 4] = bytes.fromhex("12345678")
+    body[second_offset : second_offset + 4] = bytes.fromhex("00000000")
+    status = d.process_message(frame(bytes(body), MessageType.query))
+    assert status[names[0]] == 0x12345678
+    assert status[names[1]] == 0
+
+    body[first_offset : first_offset + 4] = bytes.fromhex("ffffffff")
+    body[second_offset : second_offset + 4] = bytes.fromhex("01020304")
+    status = d.process_message(frame(bytes(body[:-1]), MessageType.notify1))
+    assert names[1] not in status
+    assert d.attributes[names[1]] == 0
+    if command == "2f10":
+        assert status[names[0]] is None
+    else:
+        assert names[0] not in status
+        assert d.attributes[names[0]] == 0x12345678
+
+    status = d.process_message(frame(bytes(body), MessageType.notify1))
+    assert status[names[0]] is None
+    assert status[names[1]] == 0x01020304
+    assert d.attributes[names[0]] is None
+    assert d.attributes[names[1]] == 0x01020304
+
+
+@pytest.mark.parametrize("command", ["2f10", "20a0"])
+def test_ibh_runtime_ignores_set_replies(command: str) -> None:
+    """Read-only counter updates must not come from settings acknowledgements."""
+    d = device()
+    body = bytearray(173)
+    body[1:3] = bytes.fromhex(command)
+    status = d.process_message(frame(bytes(body), MessageType.set))
+    assert A.ibh1_total_run_time not in status
+    assert A.ibh2_total_run_time not in status
+    assert A.ibh1_total_run_time_20a0_raw not in status
+    assert A.ibh2_total_run_time_20a0_raw not in status
+
+
+def test_ibh_runtime_rejects_nonsequential_2f10() -> None:
+    """A TLV or unknown format cannot supply fixed-offset 2F10 counters."""
+    d = device()
+    body = bytearray(173)
+    body[1:3] = bytes.fromhex("2f10")
+    for fmt in (1, 2):
+        body[7] = fmt
+        status = d.process_message(frame(bytes(body), MessageType.notify1))
+        assert A.ibh1_total_run_time not in status
+        assert A.ibh2_total_run_time not in status
+
+
+def test_ibh_runtime_20a0_sparse_tlv() -> None:
+    """Use the native atomic TLV parser for explicitly tagged raw counts."""
+    d = device()
+    envelope = "0020a0ffffffff01ffff"
+    status = d.process_message(
+        frame(bytes.fromhex(envelope + "00050412345678"), MessageType.query),
+    )
+    assert status[A.ibh1_total_run_time_20a0_raw] == 0x12345678
+    assert A.ibh2_total_run_time_20a0_raw not in status
+    status = d.process_message(
+        frame(
+            bytes.fromhex(envelope + "0005040000000000060401"),
+            MessageType.query,
+        ),
+    )
+    assert A.ibh1_total_run_time_20a0_raw not in status
+    assert d.attributes[A.ibh1_total_run_time_20a0_raw] == 0x12345678
+
+
+@pytest.mark.parametrize(
+    ("model", "command", "fmt", "kind"),
+    [
+        ("17100007", "20b0", 1, MessageType.query),
+        ("17100007", "20b0", 2, MessageType.notify1),
+        ("17100007", "20b0", 0, MessageType.set),
+        ("17100003", "20b0", 0, MessageType.notify1),
+        ("171000AU", "20b0", 0, MessageType.query),
+        ("17100007", "2f10", 0, MessageType.notify1),
+    ],
+)
+def test_defrost_state_rejects_unverified_frames(
+    model: str,
+    command: str,
+    fmt: int,
+    kind: MessageType,
+) -> None:
+    """Only verified sequential 20B0 reports supply defrost state."""
+    body = bytearray(92)
+    body[1:3] = bytes.fromhex(command)
+    body[7] = fmt
+    body[59] = 1
+    response = MessageC3Response(frame(bytes(body), kind), model=model)
+    assert not hasattr(response, "defrost_state")
+
+
+def test_defrost_state_is_independent_of_valve_output() -> None:
+    """Expose the operating state without overwriting the valve attribute."""
+    d = device()
+    body = bytearray(92)
+    body[1:3] = bytes.fromhex("20b0")
+    body[59] = 1
+    status = d.process_message(frame(bytes(body), MessageType.query))
+    assert status[A.defrost_state] is True
+    assert A.defrost_valve_on not in status
+    assert d.attributes[A.defrost_valve_on] is None
+
+    status = d.process_message(frame(bytes(body[:59]), MessageType.notify1))
+    assert A.defrost_state not in status
+    assert d.attributes[A.defrost_state] is True
+
+    body[59] = 0xFF
+    status = d.process_message(frame(bytes(body), MessageType.notify1))
+    assert status[A.defrost_state] is None
+
+    body[59] = 0
+    status = d.process_message(frame(bytes(body), MessageType.notify1))
+    assert status[A.defrost_state] is False
+    assert d.attributes[A.defrost_state] is False
 
 
 def test_sparse_invalid_and_partial_fields() -> None:

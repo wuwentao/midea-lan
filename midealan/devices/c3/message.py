@@ -38,6 +38,7 @@ TLV_HEADER_LENGTH = 3
 INVALID_BYTE = 0xFF
 INVALID_TEMPERATURE = 0x7FFF
 INVALID_U16 = 0xFFFF
+INVALID_U32 = 0xFFFFFFFF
 TEMPERATURE_SCALE = 10
 AUTO_MODE_TAG = 28
 ERROR_CODE_TAG = 42
@@ -180,6 +181,7 @@ BOOLEAN_FIELDS = {
     47: "sys_energy_ana_en",
     48: "hmi_energy_ana_set_en",
 }
+CURVE_TYPE_FIELDS = {45: "zone1_curve_type", 46: "zone2_curve_type"}
 TEMPERATURE_FIELDS = {
     6: "room_target_temp",
     7: "dhw_target_temp",
@@ -399,6 +401,7 @@ class C3QuintupleBasicBody(MessageBody):
         values = _read_fields(body)
         self.quintuple_basic = bool(values)
         self.quintuple_arrays = {}
+        self._parse_curve_types(values)
         for tag, name in BOOLEAN_FIELDS.items():
             if tag in values:
                 raw = values[tag][0]
@@ -455,6 +458,13 @@ class C3QuintupleBasicBody(MessageBody):
                 if value is not None or name in TEMPERATURE_SENSOR_FIELDS:
                     setattr(self, name, value)
 
+    def _parse_curve_types(self, values: dict[int, bytes]) -> None:
+        """Expose the selected curve numbers independently of their enable flags."""
+        for tag, name in CURVE_TYPE_FIELDS.items():
+            if tag in values:
+                raw = values[tag][0]
+                setattr(self, name, None if raw == INVALID_BYTE else raw)
+
 
 SILENT_LEVELS = ("level_1", "level_2", "level_3")
 ENERGY_TABLES = (0x2F11, 0x2F10, 0x2F17)
@@ -462,6 +472,7 @@ CONTROL_TABLES = (0x2050, 0x2070, 0x2090)
 CAPABILITY_TABLES = (ROOM_SENSOR_CAPABILITY_TABLE,)
 SLOW_TABLES = (*CAPABILITY_TABLES, *CONTROL_TABLES)
 TABLE_SIZES: dict[int, tuple[int, ...]] = {
+    0x20A0: (32,) + (4,) * 6,
     0x2050: (1,) * 12,
     0x2070: (1,) * 7,
     # Decode through Lua tag 30 so roomSensorEn, tbt2ProbeEn, and tbt1ProbeEn
@@ -475,6 +486,7 @@ TABLE_SIZES: dict[int, tuple[int, ...]] = {
     0x2F17: (1,) * 9 + (4,) * 2 + (2,) * 7 + (1,) * 49,
 }
 MIN_FIELDS = {
+    0x20A0: 7,
     0x2050: 2,
     0x2070: 2,
     ROOM_SENSOR_CAPABILITY_TABLE: 12,
@@ -489,6 +501,9 @@ MIN_FIELDS = {
 # produced_energy is delivered thermal energy in kWh. COP/EER is dimensionless.
 # DHW power state remains a separate boolean control.
 TABLE_FIELDS: dict[tuple[int, int], tuple[tuple[str, ...], str]] = {
+    # Tags 5/6 are controller counters with no confirmed time unit.
+    (0x20A0, 5): (("ibh1_total_run_time_20a0_raw",), "integer"),
+    (0x20A0, 6): (("ibh2_total_run_time_20a0_raw",), "integer"),
     (0x2F11, 6): (("heating_power_consumption",), "scaled"),
     (0x2F11, 4): (("heating_capacity",), "scaled"),
     (0x2F11, 7): (("heating_cop_eer",), "scaled"),
@@ -958,6 +973,10 @@ C3_20B0_ODU_COMP_CURRENT_OFFSET = 33
 C3_20B0_ODU_VOLTAGE_OFFSET = 35
 C3_20B0_EXV_CURRENT_OFFSET = 37
 C3_20B0_ODU_MODEL_OFFSET = 39
+C3_20B0_DEFROST_STATE_OFFSET = 59
+C3_20B0_SV3_OPEN_OFFSET = 82
+C3_20B0_IBH2_ON_OFFSET = 90
+C3_20B0_IBH1_ON_OFFSET = 91
 C3_20B0_TEMP_T1_OFFSET = 92
 C3_20B0_TEMP_TW2_OFFSET = 94
 C3_20B0_TEMP_T2_OFFSET = 96
@@ -1028,11 +1047,16 @@ C3_2F10_DC_BUS_VOLTAGE_OFFSET = 141
 C3_2F10_DC_CURRENT_OFFSET = 143
 C3_2F10_SV1_OPEN_OFFSET = 145
 C3_2F10_SV2_OPEN_OFFSET = 146
+C3_2F10_SV3_OPEN_OFFSET = 147
 C3_2F10_PUMP_I_RUNNING_OFFSET = 148
 C3_2F10_PUMP_O_RUNNING_OFFSET = 149
 C3_2F10_PUMP_D_RUNNING_OFFSET = 150
+C3_2F10_IBH1_ON_OFFSET = 153
+C3_2F10_IBH2_ON_OFFSET = 154
 C3_2F10_FAN_TOTAL_RUN_TIME_OFFSET = 157
 C3_2F10_PUMP_I_TOTAL_RUN_TIME_OFFSET = 161
+C3_2F10_IBH1_TOTAL_RUN_TIME_OFFSET = 165
+C3_2F10_IBH2_TOTAL_RUN_TIME_OFFSET = 169
 C3_2F10_MIN_LENGTH = C3_2F10_TEMP_TW_OUT_OFFSET + C3_X00_U16_LENGTH
 
 
@@ -1044,6 +1068,11 @@ def _read_u16_be(body: bytearray, offset: int) -> int:
 def _read_u32_be(body: bytearray, offset: int) -> int:
     """Read an unsigned big-endian 32-bit value."""
     return int.from_bytes(body[offset : offset + C3_X00_U32_LENGTH], byteorder="big")
+
+
+def _parse_c3_x00_on_off(raw: int) -> bool | None:
+    """Decode an OnOff byte without treating invalid values as active."""
+    return bool(raw) if raw in (0, 1) else None
 
 
 def _parse_c3_2010_temperature(body: bytearray, offset: int) -> float:
@@ -1722,6 +1751,7 @@ class C3X0020B0TelemetryBody(MessageBody):
             self.exv_current = _read_u16_be(body, C3_20B0_EXV_CURRENT_OFFSET)
         if len(body) > C3_20B0_ODU_MODEL_OFFSET:
             self.odu_model = body[C3_20B0_ODU_MODEL_OFFSET]
+        self._parse_output_states(body)
         if len(body) >= C3_20B0_TEMP_T1_OFFSET + C3_X00_U16_LENGTH:
             self.temp_t1 = _parse_c3_x00_signed_temperature(
                 body,
@@ -1767,6 +1797,20 @@ class C3X0020B0TelemetryBody(MessageBody):
                 C3_20B0_TOTAL_ENERGY_CONSUMPTION_OFFSET,
             )
 
+    def _parse_output_states(self, body: bytearray) -> None:
+        """Decode optional sequential SV3 and IBH output states."""
+        if body[FORMAT_OFFSET] == 0 and len(body) > C3_20B0_DEFROST_STATE_OFFSET:
+            self.defrost_state = _parse_c3_x00_on_off(
+                body[C3_20B0_DEFROST_STATE_OFFSET],
+            )
+        if body[FORMAT_OFFSET] == 0 and len(body) > C3_20B0_SV3_OPEN_OFFSET:
+            self.sv3_open = _parse_c3_x00_on_off(body[C3_20B0_SV3_OPEN_OFFSET])
+        if body[FORMAT_OFFSET] == 0:
+            if len(body) > C3_20B0_IBH1_ON_OFFSET:
+                self.ibh1_on = _parse_c3_x00_on_off(body[C3_20B0_IBH1_ON_OFFSET])
+            if len(body) > C3_20B0_IBH2_ON_OFFSET:
+                self.ibh2_on = _parse_c3_x00_on_off(body[C3_20B0_IBH2_ON_OFFSET])
+
 
 class C3X002F10TelemetryBody(MessageBody):
     """C3 telemetry carried by the model 17100007 0x2F10 push."""
@@ -1800,6 +1844,7 @@ class C3X002F10TelemetryBody(MessageBody):
         )
         self._parse_optional_sensors(body)
         self._parse_operation(body)
+        self._parse_ibh_runtime(body)
 
     def _parse_optional_sensors(self, body: bytearray) -> None:
         """Decode complete trailing sensor, capacity, and energy fields."""
@@ -1877,6 +1922,7 @@ class C3X002F10TelemetryBody(MessageBody):
             self.sv1_open = bool(body[C3_2F10_SV1_OPEN_OFFSET])
         if len(body) > C3_2F10_SV2_OPEN_OFFSET:
             self.sv2_open = bool(body[C3_2F10_SV2_OPEN_OFFSET])
+        self._parse_output_states(body)
         if len(body) > C3_2F10_PUMP_I_RUNNING_OFFSET:
             self.pump_i_running = bool(body[C3_2F10_PUMP_I_RUNNING_OFFSET])
         if len(body) > C3_2F10_PUMP_O_RUNNING_OFFSET:
@@ -1893,6 +1939,28 @@ class C3X002F10TelemetryBody(MessageBody):
                 body,
                 C3_2F10_PUMP_I_TOTAL_RUN_TIME_OFFSET,
             )
+
+    def _parse_output_states(self, body: bytearray) -> None:
+        """Decode optional sequential SV3 and IBH output states."""
+        if body[FORMAT_OFFSET] == 0 and len(body) > C3_2F10_SV3_OPEN_OFFSET:
+            self.sv3_open = _parse_c3_x00_on_off(body[C3_2F10_SV3_OPEN_OFFSET])
+        if body[FORMAT_OFFSET] == 0:
+            if len(body) > C3_2F10_IBH1_ON_OFFSET:
+                self.ibh1_on = _parse_c3_x00_on_off(body[C3_2F10_IBH1_ON_OFFSET])
+            if len(body) > C3_2F10_IBH2_ON_OFFSET:
+                self.ibh2_on = _parse_c3_x00_on_off(body[C3_2F10_IBH2_ON_OFFSET])
+
+    def _parse_ibh_runtime(self, body: bytearray) -> None:
+        """Decode complete U32 runtime counters without assuming a unit."""
+        if body[FORMAT_OFFSET] != 0:
+            return
+        for name, offset in (
+            ("ibh1_total_run_time", C3_2F10_IBH1_TOTAL_RUN_TIME_OFFSET),
+            ("ibh2_total_run_time", C3_2F10_IBH2_TOTAL_RUN_TIME_OFFSET),
+        ):
+            if len(body) >= offset + C3_X00_U32_LENGTH:
+                value = _read_u32_be(body, offset)
+                setattr(self, name, None if value == INVALID_U32 else value)
 
 
 class C3EnergyBody(MessageBody):
@@ -2295,8 +2363,8 @@ class MessageC3Response(MessageResponse):
     # remains the only place that assigns them) and only gives mypy the
     # static type it needs for the accesses in message_c3_test.py.
     temp_t1: int | float | None
-    ibh1_on: bool
-    ibh2_on: bool
+    ibh1_on: bool | None
+    ibh2_on: bool | None
     load_output_tbh: bool
     pump_i_running: bool
     sv1_open: bool
@@ -2304,13 +2372,16 @@ class MessageC3Response(MessageResponse):
     pump_o_running: bool
     pump_d_running: bool
     pump_c_running: bool
-    sv3_open: bool
+    sv3_open: bool | None
     crankcase_heater_on: bool
     pump_s_running: bool
     alarm_on: bool
     run_valve_on: bool
     aux_heat_on: bool
     defrost_valve_on: bool
+    defrost_state: bool | None
+    zone1_curve_type: int | None
+    zone2_curve_type: int | None
     fact_req_solar_on: bool
     fact_req_ther_cool_on: bool
     cool_run: bool
@@ -2322,6 +2393,8 @@ class MessageC3Response(MessageResponse):
     comp_total_run_time: int
     fan_total_run_time: int
     pump_i_total_run_time: int
+    ibh1_total_run_time: int | None
+    ibh2_total_run_time: int | None
     unit_mode_run: int
     error_code: int | None
     error_code_description: str | None

@@ -6,13 +6,18 @@ from collections.abc import Callable
 from enum import StrEnum
 from math import isfinite
 from threading import RLock
+from time import monotonic
 from typing import Any, ClassVar, Unpack
+from uuid import uuid4
 
 from midealan.const import DeviceType
 from midealan.device import MideaDevice, MideaDeviceInitKwargs
 from midealan.message import ListTypes, MessageQuestCustom, MessageRequest, MessageType
 
+from .ibh_runtime import IbhRuntimeTracker
 from .message import (
+    C3_2F10_COMMAND,
+    C3_20B0_COMMAND,
     C3_171000AU_BODY_LENGTH,
     C3_171000AU_MODEL,
     C3_171000AU_SET_MODE,
@@ -60,9 +65,13 @@ from .message import (
     decode_table,
     query_table,
 )
+from .sv3_position import Sv3Estimate, Sv3PositionEstimator
 
 _LOGGER = logging.getLogger(__name__)
 C3_AUTO_MODE = 1
+C3_IBH1_FRESHNESS_SECONDS = 300.0
+C3_SV3_DEFAULT_MAX_GAP_SECONDS = 30.0
+C3_IBH_DEFAULT_MAX_GAP_SECONDS = 60.0
 C3_SHORT_PROTOCOL_MODELS = ("17100003", "171000AU")
 
 
@@ -74,6 +83,8 @@ class DeviceAttributes(StrEnum):
     dhw_power = "dhw_power"
     zone1_curve = "zone1_curve"
     zone2_curve = "zone2_curve"
+    zone1_curve_type = "zone1_curve_type"
+    zone2_curve_type = "zone2_curve_type"
     disinfect = "disinfect"
     fast_dhw = "fast_dhw"
     zone_temp_type = "zone_temp_type"
@@ -140,12 +151,30 @@ class DeviceAttributes(StrEnum):
     pump_d_running = "pump_d_running"
     pump_c_running = "pump_c_running"
     sv3_open = "sv3_open"
+    ibh1_observed_runtime = "ibh1_observed_runtime"
+    ibh1_estimated_energy = "ibh1_estimated_energy"
+    ibh1_current_operation_duration = "ibh1_current_operation_duration"
+    ibh1_last_operation_duration = "ibh1_last_operation_duration"
+    ibh1_runtime_fresh = "ibh1_runtime_fresh"
+    ibh2_observed_runtime = "ibh2_observed_runtime"
+    ibh2_estimated_energy = "ibh2_estimated_energy"
+    ibh2_current_operation_duration = "ibh2_current_operation_duration"
+    ibh2_last_operation_duration = "ibh2_last_operation_duration"
+    ibh2_runtime_fresh = "ibh2_runtime_fresh"
+    ibh_runtime_session = "ibh_runtime_session"
+    sv3_estimated_angle = "sv3_estimated_angle"
+    sv3_estimated_percent = "sv3_estimated_percent"
+    sv3_position_calibrated = "sv3_position_calibrated"
+    sv3_current_command_duration = "sv3_current_command_duration"
+    sv3_last_opening_duration = "sv3_last_opening_duration"
+    sv3_last_closing_duration = "sv3_last_closing_duration"
     crankcase_heater_on = "crankcase_heater_on"
     pump_s_running = "pump_s_running"
     alarm_on = "alarm_on"
     run_valve_on = "run_valve_on"
     aux_heat_on = "aux_heat_on"
     defrost_valve_on = "defrost_valve_on"
+    defrost_state = "defrost_state"
     fact_req_solar_on = "fact_req_solar_on"
     fact_req_ther_cool_on = "fact_req_ther_cool_on"
     cool_run = "cool_run"
@@ -157,6 +186,10 @@ class DeviceAttributes(StrEnum):
     comp_total_run_time = "comp_total_run_time"
     fan_total_run_time = "fan_total_run_time"
     pump_i_total_run_time = "pump_i_total_run_time"
+    ibh1_total_run_time = "ibh1_total_run_time"
+    ibh2_total_run_time = "ibh2_total_run_time"
+    ibh1_total_run_time_20a0_raw = "ibh1_total_run_time_20a0_raw"
+    ibh2_total_run_time_20a0_raw = "ibh2_total_run_time_20a0_raw"
     pump_i_pwm = "pump_i_pwm"
     hmi_sn_code = "hmi_sn_code"
     idu_software_version_str = "idu_software_version_str"
@@ -293,6 +326,8 @@ class MideaC3Device(MideaDevice):
                 DeviceAttributes.dhw_power: False,
                 DeviceAttributes.zone1_curve: False,
                 DeviceAttributes.zone2_curve: False,
+                DeviceAttributes.zone1_curve_type: None,
+                DeviceAttributes.zone2_curve_type: None,
                 DeviceAttributes.disinfect: False,
                 DeviceAttributes.fast_dhw: False,
                 DeviceAttributes.zone_temp_type: [False, False],
@@ -365,6 +400,7 @@ class MideaC3Device(MideaDevice):
                 DeviceAttributes.run_valve_on: None,
                 DeviceAttributes.aux_heat_on: None,
                 DeviceAttributes.defrost_valve_on: None,
+                DeviceAttributes.defrost_state: None,
                 DeviceAttributes.fact_req_solar_on: None,
                 DeviceAttributes.fact_req_ther_cool_on: None,
                 DeviceAttributes.cool_run: None,
@@ -376,6 +412,10 @@ class MideaC3Device(MideaDevice):
                 DeviceAttributes.comp_total_run_time: None,
                 DeviceAttributes.fan_total_run_time: None,
                 DeviceAttributes.pump_i_total_run_time: None,
+                DeviceAttributes.ibh1_total_run_time: None,
+                DeviceAttributes.ibh2_total_run_time: None,
+                DeviceAttributes.ibh1_total_run_time_20a0_raw: None,
+                DeviceAttributes.ibh2_total_run_time_20a0_raw: None,
                 DeviceAttributes.pump_i_pwm: None,
                 DeviceAttributes.hmi_sn_code: None,
                 DeviceAttributes.idu_software_version_str: None,
@@ -432,6 +472,12 @@ class MideaC3Device(MideaDevice):
         self._short_protocol = str(self.model) in C3_SHORT_PROTOCOL_MODELS
         self._quintuple_protocol = str(self.model) == QUINTUPLE_MODEL
         self._quintuple_ready: bool = False
+        self._ibh1_reports: dict[bytes, tuple[bool | None, float]] = {}
+        self._ibh_runtime_lock = RLock()
+        self._ibh_runtime_trackers: dict[int, IbhRuntimeTracker] = {}
+        self._ibh_runtime_config: tuple[float, float | None, float | None] | None = None
+        self._sv3_lock = RLock()
+        self._sv3_estimator: Sv3PositionEstimator | None = None
         self._room_sensor_enabled: bool | None = None
         self._tbt1_probe_enabled: bool | None = None
         self._tbt2_probe_enabled: bool | None = None
@@ -440,6 +486,29 @@ class MideaC3Device(MideaDevice):
         if self._quintuple_protocol:
             self._attributes.update(
                 (DeviceAttributes(name), None) for name in FEATURE_ENERGY_ATTRIBUTES
+            )
+            self._attributes.update(
+                dict.fromkeys(
+                    (
+                        DeviceAttributes.ibh1_observed_runtime,
+                        DeviceAttributes.ibh1_estimated_energy,
+                        DeviceAttributes.ibh1_current_operation_duration,
+                        DeviceAttributes.ibh1_last_operation_duration,
+                        DeviceAttributes.ibh1_runtime_fresh,
+                        DeviceAttributes.ibh2_observed_runtime,
+                        DeviceAttributes.ibh2_estimated_energy,
+                        DeviceAttributes.ibh2_current_operation_duration,
+                        DeviceAttributes.ibh2_last_operation_duration,
+                        DeviceAttributes.ibh2_runtime_fresh,
+                        DeviceAttributes.ibh_runtime_session,
+                        DeviceAttributes.sv3_estimated_angle,
+                        DeviceAttributes.sv3_estimated_percent,
+                        DeviceAttributes.sv3_position_calibrated,
+                        DeviceAttributes.sv3_current_command_duration,
+                        DeviceAttributes.sv3_last_opening_duration,
+                        DeviceAttributes.sv3_last_closing_duration,
+                    ),
+                ),
             )
             for attr in (
                 DeviceAttributes.mode,
@@ -529,6 +598,14 @@ class MideaC3Device(MideaDevice):
     def reset_init_query(self) -> None:
         """Reconfirm model-specific sensor capabilities after reconnecting."""
         super().reset_init_query()
+        # A previous connection's 2F10 must not mask a new 20B0 report.
+        changed: dict[str, Any] = {}
+        if self._ibh1_reports:
+            self._ibh1_reports.clear()
+            self._attributes[DeviceAttributes.ibh1_on] = None
+            changed[DeviceAttributes.ibh1_on] = None
+        changed.update(self._reset_sv3_estimate())
+        changed.update(self._reset_ibh_runtime())
         self._room_sensor_enabled = None
         self._tbt1_probe_enabled = None
         self._tbt2_probe_enabled = None
@@ -536,6 +613,17 @@ class MideaC3Device(MideaDevice):
         with self._171000au_pending_lock:
             self._171000au_pending_mode = None
             self._171000au_pending_target = None
+
+        # Finish invalidating all connection state before calling subscribers.
+        # Subscriber errors must not prevent the detached writer from closing.
+        if changed:
+            try:
+                self.update_all(changed)
+            except Exception:
+                _LOGGER.exception(
+                    "[%s] C3 diagnostic reset notification failed",
+                    self.device_id,
+                )
 
     def build_send(
         self,
@@ -697,10 +785,12 @@ class MideaC3Device(MideaDevice):
         if self._short_protocol:
             self._cache_short_x01_body(message)
             self._cache_171000au_bodies(message)
+        runtime_status = self._update_ibh_runtime(message)
         if self._quintuple_protocol:
             self._merge_quintuple_status(message)
             self._parse_features(message)
-        new_status = {}
+            self._merge_quintuple_ibh1(message)
+        new_status = runtime_status
         for status in self._attributes:
             if (
                 self._quintuple_protocol
@@ -712,6 +802,7 @@ class MideaC3Device(MideaDevice):
                 self._attributes[status] = getattr(message, str(status))
                 new_status[str(status)] = getattr(message, str(status))
         if self._quintuple_protocol:
+            new_status.update(self._update_sv3_estimate(message))
             self._apply_quintuple_sensor_availability(new_status)
             basic = getattr(message, "quintuple_basic", False)
             if basic:
@@ -816,6 +907,216 @@ class MideaC3Device(MideaDevice):
                 merged[index] = value
             setattr(message, name, merged)
 
+    def _merge_quintuple_ibh1(self, message: MessageC3Response) -> None:
+        """Prefer fresh 2F10 IBH1 telemetry; fall back to valid 20B0 reports."""
+        command = (
+            bytes(message.body[1:3]) if message.body_type == ListTypes.X00 else b""
+        )
+        reported = command in (C3_2F10_COMMAND, C3_20B0_COMMAND) and hasattr(
+            message,
+            "ibh1_on",
+        )
+        if not reported and not self._ibh1_reports:
+            return
+        now = monotonic()
+        if reported:
+            self._ibh1_reports[command] = (message.ibh1_on, now)
+        state: bool | None = None
+        for source in (C3_2F10_COMMAND, C3_20B0_COMMAND):
+            value, seen = self._ibh1_reports.get(source, (None, 0.0))
+            if value is not None and now - seen <= C3_IBH1_FRESHNESS_SECONDS:
+                state = value
+                break
+        if (
+            hasattr(message, "ibh1_on")
+            or state != self._attributes[DeviceAttributes.ibh1_on]
+        ):
+            message.ibh1_on = state
+
+    def _store_sv3_estimate(
+        self,
+        estimate: Sv3Estimate | None,
+    ) -> dict[str, Any]:
+        """Store only changed diagnostic values; caller holds the SV3 lock."""
+        values = {
+            DeviceAttributes.sv3_estimated_angle: (
+                estimate.angle_degrees if estimate is not None else None
+            ),
+            DeviceAttributes.sv3_estimated_percent: (
+                estimate.opening_percent if estimate is not None else None
+            ),
+            DeviceAttributes.sv3_position_calibrated: (
+                estimate.calibrated if estimate is not None else None
+            ),
+            DeviceAttributes.sv3_current_command_duration: (
+                estimate.current_command_seconds if estimate is not None else None
+            ),
+            DeviceAttributes.sv3_last_opening_duration: (
+                estimate.last_opening_command_seconds if estimate is not None else None
+            ),
+            DeviceAttributes.sv3_last_closing_duration: (
+                estimate.last_closing_command_seconds if estimate is not None else None
+            ),
+        }
+        changed: dict[str, Any] = {}
+        for attr, value in values.items():
+            if self._attributes[attr] != value:
+                self._attributes[attr] = value
+                changed[str(attr)] = value
+        return changed
+
+    @staticmethod
+    def _ibh_power(params: dict[str, Any], key: str) -> float | None:
+        """Validate a configured electrical input without guessing a rating."""
+        value = params.get(key)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise TypeError("IBH power must be numeric")
+        if not isfinite(value) or value <= 0:
+            raise ValueError("IBH power must be positive and finite")
+        return float(value)
+
+    @staticmethod
+    def _ibh_gap(params: dict[str, Any]) -> float:
+        """Read the maximum permitted interval between raw observations."""
+        gap = params.get("ibh_max_gap_seconds", C3_IBH_DEFAULT_MAX_GAP_SECONDS)
+        if isinstance(gap, bool) or not isinstance(gap, int | float):
+            raise TypeError("IBH telemetry gap must be numeric")
+        return float(gap)
+
+    def _configure_ibh_runtime(self, params: object) -> None:
+        """Enable session accounting only by explicit opt-in."""
+        if not self._quintuple_protocol:
+            return
+        config = None
+        trackers: dict[int, IbhRuntimeTracker] = {}
+        if isinstance(params, dict) and params.get("ibh_runtime_enabled") is True:
+            try:
+                gap = self._ibh_gap(params)
+                first = self._ibh_power(params, "ibh1_power_kw")
+                second = self._ibh_power(params, "ibh2_power_kw")
+                trackers = {
+                    1: IbhRuntimeTracker(gap, first),
+                    2: IbhRuntimeTracker(gap, second),
+                }
+                config = (float(gap), first, second)
+            except (TypeError, ValueError, OverflowError):
+                _LOGGER.warning(
+                    "Invalid IBH runtime configuration; accounting disabled",
+                )
+        with self._ibh_runtime_lock:
+            if config == self._ibh_runtime_config:
+                return
+            self._ibh_runtime_config = config
+            self._ibh_runtime_trackers = trackers
+            self._attributes[DeviceAttributes.ibh_runtime_session] = (
+                uuid4().hex if trackers else None
+            )
+            changed = self._store_ibh_runtime(monotonic())
+        self.update_all(changed)
+
+    def _store_ibh_runtime(self, now: float) -> dict[str, Any]:
+        """Publish session samples and the matching reset identifier."""
+        values: dict[str, Any] = {}
+        for stage in (1, 2):
+            tracker = self._ibh_runtime_trackers.get(stage)
+            estimate = tracker.snapshot(now) if tracker is not None else None
+            for suffix, value in (
+                ("observed_runtime", estimate.total_seconds if estimate else None),
+                ("estimated_energy", estimate.estimated_kwh if estimate else None),
+                (
+                    "current_operation_duration",
+                    estimate.current_seconds if estimate else None,
+                ),
+                (
+                    "last_operation_duration",
+                    estimate.last_cycle_seconds if estimate else None,
+                ),
+                ("runtime_fresh", estimate.fresh if estimate else None),
+            ):
+                attr = DeviceAttributes(f"ibh{stage}_{suffix}")
+                if self._attributes[attr] != value:
+                    self._attributes[attr] = value
+                    values[str(attr)] = value
+        values["ibh_runtime_session"] = self._attributes[
+            DeviceAttributes.ibh_runtime_session
+        ]
+        return values
+
+    def _reset_ibh_runtime(self) -> dict[str, Any]:
+        """Preserve settled totals but drop incomplete intervals on reconnect."""
+        with self._ibh_runtime_lock:
+            if not self._ibh_runtime_trackers:
+                return {}
+            for tracker in self._ibh_runtime_trackers.values():
+                tracker.reset_continuity()
+            return self._store_ibh_runtime(monotonic())
+
+    def _update_ibh_runtime(self, message: MessageC3Response) -> dict[str, Any]:
+        """Account from raw 2F10 before the primary-state fallback is applied."""
+        with self._ibh_runtime_lock:
+            if not self._ibh_runtime_trackers:
+                return {}
+            now = monotonic()
+            if (
+                message.body_type == ListTypes.X00
+                and message.message_type in (MessageType.query, MessageType.notify1)
+                and bytes(message.body[1:3]) == C3_2F10_COMMAND
+            ):
+                for stage, tracker in self._ibh_runtime_trackers.items():
+                    attr = f"ibh{stage}_on"
+                    if hasattr(message, attr):
+                        tracker.observe(getattr(message, attr), now)
+            return self._store_ibh_runtime(now)
+
+    def _configure_sv3(self, params: object) -> None:
+        """Opt in only with a verified installation and explicit travel time."""
+        if not self._quintuple_protocol:
+            return
+        estimator = None
+        if isinstance(params, dict) and "sv3_travel_seconds" in params:
+            travel = params["sv3_travel_seconds"]
+            gap = params.get("sv3_max_gap_seconds", C3_SV3_DEFAULT_MAX_GAP_SECONDS)
+            if isinstance(travel, int | float) and isinstance(gap, int | float):
+                try:
+                    estimator = Sv3PositionEstimator(travel, gap)
+                except (ValueError, OverflowError):
+                    _LOGGER.warning("Invalid SV3 timing; estimator disabled")
+            else:
+                _LOGGER.warning("Invalid SV3 timing; estimator disabled")
+        with self._sv3_lock:
+            self._sv3_estimator = estimator
+            changed = self._store_sv3_estimate(
+                Sv3Estimate() if estimator is not None else None,
+            )
+        if changed:
+            self.update_all(changed)
+
+    def _reset_sv3_estimate(self) -> dict[str, Any]:
+        """Invalidate the estimate whenever the transport is reset."""
+        with self._sv3_lock:
+            if self._sv3_estimator is None:
+                return {}
+            self._sv3_estimator.reset()
+            return self._store_sv3_estimate(Sv3Estimate())
+
+    def _update_sv3_estimate(self, message: MessageC3Response) -> dict[str, Any]:
+        """Consume only verified SV3 samples and expire on subsequent messages."""
+        with self._sv3_lock:
+            estimator = self._sv3_estimator
+            if estimator is None:
+                return {}
+            now = monotonic()
+            if (
+                message.body_type == ListTypes.X00
+                and message.message_type in (MessageType.query, MessageType.notify1)
+                and bytes(message.body[1:3]) in (C3_20B0_COMMAND, C3_2F10_COMMAND)
+                and hasattr(message, "sv3_open")
+            ):
+                estimator.observe(message.sv3_open, now)
+            return self._store_sv3_estimate(estimator.snapshot(now))
+
     @staticmethod
     def _valid_quintuple_limits(lower: float | None, upper: float | None) -> bool:
         """Only finite, ordered controller limits may authorize a temperature write."""
@@ -918,6 +1219,9 @@ class MideaC3Device(MideaDevice):
             MessageType.set,
             MessageType.notify1,
         ):
+            return
+        # The runtime table is read-only, not a settings acknowledgement.
+        if message.message_type == MessageType.set and message.body[1:3] == b"\x20\xa0":
             return
         values = decode_table(message.body)
         for capability in (
@@ -1192,10 +1496,11 @@ class MideaC3Device(MideaDevice):
     def set_customize(self, customize: str) -> None:
         """Midea C3 device set customize."""
         self._temperature_step = self._default_temperature_step
+        params = None
         if customize and len(customize) > 0:
             try:
                 params = json.loads(customize)
-                if params and "temperature_step" in params:
+                if isinstance(params, dict) and "temperature_step" in params:
                     temp_step = params.get("temperature_step")
                     if isinstance(temp_step, float | int):
                         self._temperature_step = float(temp_step)
@@ -1211,6 +1516,8 @@ class MideaC3Device(MideaDevice):
                     self.device_id,
                 )
             self.update_all({"temperature_step": self._temperature_step})
+        self._configure_sv3(params)
+        self._configure_ibh_runtime(params)
 
 
 class MideaAppliance(MideaC3Device):

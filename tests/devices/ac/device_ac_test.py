@@ -756,7 +756,11 @@ class TestMideaACDevice:
         assert unsupported.isdisjoint(status)
         assert unsupported.isdisjoint(device.attributes)
         # Compressor power is reported separately by C1/0x47 and remains usable.
-        assert DeviceAttributes.compressor_power in device.attributes
+        group47 = bytearray.fromhex(
+            "c121014700fc06010600d1040000000000000000010224",
+        )
+        compressor_status = device.process_message(self._response(group47))
+        assert compressor_status[DeviceAttributes.compressor_power.value] == 1233
 
     def test_customize_accepts_bcd_energy_binary_power_format(self) -> None:
         """Test customize can select BCD energy with binary realtime power."""

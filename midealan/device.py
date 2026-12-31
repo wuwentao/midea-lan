@@ -2174,7 +2174,11 @@ class MideaDevice:
         if len(status) > 0:
             self.update_all(status)
         else:
-            _LOGGER.debug("[%s] Unidentified protocol", self._device_id)
+            self._log_empty_status(decrypted)
+
+    def _log_empty_status(self, _msg: bytes, /) -> None:
+        """Let devices distinguish recognized replies with no status values."""
+        _LOGGER.debug("[%s] Unidentified protocol", self._device_id)
 
     def _parse_tls_message(self, msg: bytes) -> MessageResult:
         """Decode buffered AES-128-CCM MSWifiDatagrams and dispatch each one.
@@ -2289,14 +2293,12 @@ class MideaDevice:
                     self._device_protocol_version,
                     self._message_protocol_version,
                 )
-                status = self.process_message(bytes(decrypted))
+                frame = bytes(decrypted)
+                status = self.process_message(frame)
                 if len(status) > 0:
                     self.update_all(status)
                 else:
-                    _LOGGER.debug(
-                        "[%s] Unidentified protocol",
-                        self._device_id,
-                    )
+                    self._log_empty_status(frame)
         except Exception:
             _LOGGER.exception(
                 "[%s] Error in process message %s, "

@@ -78,6 +78,7 @@ from .message import (
     _PropertiesCapsQueryBase,
     decode_toshiba_ac_status,
     format_property_tags,
+    is_empty_b1_reply,
 )
 
 if TYPE_CHECKING:
@@ -1322,6 +1323,13 @@ class MideaACDevice(MideaDevice):
             != A0_SCREEN_DISPLAY_OFF_VALUE
             and bool(getattr(message, DeviceAttributes.power, False)),
         )
+
+    def _log_empty_status(self, msg: bytes, /) -> None:
+        """Report empty B1 replies separately from unrecognized messages."""
+        if is_empty_b1_reply(msg):
+            _LOGGER.debug("[%s] B1 reply contains no property values", self.device_id)
+        else:
+            super()._log_empty_status(msg)
 
     def process_message(self, msg: bytes) -> dict[str, Any]:
         """Route validated Toshiba frames before the regular AC decoder."""

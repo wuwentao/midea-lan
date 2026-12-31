@@ -3487,6 +3487,56 @@ class TestMideaACDevice:
         assert message.power is False
         assert message.speed == 60
 
+    @pytest.mark.parametrize("decoded", [True, False])
+    def test_empty_b1_diagnostic(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        *,
+        decoded: bool,
+    ) -> None:
+        """Exercise both transport dispatch paths with the Q13 reply from #435."""
+        frame = bytes.fromhex(
+            "aa2eac00000000000803b10842000000180000001500110017001100"
+            "330211004b0011000a00110009001100007c67",
+        )
+        self.device._appliance_query = False
+        self.device._attributes[DeviceAttributes.power] = True
+        before = self.device.attributes
+        with (
+            caplog.at_level(logging.DEBUG),
+            patch.object(self.device, "update_all") as update,
+        ):
+            if decoded:
+                self.device._dispatch_decoded_message(frame)
+            else:
+                self.device._dispatch_appliance_frame(bytearray(frame))
+        update.assert_not_called()
+        assert self.device.attributes == before
+        assert "B1 reply contains no property values" in caplog.text
+        assert "Unidentified protocol" not in caplog.text
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            "04a20000000000",  # Unknown notification.
+            "03b1",  # Missing count and trailer.
+            "03a20000000000",  # Unrelated query.
+            "03b100000000",  # No records declared.
+            "03b10242000000000000",  # Missing second record.
+            "03b10142000001000000",  # Missing value.
+            "03b101ffff000101000000",  # Unknown tag with data.
+        ],
+    )
+    def test_other_empty_status_diagnostic(
+        self,
+        payload: str,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Keep the original diagnostic for unknown and incomplete frames."""
+        with caplog.at_level(logging.DEBUG):
+            self.device._log_empty_status(bytes.fromhex("aa00ac000000000008" + payload))
+        assert "Unidentified protocol" in caplog.text
+
     def test_wind_angle_and_rate_select_properties(self) -> None:
         """Test wind angle and rate select option lists."""
         assert self.device.wind_lr_angles == [

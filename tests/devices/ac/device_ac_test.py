@@ -3929,7 +3929,135 @@ class TestMideaACDevice:
             self.device.set_swing(True, False)
             mock_build_send.assert_called()
 
-    @pytest.mark.parametrize("model", ["22396559", "22396563", "22396569"])
+    @pytest.mark.parametrize(
+        ("wire", "mode", "option"),
+        [(2, 1, None), (1, 3, "dry"), (6, 6, "dryconstant"), (7, 7, "dryauto")],
+    )
+    def test_bb_modes(self, wire: int, mode: int, option: str | None) -> None:
+        """Keep Auto distinct from the two optional humidity modes."""
+        device = self._make_device("22396923", 1)
+        body = bytearray.fromhex(
+            "bb2800ffff1100000000000352663200000000010001010001640f5232660004000000000000bdff",
+        )
+        body[11] = wire
+        status = device.process_message(self._response(body))
+        assert status["mode"] == mode
+        assert "dry_mode" not in status
+        assert device.dry_modes == ["dry", "dryconstant", "dryauto"]
+        assert device.make_subprotocol_message_set().body[11] == wire
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("mode", "invalid")
+            send.assert_not_called()
+            if option:
+                device.set_attribute("mode", option)
+                assert send.call_args.args[0].body[11] == wire
+                assert send.call_args.args[0].body[6] & 1
+        other = self._make_device("unknown", 2)
+        other.process_message(self._response(body))
+        assert other.dry_modes == device.dry_modes
+        incompatible = self._make_device("22259015", 1)
+        incompatible.process_message(self._response(body))
+        assert not incompatible.dry_modes
+
+    def test_bb_extended_mode_capabilities(self) -> None:
+        """Respect explicit X11 options even after a shorter X20."""
+        device = self._make_device("22396923", 1)
+        body = bytearray([0xBB, 0x52, 0, 0xFF, 0xFF, 0x11]) + bytearray(76)
+        body[11] = 5  # Standby has no active climate mode.
+        body[78] = 2
+        body[64] = 0xC0
+        assert device.process_message(self._response(body))["mode"] == 0
+        assert device.dry_modes == ["dry", "dryconstant"]
+        body[78:80] = bytes([0, 32])
+        device.process_message(self._response(body))
+        body[5] = 0x20
+        body[1] = 40
+        device.process_message(self._response(body[:40]))
+        assert device.dry_modes == ["dry", "dryauto"]
+        assert "cool_hot_sense" not in device.attributes
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("mode", 6)
+            device.set_attribute("cool_hot_sense", True)
+            send.assert_not_called()
+
+    def test_bb_controls_require_status(self) -> None:
+        """Ignore unconfirmed echoes, unknown modes and padded status packets."""
+        device = self._make_device("unknown", 3)
+        body = bytearray([0xBB, 0x28, 0, 0xFF, 0xFF, 0x20]) + bytearray(34)
+        body[26] = 15
+        device.process_message(self._response(body))
+        body[5] = 0x11
+        body[11] = 255
+        device.process_message(self._response(body))
+        body[11] = 0
+        body[26] = 0
+        device.process_message(self._response(body))
+        assert not device.dry_modes
+        assert "cool_hot_sense" not in device.attributes
+
+    @pytest.mark.parametrize(
+        ("key", "offset", "mask"),
+        [
+            ("breezeless", 0, 8),
+            ("wind_straight", 2, 4),
+            ("wind_avoid", 2, 8),
+            ("self_clean", 2, 64),
+            ("cool_hot_sense", 2, 1),
+            ("nobody_energy_save", 3, 2),
+        ],
+    )
+    def test_bb_controls(self, key: str, offset: int, mask: int) -> None:
+        """Preserve shared controls on subsequent BB writes."""
+        device = self._make_device("22396923", 1)
+        device._writer = Mock()
+        body = bytearray([0xBB, 0x28, 0, 0xFF, 0xFF, 0x11]) + bytearray(34)
+        body[26] = 15
+        body[6:14] = bytes([1, 0, 0x80, 1, 0, 3, 82, 102])
+        body[14:20] = bytes([50, 0, 0, 0, 0, 1])
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as send:
+            device.process_message(self._response(body[:36]))
+            device.set_attribute(key, True)
+            send.assert_not_called()
+            assert device.process_message(self._response(body))[key] is False
+            device.set_attribute(key, True)
+            frame = send.call_args.args[0].body
+            assert frame[5] == 0x20
+            assert frame[6 + offset] & mask
+            assert frame[8] & 0x80
+            assert frame[9] & 1
+            assert frame[14:20] == body[14:20]
+            device.set_target_temperature(25, None)
+            assert send.call_args.args[0].body[6 + offset] & mask
+            body[6 + offset] |= mask
+            assert device.process_message(self._response(body))[key] is True
+            device.set_attribute(key, False)
+            assert not send.call_args.args[0].body[6 + offset] & mask
+
+    def test_bb_wind_exclusion(self) -> None:
+        """Switching wind programs clears swing and vice versa."""
+        device = self._make_device("22396923", 1)
+        body = bytearray([0xBB, 0x28, 0, 0xFF, 0xFF, 0x11]) + bytearray(34)
+        body[26] = 15
+        body[6:14] = bytes([1, 15, 0, 0, 0, 3, 82, 102])
+        device.process_message(self._response(body))
+        device._writer = Mock()
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as send:
+            device.set_attribute("wind_avoid", True)
+            assert send.call_args.args[0].body[7] & 15 == 0
+            device.set_attribute("breezeless", True)
+            assert send.call_args.args[0].body[8] & 12 == 0
+            device.set_swing(True, False)
+            assert send.call_args.args[0].body[6] & 8 == 0
+
+    @pytest.mark.parametrize("model", ["22396559", "22396563", "22396569", "22396923"])
     @pytest.mark.parametrize("data_type", [0x11, 0x20, 0xF1])
     def test_central_airflow_status(self, model: str, data_type: int) -> None:
         """Decode the model's BB swing and fixed directions."""
@@ -3956,7 +4084,7 @@ class TestMideaACDevice:
             self._response(bytearray([0xC0]) + bytearray(25)),
         )
 
-    @pytest.mark.parametrize("model", ["22396559", "22396563", "22396569"])
+    @pytest.mark.parametrize("model", ["22396559", "22396563", "22396569", "22396923"])
     @pytest.mark.parametrize(
         ("vertical", "horizontal", "mask", "direction"),
         [

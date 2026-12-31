@@ -1386,3 +1386,42 @@ async def test_db24_cloud_refresh_uses_only_toshiba_queries() -> None:
     await device.refresh_status(True)
     assert frames == [bytes.fromhex("55aacc330f0001db000000000000030000e687")]
     assert device.attributes[DeviceAttributes.status] == "power_on"
+    device.set_cloud_only(False)
+    assert device._needs_appliance_query
+
+
+@pytest.mark.parametrize(
+    ("mask", "active"),
+    [
+        (0x01, "door_open"),
+        (0x02, "remain_time_adjust"),
+        (0x04, "drain_filter_clean"),
+        (0x20, "tub_water_exist"),
+        (0x40, "over_capacity"),
+        (0x18, None),
+    ],
+)
+@pytest.mark.parametrize(("model", "subtype"), [("unknown", 9216), ("0000000C", 0)])
+def test_db24_independent_flags(
+    model: str,
+    subtype: int,
+    mask: int,
+    active: str | None,
+) -> None:
+    """Select DB24 by either identifier and isolate the five status bits."""
+    args = device_args(model, subtype)
+    args["manufacturer_code"] = "0008"
+    device = MideaDBDevice(customize="", **args)
+    body = toshiba_body()
+    body[27] = mask
+    result = device.process_message(
+        bytes(encode_toshiba_frame(DeviceType.DB, 0x8003, body)),
+    )
+    for field in (
+        "door_open",
+        "remain_time_adjust",
+        "drain_filter_clean",
+        "tub_water_exist",
+        "over_capacity",
+    ):
+        assert result[field] is (field == active)

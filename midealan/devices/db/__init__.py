@@ -144,6 +144,16 @@ class DeviceAttributes(StrEnum):
     wash_count = "wash_count"
 
 
+# T_0008_DB_24 status byte 27.
+TOSHIBA_DB24_FLAGS = {
+    DeviceAttributes.door_open: 0x01,
+    DeviceAttributes.remain_time_adjust: 0x02,
+    DeviceAttributes.drain_filter_clean: 0x04,
+    DeviceAttributes.tub_water_exist: 0x20,
+    DeviceAttributes.over_capacity: 0x40,
+}
+
+
 class MideaDBDevice(MideaDevice):
     """Midea DB device."""
 
@@ -393,16 +403,7 @@ class MideaDBDevice(MideaDevice):
         if self.toshiba_protocol and self._is_db24:
             # Expose read-only capabilities before the first cloud refresh.
             self._attributes.update(
-                dict.fromkeys(
-                    (
-                        DeviceAttributes.door_open,
-                        DeviceAttributes.remain_time_adjust,
-                        DeviceAttributes.drain_filter_clean,
-                        DeviceAttributes.over_capacity,
-                        DeviceAttributes.tub_water_exist,
-                        DeviceAttributes.error_code,
-                    ),
-                ),
+                dict.fromkeys((*TOSHIBA_DB24_FLAGS, DeviceAttributes.error_code)),
             )
         self._controls: DBControls | None = DBControls() if is_v33_write else None
         if is_v66_write:
@@ -591,19 +592,13 @@ class MideaDBDevice(MideaDevice):
             # T_0008_DB_24: process_detail[19], error[20:22], flags[27].
             phase = TOSHIBA_PHASES.get(body[TOSHIBA_PROCESS_DETAIL])
             flags = body[TOSHIBA_FLAGS]
+            values[DeviceAttributes.progress] = phase
+            values[DeviceAttributes.error_code] = int.from_bytes(
+                body[TOSHIBA_ERROR : TOSHIBA_ERROR + 2],
+                "little",
+            )
             values.update(
-                {
-                    DeviceAttributes.progress: phase,
-                    DeviceAttributes.error_code: int.from_bytes(
-                        body[TOSHIBA_ERROR : TOSHIBA_ERROR + 2],
-                        "little",
-                    ),
-                    DeviceAttributes.door_open: bool(flags & 0x01),
-                    DeviceAttributes.remain_time_adjust: bool(flags & 0x02),
-                    DeviceAttributes.drain_filter_clean: bool(flags & 0x04),
-                    DeviceAttributes.tub_water_exist: bool(flags & 0x20),
-                    DeviceAttributes.over_capacity: bool(flags & 0x40),
-                },
+                {attr: bool(flags & mask) for attr, mask in TOSHIBA_DB24_FLAGS.items()},
             )
             # machine_status can stay at 0x50 across an entire cycle.
             if base_status.machine_status == TOSHIBA_POP_UP and phase:

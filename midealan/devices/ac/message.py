@@ -92,9 +92,6 @@ E0_PM25_OFFSET = 17
 E0_TVOC_OFFSET = 19
 E0_NOTIFY_TVOC_OFFSET = 21
 AIR_READING_SIZE = 2
-# E0 means iECO on other families. Only these Lua profiles define tvoc_density.
-E0_AIR_MODELS = frozenset({"22013279", "22013303", "220F4047"})
-E0_NOTIFY_AIR_MODELS = frozenset({"22019061", "22040079"})
 BB_INDOOR_PM25_INDEX = 24
 BB_INDOOR_TVOC_INDEX = 26
 BB_INDOOR_CO2_INDEX = 28
@@ -994,9 +991,12 @@ COMMON_TAGS: frozenset[int] = frozenset(
         CapabilityTag.fresh_air_2,  # 0x004B
         CapabilityTag.wind_around,  # 0x0059
         CapabilityTag.jet_cool,  # 0x0067
+        CapabilityTag.indoor_co2,  # 0x0073
         CapabilityTag.cool_power_saving,  # 0x0089
         CapabilityTag.out_silent,  # 0x00CD
+        CapabilityTag.e0_query,  # 0x00E0
         CapabilityTag.ieco,  # 0x00E3
+        CapabilityTag.pm25_value,  # 0x020B
         CapabilityTag.anion,  # 0x021E
         CapabilityTag.sound,  # 0x022C
     },
@@ -1081,10 +1081,8 @@ _AIR_RECORD_QUERY_TAGS: tuple[int, ...] = (
 # bound reported for other families in #1031.
 _B1_MAX_PROPERTIES_PER_BATCH = 9
 
-# Number of dynamic capability-property batches (PropertiesCapsQuery + ...1).
-# Two batches cover the current collectable capability pool (PROPERTIES_TAGS
-# minus the default properties) with headroom for future property tags.
-_B1_MAX_CAPABILITY_BATCHES = 2
+# Cover all 19 non-default properties at nine tags per request.
+_B1_MAX_CAPABILITY_BATCHES = 3
 
 
 def format_property_tags(tags: "list[int] | tuple[int, ...]") -> str:
@@ -1130,7 +1128,7 @@ class PropertiesDefaultQuery(MessageACBase):
 class _PropertiesCapsQueryBase(MessageACBase):
     """Base class for capability-based properties queries.
 
-    Subclasses (PropertiesCapsQuery, PropertiesCapsQuery1) query capability-based
+    Subclasses query capability-based
     properties in separate batches to prevent an unsupported property from
     suppressing default properties.
     """
@@ -1212,8 +1210,8 @@ class PropertiesCapsQuery1(_PropertiesCapsQueryBase):
     """Second dynamic capability properties query batch."""
 
 
-class PropertiesAirQualityQuery(_PropertiesCapsQueryBase):
-    """Isolate optional sensor tags from the default B1 property batch."""
+class PropertiesCapsQuery2(_PropertiesCapsQueryBase):
+    """Third dynamic capability properties query batch."""
 
 
 class PropertiesAirQuery(_PropertiesCapsQueryBase):
@@ -2103,29 +2101,19 @@ def _air_reading(data: bytearray, offset: int) -> int | None:
 class PropertiesBody(NewProtocolMessageBody):
     """AC Bx message body. body[0] b0/b1, body[1] propertyNumber, cursor 2."""
 
-    def _parse_air_quality(self, params: dict[int, bytearray], model: str) -> None:
+    def _parse_air_quality(self, params: dict[int, bytearray]) -> None:
         """Read measured values only. A0 and 0x7e also use CO2 bytes for filter time."""
         e0 = params.get(CapabilityTag.e0_query)
         if e0 is not None:
-            if model in E0_AIR_MODELS and len(e0) >= E0_TVOC_OFFSET + AIR_READING_SIZE:
+            # E0 also carries shorter iECO data. Match the known density layouts.
+            if len(e0) == E0_TVOC_OFFSET + AIR_READING_SIZE:
                 self.indoor_pm25 = _air_reading(e0, E0_PM25_OFFSET)
                 self.indoor_tvoc = _air_reading(e0, E0_TVOC_OFFSET)
             elif (
-                model in E0_NOTIFY_AIR_MODELS
-                and self.body_type == ListTypes.B5
-                and len(e0) >= E0_NOTIFY_TVOC_OFFSET + AIR_READING_SIZE
+                self.body_type == ListTypes.B5
+                and len(e0) == E0_NOTIFY_TVOC_OFFSET + AIR_READING_SIZE
             ):
                 self.indoor_tvoc = _air_reading(e0, E0_NOTIFY_TVOC_OFFSET)
-
-        # 22019023 fresh_air_current_co2 follows the on/off thresholds.
-        fresh = params.get(CapabilityTag.fresh_air_1)
-        if (
-            model == "22019023"
-            and fresh is not None
-            and len(fresh) == FRESH_AIR_1_RECORD_LENGTH
-            and fresh[0] in {AIR_RECORD_POWER_OFF, AIR_RECORD_POWER_ON}
-        ):
-            self.indoor_co2 = _air_reading(fresh, CURRENT_CO2_OFFSET)
 
         # Dedicated Lua pm25_value and indoor_co2 records take precedence.
         pm25 = params.get(CapabilityTag.pm25_value)
@@ -2210,6 +2198,8 @@ class PropertiesBody(NewProtocolMessageBody):
                 and len(record) == FRESH_AIR_1_RECORD_LENGTH
             ):
                 self.fresh_air_1_tail = bytes(record[FRESH_AIR_LENGTH:])
+                # Lua fresh_air_current_co2 follows the two thresholds.
+                self.indoor_co2 = _air_reading(record, CURRENT_CO2_OFFSET)
             if record[AIR_RECORD_SPEED_INDEX] not in AIR_RECORD_SPEEDS:
                 if tag == CapabilityTag.fresh_air_1:
                     self.fresh_air_1_power = record[0]
@@ -2225,7 +2215,6 @@ class PropertiesBody(NewProtocolMessageBody):
         self,
         body: bytearray,
         new_protocol_temperature: bool = False,
-        air_quality_model: str = "",
     ) -> None:
         """Initialize AC BX message body."""
         super().__init__(body)
@@ -2256,7 +2245,7 @@ class PropertiesBody(NewProtocolMessageBody):
             self.fresh_air_power = data[0] > 0
             self.fresh_air_fan_speed = data[1]
         self._parse_air_records(params)
-        self._parse_air_quality(params, air_quality_model)
+        self._parse_air_quality(params)
         if CapabilityTag.wind_lr_angle in params:
             self.wind_lr_angle = params[CapabilityTag.wind_lr_angle][0]
         if CapabilityTag.wind_ud_angle in params:
@@ -3286,7 +3275,6 @@ class MessageACResponse(MessageResponse):
         bb_airflow: bool = False,
         standard_controls: bool = True,
         bb_settings_known: bool = False,
-        air_quality_model: str = "",
         standard_fresh_air: bool = False,
     ) -> None:
         """Initialize AC message response."""
@@ -3344,7 +3332,6 @@ class MessageACResponse(MessageResponse):
                 PropertiesBody(
                     super().body,
                     new_protocol_temperature,
-                    air_quality_model,
                 ),
             )
         # dataType 0x02 and messageBytes[0] 0xC0

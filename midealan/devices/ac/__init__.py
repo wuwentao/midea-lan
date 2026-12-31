@@ -37,8 +37,6 @@ from .message import (
     BB_WIND,
     BB_WIRED_FOLLOW_ME_MASK,
     BREEZE_MODE_CODES,
-    E0_AIR_MODELS,
-    E0_NOTIFY_AIR_MODELS,
     FRESH_AIR_1_RECORD_LENGTH,
     FRESH_AIR_LENGTH,
     CapabilitiesAdditionalQuery,
@@ -56,10 +54,10 @@ from .message import (
     MessageSubProtocolSet,
     PowerFormats,
     PowerQuery,
-    PropertiesAirQualityQuery,
     PropertiesAirQuery,
     PropertiesCapsQuery,
     PropertiesCapsQuery1,
+    PropertiesCapsQuery2,
     PropertiesDefaultQuery,
     PropertiesSet,
     StateQuery,
@@ -90,10 +88,10 @@ BB_STANDARD_FRESH_AIR_WRITE_GRACE_PERIOD = 5.0
 ACQuery = (
     SubProtocolQuery
     | StateQuery
-    | PropertiesAirQualityQuery
     | PropertiesDefaultQuery
     | PropertiesCapsQuery
     | PropertiesCapsQuery1
+    | PropertiesCapsQuery2
     | PowerQuery
     | HumidityQuery
     | GroupZeroQuery
@@ -254,7 +252,6 @@ C0_TEMPERATURE_DIVISOR = 2
 C0_TEMPERATURE_DECIMAL_FACTOR = 0.1
 
 
-AIR_QUALITY_MODELS = E0_AIR_MODELS | E0_NOTIFY_AIR_MODELS | {"22019023"}
 AIR_QUALITY_ATTRIBUTES = (
     DeviceAttributes.indoor_pm25,
     DeviceAttributes.indoor_tvoc,
@@ -817,9 +814,6 @@ class MideaACDevice(MideaDevice):
         self._uses_new_protocol_temperature = self._matches_model_identifier(
             NEW_PROTOCOL_TEMPERATURE_MODELS,
         )
-        self._air_quality_model = (
-            self.sn8 if self.sn8 in AIR_QUALITY_MODELS else str(self.model)
-        )
         # Once 0x7e-derived temperatures are seen, ignore stale C0 temperature
         # fields to avoid brief UI flicker caused by query ordering.
         self._prefer_new_protocol_temperature: bool = False
@@ -1053,7 +1047,11 @@ class MideaACDevice(MideaDevice):
             # One class per dynamic batch, in order. Their count defines the
             # capacity (_B1_MAX_CAPABILITY_BATCHES); extend both lists together
             # to add headroom for future property tags.
-            batch_classes = (PropertiesCapsQuery, PropertiesCapsQuery1)
+            batch_classes = (
+                PropertiesCapsQuery,
+                PropertiesCapsQuery1,
+                PropertiesCapsQuery2,
+            )
             for index in range(num_batches):
                 start = index * _B1_MAX_PROPERTIES_PER_BATCH
                 subset = all_caps_properties[
@@ -1087,24 +1085,6 @@ class MideaACDevice(MideaDevice):
             _LOGGER.debug(
                 "[%s] No capability properties to query (default properties only)",
                 self._device_id,
-            )
-
-        # Unsupported B1 tags can suppress the entire reply. Keep the optional
-        # sensor query separate, and never probe E0 on iECO controllers.
-        caps = self.capabilities
-        air_tags = [
-            int(tag)
-            for tag in (CapabilityTag.pm25_value, CapabilityTag.indoor_co2)
-            if caps.get(tag.name)
-        ]
-        if self._air_quality_model in E0_AIR_MODELS and caps.get("e0_query", True):
-            air_tags.append(CapabilityTag.e0_query)
-        if air_tags:
-            queries.append(
-                PropertiesAirQualityQuery(
-                    self._message_protocol_version,
-                    properties_subset=air_tags,
-                ),
             )
 
         # Append the isolated purify/humidify air query for models that need
@@ -1331,7 +1311,6 @@ class MideaACDevice(MideaDevice):
                 and not self._model_capabilities.has_standard_bb_fresh_air
             ),
             bb_settings_known=self._bb_settings is not None,
-            air_quality_model=self._air_quality_model,
             standard_fresh_air=(self._model_capabilities.has_standard_bb_fresh_air),
         )
         self._fix_c0_temperature(message)
@@ -1433,7 +1412,7 @@ class MideaACDevice(MideaDevice):
                 int(message.fresh_air_fan_speed),
             )
         # Empty X10 slots are common on controllers without an air sensor.
-        # Register each channel independently and retain later zero readings.
+        # Explicit property records can report zero even on the first update.
         for channel in AIR_QUALITY_ATTRIBUTES:
             reading = getattr(message, channel, None)
             if isinstance(reading, int) and (

@@ -3095,11 +3095,11 @@ class TestMideaACDevice:
             send.assert_not_called()
 
     @patch.object(MessageACBase, "_message_serial", 0)
-    def test_bb_ventilation_modes(self) -> None:
+    def test_bb_fresh_air_ventilation_modes(self) -> None:
         """Round-trip the plugin modes while preserving power, speed and other flags."""
         device = self._make_device("24296529", 1)
-        assert not self._make_device("test", 1).ventilation_modes
-        attr = DeviceAttributes.ventilation_mode
+        assert not self._make_device("test", 1).fresh_air_ventilation_modes
+        attr = DeviceAttributes.fresh_air_ventilation_mode
         with patch.object(device, "build_send") as send:
             device.set_attribute(attr, "recirculation")
             send.assert_not_called()
@@ -3121,7 +3121,7 @@ class TestMideaACDevice:
             "recirculation": (5, 0x18),
             "auto": (4, 0x18),
         }
-        assert set(device.ventilation_modes) == set(modes)
+        assert set(device.fresh_air_ventilation_modes) == set(modes)
         with patch.object(
             MideaDevice,
             "_build_send",
@@ -3140,7 +3140,7 @@ class TestMideaACDevice:
                 body[21] = code
                 assert device.process_message(self._response(body))[attr] == name
 
-    def test_ventilation_snapshot_across_expiry(self) -> None:
+    def test_fresh_air_ventilation_snapshot_across_expiry(self) -> None:
         """An ignored status can refresh unrelated flags but not exhaust strength."""
         device = self._make_device("24296529", 1)
         body = bytearray(30)

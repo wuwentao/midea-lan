@@ -30,12 +30,12 @@ from .message import (
     B5_BREEZE_MODE_SUPPORTED,
     BB_AIRFLOW_DIRECTION_CODES,
     BB_DRY_MODES,
+    BB_FRESH_AIR_VENTILATION_MODES,
     BB_NEW_WIND_MACHINE_MASK,
     BB_STANDARD_FRESH_AIR_DEFAULT_SPEED,
     BB_STANDARD_FRESH_AIR_OFF,
     BB_STANDARD_FRESH_AIR_ON,
     BB_SWITCHES,
-    BB_VENTILATION_MODES,
     BB_WIND,
     BB_WIRED_FOLLOW_ME_MASK,
     BB_X20_EXTENSION_MASKS,
@@ -184,7 +184,7 @@ class DeviceAttributes(StrEnum):
     fresh_air_power = "fresh_air_power"
     fresh_air_fan_speed = "fresh_air_fan_speed"
     fresh_air_mode = "fresh_air_mode"
-    ventilation_mode = "ventilation_mode"
+    fresh_air_ventilation_mode = "fresh_air_ventilation_mode"
     fresh_air_1 = "fresh_air_1"
     fresh_air_2 = "fresh_air_2"
     fresh_air_exhaust_power = "fresh_air_exhaust_power"
@@ -927,13 +927,13 @@ class MideaACDevice(MideaDevice):
         return self._dry_modes.copy()
 
     @property
-    def ventilation_modes(self) -> list[str]:
+    def fresh_air_ventilation_modes(self) -> list[str]:
         """Offer inner circulation only when X10 advertises has_inner_cycle."""
         if not self._model_capabilities.bb_control_masks:
             return []
         return [
             name
-            for name in BB_VENTILATION_MODES
+            for name in BB_FRESH_AIR_VENTILATION_MODES
             if name != "recirculation" or self._has_inner_cycle
         ]
 
@@ -1444,14 +1444,17 @@ class MideaACDevice(MideaDevice):
             ignore_standard_fresh_air = self._ignore_stale_standard_fresh_air(
                 bool(message.fresh_air_power),
                 int(message.fresh_air_fan_speed),
-                getattr(message, "ventilation_mode", None),
+                getattr(message, "fresh_air_ventilation_mode", None),
             )
             if not ignore_standard_fresh_air and hasattr(
                 message,
                 "bb_control_extension",
             ):
                 data = vars(message)
-                self._attributes.setdefault(DeviceAttributes.ventilation_mode, None)
+                self._attributes.setdefault(
+                    DeviceAttributes.fresh_air_ventilation_mode,
+                    None,
+                )
                 self._bb_fresh_air_mode = cast("int", data["bb_fresh_air_mode"])
                 # Keep the unreported suffix across partial X20 replies.
                 extension = cast("bytes", data["bb_control_extension"])
@@ -1469,7 +1472,7 @@ class MideaACDevice(MideaDevice):
                 continue
             if hasattr(message, str(attr)):
                 if ignore_standard_fresh_air and attr in {
-                    DeviceAttributes.ventilation_mode,
+                    DeviceAttributes.fresh_air_ventilation_mode,
                     DeviceAttributes.fresh_air_power,
                     DeviceAttributes.fresh_air_fan_speed,
                 }:
@@ -2229,9 +2232,13 @@ class MideaACDevice(MideaDevice):
             message.fresh_air_mode = self._bb_fresh_air_mode
             # A stale report may update shared flags but cannot replace the
             # strength bit belonging to the last accepted ventilation mode.
-            mode = mode or self._attributes.get(DeviceAttributes.ventilation_mode)
+            mode = mode or self._attributes.get(
+                DeviceAttributes.fresh_air_ventilation_mode,
+            )
             if mode is not None:
-                message.fresh_air_mode, mask, bits = BB_VENTILATION_MODES[mode]
+                message.fresh_air_mode, mask, bits = BB_FRESH_AIR_VENTILATION_MODES[
+                    mode
+                ]
                 message.bb_aux_flags = (message.bb_aux_flags & ~mask) | bits
             message.bb_control_extension = bytes(self._bb_control_extension)
             message.bb_aux_flags &= ~BB_NEW_WIND_MACHINE_MASK
@@ -2304,7 +2311,9 @@ class MideaACDevice(MideaDevice):
             raise MideaLanError(
                 "Fresh-air state is unknown; wait for the initial X11 status",
             )
-        mode = cmd.requested_ventilation_mode or (current[2] if current else None)
+        mode = cmd.requested_fresh_air_ventilation_mode or (
+            current[2] if current else None
+        )
         self._apply_standard_fresh_air(cmd, power, speed, mode)
 
         def confirm_write() -> None:
@@ -2321,7 +2330,9 @@ class MideaACDevice(MideaDevice):
         super().build_send(
             cmd,
             query,
-            confirm_write if requested or cmd.requested_ventilation_mode else on_sent,
+            confirm_write
+            if requested or cmd.requested_fresh_air_ventilation_mode
+            else on_sent,
         )
 
     def _limit_bb_fresh_air_speed(self, speed: int) -> int:
@@ -3155,10 +3166,10 @@ class MideaACDevice(MideaDevice):
                         mode=self._display_toggle_mode(),
                     )
                     message.prompt_tone = self._attributes[DeviceAttributes.prompt_tone]
-            elif attr == DeviceAttributes.ventilation_mode:
-                if value in self.ventilation_modes:
+            elif attr == DeviceAttributes.fresh_air_ventilation_mode:
+                if value in self.fresh_air_ventilation_modes:
                     message = self.make_subprotocol_message_set()
-                    message.requested_ventilation_mode = str(value)
+                    message.requested_fresh_air_ventilation_mode = str(value)
             elif self._model_capabilities.has_standard_bb_fresh_air and attr in {
                 DeviceAttributes.fresh_air_power,
                 DeviceAttributes.fresh_air_fan_speed,

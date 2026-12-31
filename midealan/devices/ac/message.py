@@ -71,7 +71,7 @@ BB_INNER_CYCLE_INDEX = 87
 BB_INNER_CYCLE_MASK = 0x10
 # FreshAirPage.js combines Lua fresh_air_mode (byte 15) with byte 4
 # wind_strength / exhaust_strength. Each entry is (mode, mask, bits).
-BB_VENTILATION_MODES = {
+BB_FRESH_AIR_VENTILATION_MODES = {
     "heat_exchange": (1, 0, 0),
     "gentle_intake": (2, 0x04, 0),
     "rapid_intake": (2, 0x04, 0x04),
@@ -1363,7 +1363,7 @@ class MessageSubProtocolSet(MessageSubProtocol):
         self.fresh_air_mode = BB_STANDARD_FRESH_AIR_ON
         self.fresh_air_fan_speed = BB_STANDARD_FRESH_AIR_DEFAULT_SPEED
         # A missing speed preserves the latest value when the stream writes.
-        self.requested_ventilation_mode: str | None = None
+        self.requested_fresh_air_ventilation_mode: str | None = None
         self.requested_fresh_air: tuple[bool, int | None] | None = None
         self.bb_control_extension = b""
 
@@ -3027,10 +3027,14 @@ class SubProtocolBody(MessageBody):
                         self.bb_aux_flags & BB_NEW_WIND_MACHINE_MASK,
                     )
                     self.bb_fresh_air_mode = mode
-                    self.ventilation_mode = next(
+                    self.fresh_air_ventilation_mode = next(
                         (
                             name
-                            for name, (code, mask, bits) in BB_VENTILATION_MODES.items()
+                            for name, (
+                                code,
+                                mask,
+                                bits,
+                            ) in BB_FRESH_AIR_VENTILATION_MODES.items()
                             if code == mode and self.bb_aux_flags & mask == bits
                         ),
                         None,

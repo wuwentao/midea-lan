@@ -41,6 +41,11 @@ from midealan.cloud import (
 )
 from midealan.exceptions import CloudAuthError, CloudError, ElementMissing
 from midealan.security import MeijuCloudSecurity, ToshibaIOLifeSecurity
+from midealan.setup_diagnostics import (
+    CloudErrorCode,
+    SetupStage,
+    capture_connection_errors,
+)
 
 # ``CloudSecurity.get_udp_id(100, method)``. Hard-coded on purpose: deriving them
 # with the same helper the implementation calls would not catch a request that
@@ -4292,3 +4297,86 @@ async def test_direct_relay_timeout_is_not_replayed(suffix: str) -> None:
         is None
     )
     session.request.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("app", ["SmartHome", "Midea Air"])
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (TimeoutError(), "cloud_timeout"),
+        (ClientConnectionError(), "cloud_unavailable"),
+        (b"not-json", "cloud_invalid_response"),
+        (b'{"code":9999,"errorCode":9999}', "cloud_api_error"),
+        (b'{"code":0,"errorCode":0,"data":{"tokenlist":[]}}', "token_unavailable"),
+    ],
+)
+async def test_lookup_diagnostics(
+    app: str,
+    result: bytes | Exception,
+    expected: str,
+) -> None:
+    """Keep cloud transport, business and empty lookup results separate."""
+    response = Mock()
+    response.read = AsyncMock(return_value=result)
+    session = Mock()
+    session.request = AsyncMock(
+        return_value=response,
+        side_effect=result if isinstance(result, Exception) else None,
+    )
+    cloud = get_midea_cloud(app, session, "account", "password")
+    assert cloud is not None
+    with capture_connection_errors() as attempts:
+        assert await cloud.get_cloud_keys(100) == {}
+    assert [error.method for error in attempts] == [1, 2, 0]
+    assert all(error.code == expected for error in attempts)
+    if expected == "cloud_timeout":
+        assert cloud.login_failure.code == "cloud_timeout"
+        failure = cloud.request_failure(
+            SetupStage.CLOUD_QUERY,
+            CloudErrorCode.CLOUD_QUERY_FAILED,
+        )
+        assert failure.code == "cloud_query_timeout"
+    if expected == "cloud_api_error":
+        assert attempts[0].cloud_error_code == 9999
+    if isinstance(result, Exception):
+        assert (
+            cloud.request_failure(
+                SetupStage.CLOUD_LOGIN,
+                CloudErrorCode.CLOUD_LOGIN_FAILED,
+            ).code
+            == expected
+        )
+
+
+@pytest.mark.asyncio
+async def test_validate_bulk_lookup() -> None:
+    """Malformed credentials cannot abort the rest of a scan."""
+    cloud = get_midea_cloud("SmartHome", Mock(), "account", "password")
+    assert cloud is not None
+    entries = [
+        {"udpId": UDP_IDS[1], "token": "malformed", "key": "aa"},
+        {"udpId": UDP_IDS[0], "token": "bb", "key": "aa"},
+    ]
+    with (
+        patch.object(cloud, "_api_request", return_value={"tokenlist": entries}),
+        capture_connection_errors() as attempts,
+    ):
+        assert await cloud.get_cloud_keys(100, validate=True) == {
+            0: {"token": "bb", "key": "aa"},
+        }
+    assert attempts[0].code == "token_invalid"
+
+
+@pytest.mark.asyncio
+async def test_bulk_validation_is_opt_in() -> None:
+    """Existing bulk callers keep their results before and after a strict scan."""
+    cloud = get_midea_cloud("SmartHome", Mock(), "account", "password")
+    original = {"token": "legacy-token", "key": "legacy-key"}
+    response = {"tokenlist": [{"udpId": UDP_IDS[1], **original}]}
+    with patch.object(cloud, "_api_request", return_value=response):
+        assert await cloud.get_cloud_keys(100) == {1: original}
+        with capture_connection_errors() as attempts:
+            assert await cloud.get_cloud_keys(100, validate=True) == {}
+        assert attempts[0].code == "token_invalid"
+        assert await cloud.get_cloud_keys(100) == {1: original}

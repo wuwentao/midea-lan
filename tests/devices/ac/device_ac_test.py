@@ -13,6 +13,7 @@ from midealan.crc8 import calculate
 from midealan.device import MideaDevice
 from midealan.devices.ac import (
     CAPABILITY_QUERY_RETRY_INTERVAL,
+    DRY_MODE,
     DeviceAttributes,
     MideaACDevice,
 )
@@ -1413,6 +1414,25 @@ class TestMideaACDevice:
             assert message.independent_ptc is False
             assert message.power is True
             assert message.mode == 4  # HEAT_MODE
+
+    def test_aux_heat_mode_refreshes_limits_when_forcing_heat(self) -> None:
+        """A forced HEAT transition also refreshes mode-dependent limits."""
+        with (
+            patch.object(self.device, "build_send"),
+            patch.object(
+                self.device,
+                "_refresh_temperature_limits_after_mode_change",
+                return_value={"min_temperature": 18},
+            ) as refresh_limits,
+            patch.object(self.device, "update_all") as update_all,
+        ):
+            self.device.set_attribute(
+                DeviceAttributes.aux_heat_mode.value,
+                "aux_heat",
+            )
+
+        refresh_limits.assert_called_once_with(0, 4)
+        assert update_all.call_args.args[0]["min_temperature"] == 18
 
     def test_set_aux_heat_mode_from_dry_clears_dry_and_fan(self) -> None:
         """Forcing heat from DRY clears the dry flag and forces fan to AUTO."""
@@ -4004,6 +4024,37 @@ class TestMideaACDevice:
             assert message.power
             self.device._used_subprotocol = True
             self.device.set_target_temperature(22.5, 1)
+
+    @pytest.mark.parametrize("setter", ["attribute", "temperature"])
+    def test_mode_change_clears_dry_state_for_follow_up_full_write(
+        self,
+        setter: str,
+    ) -> None:
+        """Both mode entry points must keep the next full frame in sync."""
+        self.device._attributes[DeviceAttributes.mode] = DRY_MODE
+        self.device._attributes[DeviceAttributes.dry] = True
+        self.device._attributes[DeviceAttributes.fan_speed] = 40
+
+        with patch.object(self.device, "build_send") as mock_build_send:
+            if setter == "attribute":
+                self.device.set_attribute(DeviceAttributes.mode.value, 4)
+            else:
+                self.device.set_target_temperature(22, 4)
+
+            first_message = mock_build_send.call_args[0][0]
+            assert first_message.mode == 4
+            assert first_message.dry is False
+            assert first_message.fan_speed == 102
+            assert self.device.attributes[DeviceAttributes.dry] is False
+            assert self.device.attributes[DeviceAttributes.fan_speed] == 102
+
+            # A second full-state write before the next device report must not
+            # restore the stale DRY flag or the pre-transition fan speed.
+            self.device.set_target_temperature(21, None)
+            follow_up = mock_build_send.call_args[0][0]
+            assert follow_up.dry is False
+            assert follow_up.fan_speed == 102
+            assert follow_up.mode == 4
 
     def test_process_message_ignores_stale_c0_temperatures_after_new_protocol(
         self,

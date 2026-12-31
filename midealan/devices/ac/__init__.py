@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Unpack, cast
 
 from midealan.const import MAX_BYTE_VALUE, DeviceType
 from midealan.device import MideaDevice, MideaDeviceInitKwargs, _running_loop
-from midealan.devices import AC_BB_X20_LENGTHS
 from midealan.exceptions import MideaLanError
 from midealan.message import (
     ListTypes,
@@ -345,6 +344,12 @@ CENTRAL_AC_BB_AIRFLOW_CAPABILITIES = ACModelCapabilities(
     uses_bb_protocol=True,
     has_bb_airflow=True,
 )
+# The X11 status length does not identify the Lua X20 control layout.
+BB_X20_51_FRESH_AIR_CAPABILITIES = ACModelCapabilities(
+    uses_bb_protocol=True,
+    has_standard_bb_fresh_air=True,
+    bb_control_masks=BB_X20_EXTENSION_MASKS[51],
+)
 # These BB fields use model-specific offsets and command payloads observed on
 # exact model/subtype pairs. Keep unrelated devices hidden from attributes and
 # commands whose bytes may have a different meaning on other firmware.
@@ -354,14 +359,13 @@ AC_MODEL_CAPABILITIES = {
     ("22396563", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
     ("22396569", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
     ("22396923", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
-    **{
-        identity: ACModelCapabilities(
-            uses_bb_protocol=True,
-            has_standard_bb_fresh_air=True,
-            bb_control_masks=BB_X20_EXTENSION_MASKS[length],
-        )
-        for identity, length in AC_BB_X20_LENGTHS.items()
-    },
+    ("24296529", 0): BB_X20_51_FRESH_AIR_CAPABILITIES,
+    ("24296529", 1): BB_X20_51_FRESH_AIR_CAPABILITIES,
+    ("24296693", 1): ACModelCapabilities(
+        uses_bb_protocol=True,
+        has_standard_bb_fresh_air=True,
+        bb_control_masks=BB_X20_EXTENSION_MASKS[66],
+    ),
     ("22396713", 1): ACModelCapabilities(
         uses_bb_protocol=True,
         has_standard_bb_fresh_air=True,

@@ -69,6 +69,277 @@ _LOGIN_LOCKS: WeakKeyDictionary[
     WeakValueDictionary[tuple[str, str, str], Lock],
 ] = WeakKeyDictionary()
 
+# SmartHome and TSmartLife setting/region.js use countryCode and area from
+# /v1/support/areas/retrive. English labels for offline use.  # codespell:ignore
+COUNTRY_CODES: tuple[tuple[str, str], ...] = (
+    ("AF", "Afghanistan"),
+    ("AX", "Aland Islands"),
+    ("AL", "Albania"),
+    ("DZ", "Algeria"),
+    ("AS", "American Samoa"),
+    ("AD", "Andorra"),
+    ("AO", "Angola"),
+    ("AI", "Anguilla"),
+    ("AQ", "Antarctica"),
+    ("AG", "Antigua and Barbuda"),
+    ("AR", "Argentina"),
+    ("AM", "Armenia"),
+    ("AW", "Aruba"),
+    ("AC", "Ascension Island"),
+    ("AU", "Australia"),
+    ("AT", "Austria"),
+    ("AZ", "Azerbaijan"),
+    ("BS", "Bahamas"),
+    ("BH", "Bahrain"),
+    ("BD", "Bangladesh"),
+    ("BB", "Barbados"),
+    ("BY", "Belarus"),
+    ("BE", "Belgium"),
+    ("BZ", "Belize"),
+    ("BJ", "Benin"),
+    ("BM", "Bermuda"),
+    ("BT", "Bhutan"),
+    ("BO", "Bolivia"),
+    ("BA", "Bosnia and Herzegovina"),
+    ("BW", "Botswana"),
+    ("BV", "Bouvet Island"),
+    ("BR", "Brazil"),
+    ("IO", "British Indian Ocean Territory"),
+    ("BN", "Brunei"),
+    ("BG", "Bulgaria"),
+    ("BF", "Burkina Faso"),
+    ("BI", "Burundi"),
+    ("KH", "Cambodia"),
+    ("CM", "Cameroon"),
+    ("CA", "Canada"),
+    ("IC", "Canary Islands"),
+    ("CV", "Cape Verde"),
+    ("KY", "Cayman Islands"),
+    ("EA", "Ceuta and Melilla"),
+    ("TD", "Chad"),
+    ("CL", "Chile"),
+    ("CX", "Christmas Island"),
+    ("CP", "Clipperton Island"),
+    ("CC", "Cocos (Keeling) Islands"),
+    ("CO", "Colombia"),
+    ("KM", "Comoros"),
+    ("CG", "Congo-Brazzaville"),
+    ("CD", "Congo-Kinshasa"),
+    ("CK", "Cook Islands"),
+    ("CR", "Costa Rica"),
+    ("HR", "Croatia"),
+    ("CU", "Cuba"),
+    ("CW", "Curacao"),
+    ("CY", "Cyprus"),
+    ("CZ", "Czech Republic"),
+    ("CI", "Côte d'Ivoire"),
+    ("DK", "Denmark"),
+    ("DG", "Diego Garcia"),
+    ("DJ", "Djibouti"),
+    ("DM", "Dominica"),
+    ("DO", "Dominican Republic"),
+    ("BQ", "Dutch Caribbean"),
+    ("EC", "Ecuador"),
+    ("EG", "Egypt"),
+    ("SV", "El Salvador"),
+    ("GQ", "Equatorial Guinea"),
+    ("ER", "Eritrea"),
+    ("EE", "Estonia"),
+    ("SZ", "Eswatini"),
+    ("ET", "Ethiopia"),
+    ("FK", "Falkland Islands"),
+    ("FO", "Faroe Islands"),  # codespell:ignore
+    ("FJ", "Fiji"),
+    ("FI", "Finland"),
+    ("FR", "France"),
+    ("GF", "French Guiana"),
+    ("PF", "French Polynesia"),
+    ("TF", "French Southern Territories"),
+    ("GA", "Gabon"),
+    ("GM", "Gambia"),
+    ("GE", "Georgia"),
+    ("DE", "Germany"),
+    ("GH", "Ghana"),
+    ("GI", "Gibraltar"),
+    ("GR", "Greece"),
+    ("GL", "Greenland"),
+    ("GD", "Grenada"),
+    ("GP", "Guadeloupe"),
+    ("GU", "Guam"),
+    ("GT", "Guatemala"),
+    ("GG", "Guernsey"),
+    ("GN", "Guinea"),
+    ("GW", "Guinea-Bissau"),
+    ("GY", "Guyana"),
+    ("HT", "Haiti"),
+    ("HM", "Heard Island and McDonald Islands"),
+    ("HN", "Honduras"),
+    ("HK", "Hong Kong (China)"),
+    ("HU", "Hungary"),
+    ("IS", "Iceland"),
+    ("IN", "India"),
+    ("ID", "Indonesia"),
+    ("IR", "Iran"),
+    ("IQ", "Iraq"),
+    ("IE", "Ireland"),
+    ("IM", "Isle of Man"),
+    ("IL", "Israel"),
+    ("IT", "Italy"),
+    ("JM", "Jamaica"),
+    ("JP", "Japan"),
+    ("JE", "Jersey"),
+    ("JO", "Jordan"),
+    ("KZ", "Kazakhstan"),
+    ("KE", "Kenya"),
+    ("KI", "Kiribati"),
+    ("XK", "Kosovo"),
+    ("KW", "Kuwait"),
+    ("KG", "Kyrgyzstan"),
+    ("LA", "Laos"),
+    ("LV", "Latvia"),
+    ("LB", "Lebanon"),
+    ("LS", "Lesotho"),
+    ("LR", "Liberia"),
+    ("LY", "Libya"),
+    ("LI", "Liechtenstein"),
+    ("LT", "Lithuania"),
+    ("LU", "Luxembourg"),
+    ("MO", "Macao (China)"),
+    ("MG", "Madagascar"),
+    ("MW", "Malawi"),
+    ("MY", "Malaysia"),
+    ("MV", "Maldives"),
+    ("ML", "Mali"),
+    ("MT", "Malta"),
+    ("MH", "Marshall Islands"),
+    ("MQ", "Martinique"),
+    ("MR", "Mauritania"),
+    ("MU", "Mauritius"),
+    ("YT", "Mayotte"),
+    ("MX", "Mexico"),
+    ("FM", "Micronesia"),
+    ("MD", "Moldova"),
+    ("MC", "Monaco"),
+    ("MN", "Mongolia"),
+    ("ME", "Montenegro"),
+    ("MS", "Montserrat"),
+    ("MA", "Morocco"),
+    ("MZ", "Mozambique"),
+    ("MM", "Myanmar"),
+    ("NA", "Namibia"),
+    ("NR", "Nauru"),
+    ("NP", "Nepal"),
+    ("NL", "Netherlands"),
+    ("NC", "New Caledonia"),
+    ("NZ", "New Zealand"),
+    ("NI", "Nicaragua"),
+    ("NE", "Niger"),
+    ("NG", "Nigeria"),
+    ("NU", "Niue"),
+    ("NF", "Norfolk Island"),
+    ("KP", "North Korea"),
+    ("MK", "North Macedonia"),
+    ("MP", "Northern Mariana Islands"),
+    ("NO", "Norway"),
+    ("OM", "Oman"),
+    ("PK", "Pakistan"),
+    ("PW", "Palau"),
+    ("PS", "Palestine"),
+    ("PA", "Panama"),
+    ("PG", "Papua New Guinea"),
+    ("PY", "Paraguay"),
+    ("PE", "Peru"),
+    ("PH", "Philippines"),
+    ("PN", "Pitcairn Islands"),
+    ("PL", "Poland"),
+    ("PT", "Portugal"),
+    ("PR", "Puerto Rico"),
+    ("QA", "Qatar"),
+    ("RE", "Reunion"),
+    ("RO", "Romania"),
+    ("RU", "Russia"),
+    ("RW", "Rwanda"),
+    ("BL", "Saint Barthelemy"),
+    ("SH", "Saint Helena"),
+    ("KN", "Saint Kitts and Nevis"),
+    ("LC", "Saint Lucia"),
+    ("SX", "Saint Martin (Dutch part)"),
+    ("MF", "Saint Martin (French part)"),
+    ("PM", "Saint Pierre and Miquelon"),
+    ("VC", "Saint Vincent and the Grenadines"),
+    ("WS", "Samoa"),
+    ("SM", "San Marino"),
+    ("ST", "Sao Tome and Principe"),
+    ("SA", "Saudi Arabia"),
+    ("SN", "Senegal"),
+    ("RS", "Serbia"),
+    ("SC", "Seychelles"),
+    ("SL", "Sierra Leone"),
+    ("SG", "Singapore"),
+    ("SK", "Slovakia"),
+    ("SI", "Slovenia"),
+    ("SB", "Solomon Islands"),
+    ("SO", "Somalia"),
+    ("ZA", "South Africa"),
+    ("GS", "South Georgia and the South Sandwich Islands"),
+    ("KR", "South Korea"),
+    ("SS", "South Sudan"),
+    ("ES", "Spain"),
+    ("LK", "Sri Lanka"),
+    ("SD", "Sudan"),
+    ("SR", "Suriname"),
+    ("SJ", "Svalbard and Jan Mayen"),
+    ("SE", "Sweden"),
+    ("CH", "Switzerland"),
+    ("SY", "Syria"),
+    ("TW", "Taiwan (China)"),
+    ("TJ", "Tajikistan"),
+    ("TZ", "Tanzania"),
+    ("TH", "Thailand"),
+    ("CF", "The Central African Republic"),
+    ("TL", "Timor-Leste"),
+    ("TG", "Togo"),
+    ("TK", "Tokelau"),
+    ("TO", "Tonga"),
+    ("TT", "Trinidad and Tobago"),
+    ("TA", "Tristan da Cunha"),
+    ("TN", "Tunisia"),
+    ("TR", "Turkey"),
+    ("TM", "Turkmenistan"),
+    ("TC", "Turks and Caicos Islands"),
+    ("TV", "Tuvalu"),
+    ("UM", "US Minor Outlying Islands"),
+    ("UG", "Uganda"),
+    ("UA", "Ukraine"),
+    ("AE", "United Arab Emirates"),
+    ("GB", "United Kingdom"),
+    ("US", "United States"),
+    ("UY", "Uruguay"),
+    ("UZ", "Uzbekistan"),
+    ("VU", "Vanuatu"),
+    ("VA", "Vatican City"),
+    ("VE", "Venezuela"),
+    ("VN", "Vietnam"),
+    ("VG", "Virgin Islands (British)"),
+    ("VI", "Virgin Islands (U.S.)"),
+    ("WF", "Wallis and Futuna"),
+    ("EH", "Western Sahara"),
+    ("YE", "Yemen"),
+    ("ZM", "Zambia"),
+    ("ZW", "Zimbabwe"),
+)
+COUNTRY_CODE_VALUES = frozenset(code for code, _ in COUNTRY_CODES)
+
+
+def normalize_country_code(value: str | None) -> str | None:
+    """Normalize and validate an optional country-router code."""
+    country_code = (value or "").strip().upper()
+    if country_code in {"", "AUTO"}:
+        return None
+    if country_code not in COUNTRY_CODE_VALUES:
+        raise ValueError(f"Unsupported country code: {country_code}")
+    return country_code
+
 
 def _normalize_model_number(value: object) -> int | str:
     """Keep numeric model numbers numeric and preserve model identifiers."""
@@ -1584,6 +1855,8 @@ class MeijuCloud(MideaCloud):
 class SmartHomeCloud(MideaCloud):
     """MSmart Home Cloud."""
 
+    _router_platform_id = 1
+
     # Narrow the base ``CloudSecurity`` attribute so ``encrypt_account`` (used
     # by ``_re_route``) resolves; the constructor always builds this subclass.
     _security: MSmartCloudSecurity
@@ -1594,6 +1867,7 @@ class SmartHomeCloud(MideaCloud):
         session: ClientSession,
         account: str,
         password: str,
+        country_code: str | None = None,
     ) -> None:
         """Initialize MSmart Cloud."""
         cloud_data = cast("dict[str, Any]", SUPPORTED_CLOUDS[cloud_name])
@@ -1610,6 +1884,7 @@ class SmartHomeCloud(MideaCloud):
             password=password,
             api_url=cloud_data["api_url"],
         )
+        self._country_code = normalize_country_code(country_code)
         self._configured_api_url = self._api_url
         self._auth_base = base64.b64encode(
             f"{self._app_key}:{cloud_data['iot_key']}".encode(
@@ -1681,6 +1956,24 @@ class SmartHomeCloud(MideaCloud):
             )
         ) and (api_url := response.get("masUrl")):
             self._api_url = api_url
+            return
+
+        # Use the app's account country only if both account lookups miss.
+        if self._country_code:
+            response = await self._api_request(
+                endpoint="/v1/unitcenter/router/country",
+                data={
+                    **self._make_general_data(),
+                    "countryCode": self._country_code,
+                    "platformId": self._router_platform_id,
+                },
+            )
+            if response and (api_url := response.get("masUrl")):
+                self._api_url = api_url
+                _LOGGER.debug(
+                    "Country router selected a MAS endpoint for country %s",
+                    self._country_code,
+                )
 
     async def login(self) -> bool:
         """Authenticate to MSmart Cloud."""
@@ -2286,12 +2579,15 @@ class TSmartLifeCloud(SmartHomeCloud):
     of attempting a doomed login with empty credentials.
     """
 
+    _router_platform_id = 2
+
     def __init__(
         self,
         cloud_name: str,
         session: ClientSession,
         account: str,
         password: str,
+        country_code: str | None = None,
     ) -> None:
         """Initialize TSmartLife cloud."""
         cloud_data = cast("dict[str, Any]", SUPPORTED_CLOUDS[cloud_name])
@@ -2307,6 +2603,7 @@ class TSmartLifeCloud(SmartHomeCloud):
             session=session,
             account=account,
             password=password,
+            country_code=country_code,
         )
 
     async def _iter_cloud_keys(
@@ -2452,6 +2749,7 @@ def get_midea_cloud(
     session: ClientSession,
     account: str,
     password: str,
+    country_code: str | None = None,
 ) -> MideaCloud:
     """Get Midea Cloud implementation."""
     if cloud_name not in SUPPORTED_CLOUDS:
@@ -2460,12 +2758,8 @@ def get_midea_cloud(
         )
 
     cloud_data = cast("dict[str, Any]", SUPPORTED_CLOUDS[cloud_name])
-    return cast(
-        "MideaCloud",
-        globals()[cloud_data["class_name"]](
-            cloud_name=cloud_name,
-            session=session,
-            account=account,
-            password=password,
-        ),
-    )
+    common_args = (cloud_name, session, account, password)
+    cloud_class = globals()[cloud_data["class_name"]]
+    if issubclass(cloud_class, SmartHomeCloud):
+        return cast("MideaCloud", cloud_class(*common_args, country_code))
+    return cast("MideaCloud", cloud_class(*common_args))

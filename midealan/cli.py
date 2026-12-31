@@ -22,6 +22,7 @@ from midealan.cloud import (
     get_default_cloud,
     get_midea_cloud,
     get_preset_account_cloud,
+    normalize_country_code,
 )
 from midealan.const import ProtocolVersion
 from midealan.device import (
@@ -187,6 +188,7 @@ class MideaCLI:
             session=self.session,
             account=self.namespace.username,
             password=self.namespace.password,
+            country_code=getattr(self.namespace, "country_code", None),
         )
 
     async def _get_keys(
@@ -512,6 +514,7 @@ class MideaCLI:
             "username": self.namespace.username,
             "password": self.namespace.password,
             "cloud_name": self.namespace.cloud_name,
+            "country_code": self.namespace.country_code,
         }
         json_data = json.dumps(data)
         file = get_config_file_path(not self.namespace.user)
@@ -1056,6 +1059,12 @@ def main() -> NoReturn:
         help=SUPPRESS,
         choices=SUPPORTED_CLOUDS.keys(),
     )
+    common_parser.add_argument(
+        "--country-code",
+        metavar="CODE",
+        help="SmartHome/TSmartLife account region fallback: two-letter app country "
+        "code (e.g. TR) or auto (default, overrides a saved country)",
+    )
 
     # Setup discover parser
     discover_parser = subparsers.add_parser(
@@ -1215,6 +1224,14 @@ def main() -> NoReturn:
             for key, value in config_data.items():
                 if not getattr(namespace, key):
                     setattr(namespace, key, value)
+
+    # Resolve explicit "auto" after merging so it overrides a saved country.
+    try:
+        namespace.country_code = normalize_country_code(namespace.country_code)
+    except (AttributeError, ValueError):
+        parser.error(
+            "--country-code expects auto or a supported two-letter app country code",
+        )
 
     # Run with args
     cli.run(namespace)

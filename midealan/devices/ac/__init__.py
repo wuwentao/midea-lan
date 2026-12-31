@@ -245,15 +245,22 @@ class DeviceAttributes(StrEnum):
     compressor_power = "compressor_power"
 
 
-EXCLUSIVE_MODES = (
+CLIMATE_PRESETS = (
     DeviceAttributes.boost_mode,
-    DeviceAttributes.power_saving,
     DeviceAttributes.sleep_mode,
     DeviceAttributes.frost_protect,
     DeviceAttributes.comfort_mode,
     DeviceAttributes.eco_mode,
 )
+EXCLUSIVE_MODES = (*CLIMATE_PRESETS, DeviceAttributes.power_saving)
 SWING_AXES = (DeviceAttributes.swing_vertical, DeviceAttributes.swing_horizontal)
+STATE_SET_CONTROLS = (
+    *SWING_AXES,
+    DeviceAttributes.natural_wind,
+    DeviceAttributes.smart_eye,
+    DeviceAttributes.anion,
+    DeviceAttributes.temp_fahrenheit,
+)
 BB_FRESH_AIR_SWITCHES = {
     DeviceAttributes.fresh_air_link: "has_fresh_air_link",
     DeviceAttributes.fresh_air_remove_odor: "has_remove_odor",
@@ -2147,6 +2154,8 @@ class MideaACDevice(MideaDevice):
                 if now >= deadline:
                     del self._pending_controls[attr]
                 elif hasattr(message, attr):
+                    if value and attr in EXCLUSIVE_MODES:
+                        self._reset_exclusive_modes(message, attr)
                     setattr(message, attr, value)
 
     def _remember_controls(
@@ -2175,10 +2184,6 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.dry in self._pending_controls
             ):
                 self._remember_controls(message, DeviceAttributes.dry)
-        elif attr == DeviceAttributes.power:
-            if not message.power:
-                self._pending_controls.clear()
-            self._remember_controls(message, DeviceAttributes.power)
         elif attr in EXCLUSIVE_MODES:
             # Carry the requested preset and any preset it actually cancelled.
             changed = (
@@ -2190,10 +2195,11 @@ class MideaACDevice(MideaDevice):
             )
             self._remember_controls(message, *changed)
         elif attr in (
+            DeviceAttributes.power,
             DeviceAttributes.target_temperature,
             DeviceAttributes.fan_speed,
             DeviceAttributes.dry,
-        ) or (isinstance(message, StateSet) and attr in SWING_AXES):
+        ) or (isinstance(message, StateSet) and attr in STATE_SET_CONTROLS):
             # BB swing already has a per-writer guard for each airflow axis.
             self._remember_controls(message, DeviceAttributes(attr))
 
@@ -3257,9 +3263,26 @@ class MideaACDevice(MideaDevice):
             command.wind_lr_angle = 0
         self.build_send(command)
 
+    def clear_climate_preset(self) -> None:
+        """Clear a reported or pending climate preset in one full-state write."""
+        with self._pending_mode_state_lock:
+            now = time.monotonic()
+            for attr in CLIMATE_PRESETS:
+                pending = self._pending_controls.get(attr)
+                active = (
+                    pending[0]
+                    if pending and now < pending[1]
+                    else self._attributes.get(attr)
+                )
+                if active:
+                    self._set_attribute(attr, False)
+                    return
+
     def set_attribute(self, attr: str, value: bool | float | str) -> None:
         """Serialize snapshot, enqueue and intent updates with incoming reports."""
         with self._pending_mode_state_lock:
+            if attr == DeviceAttributes.fan_speed and isinstance(value, str):
+                value = int(value)
             self._set_attribute(attr, value)
 
     def _set_attribute(self, attr: str, value: bool | float | str) -> None:  # noqa: C901

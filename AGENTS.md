@@ -78,16 +78,17 @@ user-facing harnesses.
   (e.g. `tests/devices/ac/message_ac_test.py`). Sample binary payloads live in
   `tests/responses/`. `tests/*` has relaxed ruff/mypy rules (asserts, private access, etc.).
   Added or changed executable code must have 100% Codecov patch coverage.
-- **PR titles and every commit subject must include a scope.** Use Conventional
+- **PR titles must include a scope.** Use Conventional
   Commits `type(scope): summary` or `type(scope)!: summary` for breaking changes.
   For one appliance type, use its lowercase device package name in both repos
   (e.g. `feat(ac): expose indoor CO₂`, `fix(x13): correct fan speed`). Put model
   and subtype limits in the summary or PR body. For shared or multi-device work,
   use the affected component (e.g. `fix(cloud): handle login timeouts` or
   `docs(contributing): clarify PR titles`) and list affected types in the PR body.
-  Check the title and all commit subjects before pushing. Preserve the scope in
-  the squash subject so git-cliff can show it in the changelog and release notes.
-  Verify this even when commitlint and commitizen pass.
+  Use the scoped PR title as the squash subject so git-cliff can show the scope
+  in the changelog and release notes.
+- **Commits** must follow Conventional Commits. The scope is optional on
+  individual commits. Do not rewrite commit history just to add a scope.
   Do not commit directly to `main` (prek `no-commit-to-branch`).
 - Recommended dev environment is **uv + a local `.venv`** (`./scripts/setup.sh` or
   `scripts\setup.ps1`); see `.github/CONTRIBUTING.md`.

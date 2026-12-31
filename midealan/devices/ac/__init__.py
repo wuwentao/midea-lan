@@ -245,6 +245,15 @@ class DeviceAttributes(StrEnum):
     compressor_power = "compressor_power"
 
 
+EXCLUSIVE_MODES = (
+    DeviceAttributes.boost_mode,
+    DeviceAttributes.power_saving,
+    DeviceAttributes.sleep_mode,
+    DeviceAttributes.frost_protect,
+    DeviceAttributes.comfort_mode,
+    DeviceAttributes.eco_mode,
+)
+SWING_AXES = (DeviceAttributes.swing_vertical, DeviceAttributes.swing_horizontal)
 BB_FRESH_AIR_SWITCHES = {
     DeviceAttributes.fresh_air_link: "has_fresh_air_link",
     DeviceAttributes.fresh_air_remove_odor: "has_remove_odor",
@@ -806,6 +815,12 @@ class MideaACDevice(MideaDevice):
         self._pending_mode_state: dict[DeviceAttributes, tuple[bool | int, float]] = {}
         self._pending_mode_state_lock = RLock()
         self._pending_mode_state_generation = 0
+        # An ordinary full-state write can reach the wire before the preceding
+        # status report. Keep desired fields separate from observed attributes.
+        self._pending_controls: dict[
+            DeviceAttributes,
+            tuple[bool | int | float, float],
+        ] = {}
         # Set once a B0/B1/B5 body reports the countdown timers.
         self._timers_in_new_protocol = False
         # Current iECO gear the device reports; echoed back when setting iECO.
@@ -1264,6 +1279,8 @@ class MideaACDevice(MideaDevice):
         self._capability_addition_query_retry_at = None
         with self._breeze_mode_lock:
             self._pending_breeze_mode = None
+        with self._pending_mode_state_lock:
+            self._pending_controls.clear()
 
     def _fix_c0_temperature(self, message: MessageACResponse) -> None:
         """Correct C0 temperature encoding for verified model/subtype pairs."""
@@ -1540,6 +1557,11 @@ class MideaACDevice(MideaDevice):
                     continue
                 value = getattr(message, str(attr))
                 with self._pending_mode_state_lock:
+                    control = self._pending_controls.get(attr)
+                    if control is not None and (
+                        control[0] == value or time.monotonic() >= control[1]
+                    ):
+                        del self._pending_controls[attr]
                     pending = self._pending_mode_state.get(attr)
                     if pending is not None:
                         expected, set_at = pending
@@ -2112,6 +2134,69 @@ class MideaACDevice(MideaDevice):
             return {}
         return self._refresh_temperature_limits()
 
+    def _apply_pending_controls(
+        self,
+        message: StateSet | MessageSubProtocolSet,
+    ) -> None:
+        """Carry only unconfirmed user changes into the next full-state frame."""
+        with self._pending_mode_state_lock:
+            if not self._pending_controls:
+                return
+            now = time.monotonic()
+            for attr, (value, deadline) in self._pending_controls.copy().items():
+                if now >= deadline:
+                    del self._pending_controls[attr]
+                elif hasattr(message, attr):
+                    setattr(message, attr, value)
+
+    def _remember_controls(
+        self,
+        message: StateSet | MessageSubProtocolSet,
+        *fields: DeviceAttributes,
+    ) -> None:
+        """Record explicit fields only; later unrelated writes keep their deadline."""
+        deadline = time.monotonic() + PENDING_MODE_STATE_TIMEOUT
+        for attr in fields:
+            if hasattr(message, attr):
+                self._pending_controls[attr] = (getattr(message, attr), deadline)
+
+    def _remember_attribute(
+        self,
+        message: StateSet | MessageSubProtocolSet,
+        attr: str,
+        previous_mode: int | None,
+    ) -> None:
+        """Include changes implied by the AC's existing mode and preset rules."""
+        if attr == DeviceAttributes.mode:
+            self._pending_controls.pop(DeviceAttributes.power, None)
+            if previous_mode == DRY_MODE:
+                self._remember_controls(message, DeviceAttributes.fan_speed)
+            if self._attributes[DeviceAttributes.dry] or (
+                DeviceAttributes.dry in self._pending_controls
+            ):
+                self._remember_controls(message, DeviceAttributes.dry)
+        elif attr == DeviceAttributes.power:
+            if not message.power:
+                self._pending_controls.clear()
+            self._remember_controls(message, DeviceAttributes.power)
+        elif attr in EXCLUSIVE_MODES:
+            # Carry the requested preset and any preset it actually cancelled.
+            changed = (
+                field
+                for field in EXCLUSIVE_MODES
+                if field == attr
+                or self._attributes.get(field)
+                or field in self._pending_controls
+            )
+            self._remember_controls(message, *changed)
+        elif attr in (
+            DeviceAttributes.target_temperature,
+            DeviceAttributes.fan_speed,
+            DeviceAttributes.dry,
+        ) or (isinstance(message, StateSet) and attr in SWING_AXES):
+            # BB swing already has a per-writer guard for each airflow axis.
+            self._remember_controls(message, DeviceAttributes(attr))
+
     def make_message_set(self) -> StateSet:
         """Midea AC device make message set."""
         message = StateSet(self._message_protocol_version)
@@ -2150,6 +2235,7 @@ class MideaACDevice(MideaDevice):
         if power_on_timer > 0 or power_off_timer > 0:
             message.power_on_timer = power_on_timer
             message.power_off_timer = power_off_timer
+        self._apply_pending_controls(message)
         return message
 
     def make_newprotocol_message_set(
@@ -2280,6 +2366,7 @@ class MideaACDevice(MideaDevice):
         message.sn8_flag = self._bb_sn8_flag
         message.timer = self._bb_timer
         self._refresh_bb_aux_flags(message)
+        self._apply_pending_controls(message)
         return message
 
     def _apply_standard_fresh_air(
@@ -2771,13 +2858,13 @@ class MideaACDevice(MideaDevice):
             )
             return
         minutes = max(int(value), 0)
-        message = self.make_timer_message_set(attr, minutes)
-        if message is None:
-            return
-        self.build_send(message)
-        # Update the cache now: a StateSet sent before the next status reply
-        # would otherwise carry the old value and undo this set.
-        self._attributes[DeviceAttributes(attr)] = minutes
+        with self._pending_mode_state_lock:
+            message = self.make_timer_message_set(attr, minutes)
+            if message is None:
+                return
+            self.build_send(message)
+            # Keep the armed timer in subsequent full-state writes.
+            self._attributes[DeviceAttributes(attr)] = minutes
         self.update_all({str(attr): minutes})
 
     def _make_aux_heat_mode_set(
@@ -2848,14 +2935,20 @@ class MideaACDevice(MideaDevice):
         updates: dict[str, Any] = {
             DeviceAttributes.aux_heating.value: aux_heating,
             DeviceAttributes.aux_heat_mode.value: aux_heat_mode,
-            # Mirror the dry/fan_speed the frame actually carried so a follow-up
-            # write rebuilt from the cache does not resend a stale DRY state.
-            DeviceAttributes.dry.value: bool(message.dry),
-            DeviceAttributes.fan_speed.value: message.fan_speed,
         }
         # Only the aux_heat_mode control forces heat + power on; the legacy
         # aux_heating switch leaves power/mode untouched (force_heat=False).
         if force_heat and aux_heat_mode != AUX_HEAT_MODE_OFF:
+            # Only a forced mode change may reset the fan. A plain heater
+            # toggle must never publish a pending fan speed as confirmed.
+            self._remember_attribute(
+                message,
+                DeviceAttributes.mode,
+                self._attributes[DeviceAttributes.mode],
+            )
+            updates[DeviceAttributes.dry.value] = False
+            if self._attributes[DeviceAttributes.mode] == DRY_MODE:
+                updates[DeviceAttributes.fan_speed.value] = message.fan_speed
             updates[DeviceAttributes.power.value] = True
             updates[DeviceAttributes.mode.value] = HEAT_MODE
         for key, cached in updates.items():
@@ -2964,14 +3057,7 @@ class MideaACDevice(MideaDevice):
         boost/power-saving/sleep/frost-protect/comfort/eco cannot be active at
         the same time, so setting one clears the others on the outgoing frame.
         """
-        if attr not in [
-            DeviceAttributes.boost_mode,
-            DeviceAttributes.power_saving,
-            DeviceAttributes.sleep_mode,
-            DeviceAttributes.frost_protect,
-            DeviceAttributes.comfort_mode,
-            DeviceAttributes.eco_mode,
-        ]:
+        if attr not in EXCLUSIVE_MODES:
             return
         message.boost_mode = False
         if isinstance(message, StateSet):
@@ -3171,8 +3257,12 @@ class MideaACDevice(MideaDevice):
             command.wind_lr_angle = 0
         self.build_send(command)
 
-    def set_attribute(self, attr: str, value: bool | float | str) -> None:  # noqa: C901
-        """Midea AC device set attribute."""
+    def set_attribute(self, attr: str, value: bool | float | str) -> None:
+        """Serialize snapshot, enqueue and intent updates with incoming reports."""
+        with self._pending_mode_state_lock:
+            self._set_attribute(attr, value)
+
+    def _set_attribute(self, attr: str, value: bool | float | str) -> None:  # noqa: C901
         self.reject_toshiba_write()
         if (
             attr == DeviceAttributes.breeze_mode or attr in BREEZE_LEGACY_MODES
@@ -3403,6 +3493,8 @@ class MideaACDevice(MideaDevice):
                 if previous_mode_state is not None:
                     self._restore_pending_mode_state(previous_mode_state)
                 raise
+            if isinstance(message, StateSet | MessageSubProtocolSet):
+                self._remember_attribute(message, attr, previous_mode)
             self._mirror_sent_air_records(message)
             if attr == DeviceAttributes.mode:
                 temperature_limit_updates = (
@@ -3435,6 +3527,14 @@ class MideaACDevice(MideaDevice):
         zone: int | None = None,  # noqa: ARG002
     ) -> None:
         """Midea AC device set target temperature."""
+        with self._pending_mode_state_lock:
+            self._set_target_temperature(target_temperature, mode)
+
+    def _set_target_temperature(
+        self,
+        target_temperature: float,
+        mode: int | None,
+    ) -> None:
         self.reject_toshiba_write()
         message: MessageSubProtocolSet | StateSet = self.make_message_uniq_set()
         message.target_temperature = target_temperature
@@ -3451,6 +3551,11 @@ class MideaACDevice(MideaDevice):
         if mode is not None:
             message.power = True
             message.mode = mode
+            # Mirror set_attribute(mode) when HA supplies mode and setpoint
+            # together. Carrying the old DRY fan into the next write undoes it.
+            message.dry = False
+            if self._attributes[DeviceAttributes.mode] == DRY_MODE:
+                message.fan_speed = 102
             previous_mode_state = self._set_pending_mode_state(mode)
         try:
             self.build_send(message)
@@ -3459,14 +3564,25 @@ class MideaACDevice(MideaDevice):
                 self._restore_pending_mode_state(previous_mode_state)
             raise
 
+        if previous_mode_state is not None:
+            self._remember_attribute(
+                message,
+                DeviceAttributes.mode,
+                previous_mode_state[1],
+            )
+        self._remember_controls(message, DeviceAttributes.target_temperature)
+
     def set_swing(self, swing_vertical: bool, swing_horizontal: bool) -> None:
         """Midea AC device set swing."""
         self.reject_toshiba_write()
-        message: MessageSubProtocolSet | StateSet = self.make_message_uniq_set()
-        if isinstance(message, StateSet) or self._has_bb_airflow:
-            message.swing_vertical = swing_vertical
-            message.swing_horizontal = swing_horizontal
-        self.build_send(message)
+        with self._pending_mode_state_lock:
+            message = self.make_message_uniq_set()
+            if isinstance(message, StateSet) or self._has_bb_airflow:
+                message.swing_vertical = swing_vertical
+                message.swing_horizontal = swing_horizontal
+            self.build_send(message)
+            if isinstance(message, StateSet):
+                self._remember_controls(message, *SWING_AXES)
 
     def set_customize(self, customize: str) -> None:
         """Midea AC device set custommize."""

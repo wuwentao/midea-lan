@@ -183,10 +183,13 @@ first; link the full PR URL from the `midea-lan` PR.
 
 ## Submitting issues and pull requests (AI agents)
 
-Most issues and PRs here are now drafted with an AI agent. The agent MUST drive the
-submission through the repository templates — not around them. Free-form,
-AI-generated issue/PR text that skips the template is the single most common reason
-reports are incomplete and get closed or stalled. Follow these rules:
+Before creating or editing an issue or PR, AI agents must read and follow the
+target repository's `AGENTS.md`. This applies in the GitHub UI, CLI, and API.
+Preserve the template's content, formatting, and order, including field labels,
+instructions, tables, code blocks, and checklists. Keep existing answers when
+editing. For an inapplicable item, retain it and add `N/A` with a specific reason
+in the answer or a separate note. Leave inapplicable checkboxes unchecked.
+Compare the completed submission with the original template before posting.
 
 - **Use the repository template as the outline, verbatim.** For issues, open one of
   the forms in `.github/ISSUE_TEMPLATE/` (bug or enhancement, in the submitter's

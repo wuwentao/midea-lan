@@ -111,6 +111,13 @@ BB_FOLLOW_ME_CONTROL_MASK = 0x10
 BB_HUMIDIFY_INDEX = 4
 BB_HUMIDIFY_MASK = 0x01
 BB_TARGET_HUMIDITY_INDEX = 13
+# Zero-based offsets within the property value, after the B0/B1 or B5 header.
+PM25_VALUE_OFFSET = 1
+CURRENT_CO2_OFFSET = 8
+E0_PM25_OFFSET = 17
+E0_TVOC_OFFSET = 19
+E0_NOTIFY_TVOC_OFFSET = 21
+AIR_READING_SIZE = 2
 BB_INDOOR_PM25_INDEX = 24
 BB_INDOOR_TVOC_INDEX = 26
 BB_INDOOR_CO2_INDEX = 28
@@ -574,6 +581,7 @@ class CapabilityTag(IntEnum):
     rewarming_dry = 0x0068
     arom = 0x0069
     unknown_6d = 0x006D
+    indoor_co2 = 0x0073
     control_humidity = 0x007C
     cool_power_saving = 0x0089
     has_cool_heat_amount = 0x0090
@@ -591,6 +599,7 @@ class CapabilityTag(IntEnum):
     one_control = 0x00C2
     # AC outdoor silent mode (PortaSplit)
     out_silent = 0x00CD
+    e0_query = 0x00E0
     ieco = 0x00E3
     pre_cool_hot = 0x0201
     light_sensitive = 0x0208  # queryType == "light_sensitive"
@@ -1008,9 +1017,12 @@ COMMON_TAGS: frozenset[int] = frozenset(
         CapabilityTag.fresh_air_2,  # 0x004B
         CapabilityTag.wind_around,  # 0x0059
         CapabilityTag.jet_cool,  # 0x0067
+        CapabilityTag.indoor_co2,  # 0x0073
         CapabilityTag.cool_power_saving,  # 0x0089
         CapabilityTag.out_silent,  # 0x00CD
+        CapabilityTag.e0_query,  # 0x00E0
         CapabilityTag.ieco,  # 0x00E3
+        CapabilityTag.pm25_value,  # 0x020B
         CapabilityTag.anion,  # 0x021E
         CapabilityTag.sound,  # 0x022C
     },
@@ -1095,10 +1107,8 @@ _AIR_RECORD_QUERY_TAGS: tuple[int, ...] = (
 # bound reported for other families in #1031.
 _B1_MAX_PROPERTIES_PER_BATCH = 9
 
-# Number of dynamic capability-property batches (PropertiesCapsQuery + ...1).
-# Two batches cover the current collectable capability pool (PROPERTIES_TAGS
-# minus the default properties) with headroom for future property tags.
-_B1_MAX_CAPABILITY_BATCHES = 2
+# Cover all 19 non-default properties at nine tags per request.
+_B1_MAX_CAPABILITY_BATCHES = 3
 
 
 def format_property_tags(tags: "list[int] | tuple[int, ...]") -> str:
@@ -1144,7 +1154,7 @@ class PropertiesDefaultQuery(MessageACBase):
 class _PropertiesCapsQueryBase(MessageACBase):
     """Base class for capability-based properties queries.
 
-    Subclasses (PropertiesCapsQuery, PropertiesCapsQuery1) query capability-based
+    Subclasses query capability-based
     properties in separate batches to prevent an unsupported property from
     suppressing default properties.
     """
@@ -1224,6 +1234,10 @@ class PropertiesCapsQuery(_PropertiesCapsQueryBase):
 
 class PropertiesCapsQuery1(_PropertiesCapsQueryBase):
     """Second dynamic capability properties query batch."""
+
+
+class PropertiesCapsQuery2(_PropertiesCapsQueryBase):
+    """Third dynamic capability properties query batch."""
 
 
 class PropertiesAirQuery(_PropertiesCapsQueryBase):
@@ -2108,8 +2122,36 @@ def encode_properties_timer(minutes: int) -> bytearray:
     return bytearray([PROPERTIES_TIMER_SWITCH_ON, hours, rest])
 
 
+def _air_reading(data: bytearray, offset: int) -> int | None:
+    """Decode a complete little-endian measurement, ignoring all-ones padding."""
+    value = int.from_bytes(data[offset : offset + AIR_READING_SIZE], "little")
+    return None if value == MAX_DOUBLE_BYTE_VALUE else value
+
+
 class PropertiesBody(NewProtocolMessageBody):
     """AC Bx message body. body[0] b0/b1, body[1] propertyNumber, cursor 2."""
+
+    def _parse_air_quality(self, params: dict[int, bytearray]) -> None:
+        """Read measured values only. A0 and 0x7e also use CO2 bytes for filter time."""
+        e0 = params.get(CapabilityTag.e0_query)
+        if e0 is not None:
+            # E0 also carries shorter iECO data. Match the known density layouts.
+            if len(e0) == E0_TVOC_OFFSET + AIR_READING_SIZE:
+                self.indoor_pm25 = _air_reading(e0, E0_PM25_OFFSET)
+                self.indoor_tvoc = _air_reading(e0, E0_TVOC_OFFSET)
+            elif (
+                self.body_type == ListTypes.B5
+                and len(e0) == E0_NOTIFY_TVOC_OFFSET + AIR_READING_SIZE
+            ):
+                self.indoor_tvoc = _air_reading(e0, E0_NOTIFY_TVOC_OFFSET)
+
+        # Dedicated Lua pm25_value and indoor_co2 records take precedence.
+        pm25 = params.get(CapabilityTag.pm25_value)
+        if pm25 is not None and len(pm25) == PM25_VALUE_OFFSET + AIR_READING_SIZE:
+            self.indoor_pm25 = _air_reading(pm25, PM25_VALUE_OFFSET)
+        co2 = params.get(CapabilityTag.indoor_co2)
+        if co2 is not None and len(co2) == AIR_READING_SIZE:
+            self.indoor_co2 = _air_reading(co2, 0)
 
     def _parse_cool_power_saving(self, params: dict[int, bytearray]) -> None:
         """Prefer direct B0/B1 state. B5 tag 0x0089 only advertises support."""
@@ -2186,6 +2228,8 @@ class PropertiesBody(NewProtocolMessageBody):
                 and len(record) == FRESH_AIR_1_RECORD_LENGTH
             ):
                 self.fresh_air_1_tail = bytes(record[FRESH_AIR_LENGTH:])
+                # Lua fresh_air_current_co2 follows the two thresholds.
+                self.indoor_co2 = _air_reading(record, CURRENT_CO2_OFFSET)
             if record[AIR_RECORD_SPEED_INDEX] not in AIR_RECORD_SPEEDS:
                 if tag == CapabilityTag.fresh_air_1:
                     self.fresh_air_1_power = record[0]
@@ -2231,6 +2275,7 @@ class PropertiesBody(NewProtocolMessageBody):
             self.fresh_air_power = data[0] > 0
             self.fresh_air_fan_speed = data[1]
         self._parse_air_records(params)
+        self._parse_air_quality(params)
         if CapabilityTag.wind_lr_angle in params:
             self.wind_lr_angle = params[CapabilityTag.wind_lr_angle][0]
         if CapabilityTag.wind_ud_angle in params:
@@ -3152,23 +3197,9 @@ class SubProtocolBody(MessageBody):
 
     def _parse_air_quality(self, payload: bytearray) -> None:
         """Decode BB X10 messageBytes[24..29] before indoor humidity."""
-        pm25 = int.from_bytes(
-            payload[BB_INDOOR_PM25_INDEX:BB_INDOOR_TVOC_INDEX],
-            "little",
-        )
-        tvoc = int.from_bytes(
-            payload[BB_INDOOR_TVOC_INDEX:BB_INDOOR_CO2_INDEX],
-            "little",
-        )
-        co2 = int.from_bytes(
-            payload[BB_INDOOR_CO2_INDEX:BB_INDOOR_HUMIDITY_INDEX],
-            "little",
-        )
-
-        # Treat all-ones padding as unavailable, never as 65535 ppm.
-        self.indoor_pm25 = None if pm25 == MAX_DOUBLE_BYTE_VALUE else pm25
-        self.indoor_tvoc = None if tvoc == MAX_DOUBLE_BYTE_VALUE else tvoc
-        self.indoor_co2 = None if co2 == MAX_DOUBLE_BYTE_VALUE else co2
+        self.indoor_pm25 = _air_reading(payload, BB_INDOOR_PM25_INDEX)
+        self.indoor_tvoc = _air_reading(payload, BB_INDOOR_TVOC_INDEX)
+        self.indoor_co2 = _air_reading(payload, BB_INDOOR_CO2_INDEX)
 
     def _parse_aux_flags(self, subprotocol_body: bytearray) -> None:
         """Decode bus-shared byte-4 flags and byte-36 remove-odor state."""
@@ -3360,7 +3391,10 @@ class MessageACResponse(MessageResponse):
             MessageType.notify2,
         ] and self.body_type in [ListTypes.B0, ListTypes.B1, ListTypes.B5]:
             self.set_body(
-                PropertiesBody(super().body, new_protocol_temperature),
+                PropertiesBody(
+                    super().body,
+                    new_protocol_temperature,
+                ),
             )
         # dataType 0x02 and messageBytes[0] 0xC0
         # dataType 0x03 and messageBytes[0] 0xC0

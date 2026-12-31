@@ -61,6 +61,7 @@ from .message import (
     PropertiesAirQuery,
     PropertiesCapsQuery,
     PropertiesCapsQuery1,
+    PropertiesCapsQuery2,
     PropertiesDefaultQuery,
     PropertiesSet,
     StateQuery,
@@ -94,6 +95,7 @@ ACQuery = (
     | PropertiesDefaultQuery
     | PropertiesCapsQuery
     | PropertiesCapsQuery1
+    | PropertiesCapsQuery2
     | PowerQuery
     | HumidityQuery
     | GroupZeroQuery
@@ -255,7 +257,7 @@ C0_TEMPERATURE_DIVISOR = 2
 C0_TEMPERATURE_DECIMAL_FACTOR = 0.1
 
 
-BB_AIR_QUALITY_ATTRIBUTES = (
+AIR_QUALITY_ATTRIBUTES = (
     DeviceAttributes.indoor_pm25,
     DeviceAttributes.indoor_tvoc,
     DeviceAttributes.indoor_co2,
@@ -1082,7 +1084,11 @@ class MideaACDevice(MideaDevice):
             # One class per dynamic batch, in order. Their count defines the
             # capacity (_B1_MAX_CAPABILITY_BATCHES); extend both lists together
             # to add headroom for future property tags.
-            batch_classes = (PropertiesCapsQuery, PropertiesCapsQuery1)
+            batch_classes = (
+                PropertiesCapsQuery,
+                PropertiesCapsQuery1,
+                PropertiesCapsQuery2,
+            )
             for index in range(num_batches):
                 start = index * _B1_MAX_PROPERTIES_PER_BATCH
                 subset = all_caps_properties[
@@ -1460,10 +1466,12 @@ class MideaACDevice(MideaDevice):
                 extension = cast("bytes", data["bb_control_extension"])
                 self._bb_control_extension[: len(extension)] = extension
         # Empty X10 slots are common on controllers without an air sensor.
-        # Register each channel independently and retain later zero readings.
-        for channel in BB_AIR_QUALITY_ATTRIBUTES:
+        # Explicit property records can report zero even on the first update.
+        for channel in AIR_QUALITY_ATTRIBUTES:
             reading = getattr(message, channel, None)
-            if isinstance(reading, int) and reading:
+            if isinstance(reading, int) and (
+                reading or body_type in NEW_PROTOCOL_BODY_TYPES
+            ):
                 self._attributes.setdefault(channel, None)
         for attr in self._attributes:
             if attr == DeviceAttributes.breeze_mode or (
@@ -3116,7 +3124,7 @@ class MideaACDevice(MideaDevice):
             DeviceAttributes.indoor_temperature,
             DeviceAttributes.outdoor_temperature,
             DeviceAttributes.indoor_humidity,
-            *BB_AIR_QUALITY_ATTRIBUTES,
+            *AIR_QUALITY_ATTRIBUTES,
             # humidify is read-only on plain ACs, but air-capable models toggle
             # the humidify record through the air dispatch below, so it is not
             # excluded here; _make_air_record_set is a no-op (returns None) when

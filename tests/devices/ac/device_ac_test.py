@@ -19,6 +19,7 @@ from midealan.devices.ac import (
 from midealan.devices.ac.message import (
     AIR_RECORD_POWER_OFF,
     AIR_RECORD_POWER_ON,
+    PROPERTIES_TAGS,
     CapabilitiesAdditionalQuery,
     CapabilitiesQuery,
     CapabilityTag,
@@ -38,6 +39,7 @@ from midealan.devices.ac.message import (
     PropertiesAirQuery,
     PropertiesCapsQuery,
     PropertiesCapsQuery1,
+    PropertiesCapsQuery2,
     PropertiesDefaultQuery,
     PropertiesSet,
     StateQuery,
@@ -451,6 +453,8 @@ class TestMideaACDevice:
                 "3502070150002d2d4639011730",
             ),
         )
+        # Current CO2 (0x022a), not the start/stop thresholds 600 and 650.
+        assert status["indoor_co2"] == 554
         assert status["humidify"] is False
         assert status["purify"] is False
         assert status["fresh_air_power"] is True
@@ -4284,6 +4288,132 @@ class TestMideaACDevice:
         body[34:36] = bytes.fromhex("ffff")
         assert device.process_message(self._response(body))["indoor_co2"] is None
 
+    @pytest.mark.parametrize(
+        ("message_type", "body"),
+        [
+            (2, "b0020b02000301020173000002d902"),
+            (3, "b1020b02000301020173000002d902"),
+            (5, "b5020b0203010201730002d902"),
+        ],
+    )
+    def test_split_air_quality(self, message_type: int, body: str) -> None:
+        """Decode dedicated properties independently of the model or subtype."""
+        device = self._make_device("UNKNOWN", 9)
+        status = device.process_message(
+            self._response(bytearray.fromhex(body), message_type),
+        )
+        assert status["indoor_pm25"] == 258
+        assert status["indoor_co2"] == 729
+        assert "indoor_tvoc" not in device.attributes
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("indoor_co2", 500)
+            device.set_attribute("indoor_pm25", 10)
+            send.assert_not_called()
+
+    def test_split_air_quality_invalid_records(self) -> None:
+        """Ignore malformed values and preserve zero as a valid dedicated reading."""
+        device = self._make_device("UNKNOWN", 9)
+        for body in (
+            "b1020b02000201027300000101",
+            "b10173000002d9",
+            "b10173000002ffff",
+        ):
+            device.process_message(self._response(bytearray.fromhex(body)))
+        assert "indoor_co2" not in device.attributes
+        assert "indoor_pm25" not in device.attributes
+        device.process_message(self._response(bytearray.fromhex("b1010b020003010000")))
+        assert device.attributes["indoor_pm25"] == 0
+        device.process_message(self._response(bytearray.fromhex("b1010b02000301ffff")))
+        assert device.attributes["indoor_pm25"] is None
+
+    @pytest.mark.parametrize("model", ["UNKNOWN", "220F4047"])
+    def test_e0_air_quality(self, model: str) -> None:
+        """Decode E0 density, not the separate TVOC level or intake temperature."""
+        device = self._make_device("AC", 8, sn8=model)
+        body = (
+            bytearray.fromhex("b101e0000015")
+            + bytearray(17)
+            + bytearray.fromhex("1500a001")
+        )
+        status = device.process_message(self._response(body))
+        assert status["indoor_pm25"] == 21
+        assert status["indoor_tvoc"] == 416
+        body[1] = 2
+        body.extend(bytes.fromhex("0b020003011600"))
+        assert device.process_message(self._response(body))["indoor_pm25"] == 22
+        assert not any(isinstance(q, PropertiesCapsQuery) for q in device.build_query())
+
+    @pytest.mark.parametrize("model", ["UNKNOWN", "22040079"])
+    def test_e0_notify_only(self, model: str) -> None:
+        """Older E0 profiles only report TVOC on B5 notifications."""
+        device = self._make_device(model, 1)
+        data = bytearray(17) + bytearray.fromhex("1500a0012301")
+        reply = bytearray.fromhex("b101e0000017") + data
+        assert "indoor_tvoc" not in device.process_message(self._response(reply))
+        notify = bytearray.fromhex("b501e00017") + data
+        status = device.process_message(self._response(notify, 5))
+        assert status["indoor_tvoc"] == 291
+        assert "indoor_pm25" not in status
+
+    @pytest.mark.parametrize("size", [10, 20, 22, 24])
+    def test_unknown_e0_layout(self, size: int) -> None:
+        """Ignore iECO and unexpected lengths even for known sensor models."""
+        device = self._make_device("220F4047", 1)
+        body = bytearray.fromhex("b501e000") + bytes([size]) + bytes(size)
+        device.process_message(self._response(body, 5))
+        assert "indoor_tvoc" not in device.attributes
+        assert "indoor_pm25" not in device.attributes
+
+    def test_fresh_air_co2(self) -> None:
+        """Use current CO2 unless a dedicated measurement is available."""
+        device = self._make_device("UNKNOWN", 1)
+        body = bytearray.fromhex("b1013302000a023c0000e80320032a02")
+        assert device.process_message(self._response(body))["indoor_co2"] == 554
+        body[1] = 2
+        body.extend(bytes.fromhex("73000002d902"))
+        assert device.process_message(self._response(body))["indoor_co2"] == 729
+
+    def test_air_quality_capabilities(self) -> None:
+        """Poll only advertised tags alongside existing B1 properties."""
+        device = self._make_device("UNKNOWN", 1)
+        assert not any(isinstance(q, PropertiesCapsQuery) for q in device.build_query())
+        device.process_message(
+            self._b5_capability_response(0x0039, 0x020B, 0x0073, 0x00E0),
+        )
+        assert "indoor_pm25" not in device.attributes
+        assert "indoor_co2" not in device.attributes
+        queries = device.build_query()
+        batch = next(q for q in queries if isinstance(q, PropertiesCapsQuery))
+        assert batch.properties == (0x39, 0x73, 0xE0, 0x20B)
+        default = next(q for q in queries if isinstance(q, PropertiesDefaultQuery))
+        assert set(default.properties).isdisjoint(batch.properties)
+        device.set_customize('{"capabilities":{"e0_query":false}}')
+        batch = next(
+            q for q in device.build_query() if isinstance(q, PropertiesCapsQuery)
+        )
+        assert batch.properties == (0x39, 0x73, 0x20B)
+
+    def test_all_capability_batches(self) -> None:
+        """Include every supported property once even when all are advertised."""
+        device = self._make_device("UNKNOWN", 1)
+        device._capabilities = {
+            CapabilityTag(tag).name: True for tag in PROPERTIES_TAGS
+        }
+        queries = device.build_query()
+        batches = [
+            q.properties
+            for q in queries
+            if isinstance(
+                q,
+                (PropertiesCapsQuery, PropertiesCapsQuery1, PropertiesCapsQuery2),
+            )
+        ]
+        assert [len(batch) for batch in batches] == [9, 9, 1]
+        default = next(q for q in queries if isinstance(q, PropertiesDefaultQuery))
+        assert sorted(
+            (*default.properties, *batches[0], *batches[1], *batches[2]),
+        ) == sorted(PROPERTIES_TAGS)
+
     def test_set_swing(self) -> None:
         """Test set swing."""
         with patch.object(self.device, "send_message_v2") as mock_build_send:
@@ -5486,12 +5616,7 @@ class TestHASupportProperties:
         assert "sound(0x022C)" in joined
 
     def test_build_query_with_two_capability_batches(self) -> None:
-        """Test build_query splits an oversized pool into two batches.
-
-        The dynamic pool cannot exceed one batch with the current allowlist, so
-        the collector is patched to simulate future growth past the batch-1
-        limit.
-        """
+        """Test build_query splits an oversized pool into two batches."""
         self.device._used_subprotocol = False
         self.device._capabilities = cast(
             "dict[str, CapabilityValue]",
@@ -5523,7 +5648,7 @@ class TestHASupportProperties:
             "dict[str, CapabilityValue]",
             {"self_clean": True},
         )
-        # 30 synthetic tags exceed the 18-tag (2 x 9) capacity.
+        # 30 synthetic tags exceed the 27-tag (3 x 9) capacity.
         pool = list(range(0x0300, 0x0300 + 30))
         with (
             patch(
@@ -5535,7 +5660,7 @@ class TestHASupportProperties:
         ):
             queries = self.device.build_query()
 
-        # Only two batches are built; excess tags are dropped.
+        # Only three batches are built; excess tags are dropped.
         batch1 = [q for q in queries if isinstance(q, PropertiesCapsQuery)]
         batch2 = [q for q in queries if isinstance(q, PropertiesCapsQuery1)]
         assert len(batch1) == 1

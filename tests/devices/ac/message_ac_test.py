@@ -2112,6 +2112,16 @@ class TestMessageACResponse:
             "fan_speeds": ["silent", "low", "high", "auto"],
         }
 
+    @pytest.mark.parametrize("value", [0, 1])
+    def test_b5_fan_mode_speed_support(self, value: int) -> None:
+        """Keep the raw B5 value separate from the B1 query allowlist."""
+        self.header[9] = 0x03
+        body = bytearray([0xB5, 1, 0xCE, 0, 1, value, 0])
+        response = MessageACResponse(self.header + body)
+        assert hasattr(response, "capabilities")
+        assert response.capabilities == {"fan_mode_speed_support": value}
+        assert CapabilityTag.fan_mode_speed_support not in PROPERTIES_TAGS
+
     def test_message_query_b5_warns_unknown_tag(
         self,
         caplog: pytest.LogCaptureFixture,

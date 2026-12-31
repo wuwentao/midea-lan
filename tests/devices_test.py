@@ -1,8 +1,11 @@
 """Midea lan device selector tests."""
 
+import pytest
+
 from midealan.const import DeviceType, ProtocolVersion
 from midealan.devices import device_selector
 from midealan.devices.ac import MideaACDevice
+from midealan.devices.ce import MideaCEDevice
 from midealan.devices.x13 import Midea13Device
 from midealan.devices.x51 import MideaX51Device
 
@@ -28,6 +31,37 @@ class TestDeviceSelector:
         )
         assert isinstance(device, MideaACDevice)
         assert device.protocol_code == 16
+
+    @pytest.mark.parametrize(
+        ("model", "subtype", "expected"),
+        [
+            ("24296529", 0, MideaACDevice),
+            ("24296529", 1, MideaACDevice),
+            ("24296693", 1, MideaACDevice),
+            ("24296693", 0, MideaCEDevice),
+        ],
+    )
+    def test_device_selector_ac_bb_cloud_ce_identity(
+        self,
+        model: str,
+        subtype: int,
+        expected: type,
+    ) -> None:
+        """Correct CE discovery only for known AC BB identities."""
+        device = device_selector(
+            name="AC BB",
+            device_id=1,
+            device_type=DeviceType.CE,
+            ip_address="192.0.2.1",
+            port=6444,
+            token="AA",
+            key="BB",
+            device_protocol=ProtocolVersion.V3,
+            model=model,
+            subtype=subtype,
+            customize="",
+        )
+        assert isinstance(device, expected)
 
     def test_device_selector_low_type(self) -> None:
         """Test device_selector with a device type < 0xA0 (x-prefixed module)."""

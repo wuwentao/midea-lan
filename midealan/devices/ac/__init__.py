@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Unpack, cast
 
 from midealan.const import MAX_BYTE_VALUE, DeviceType
 from midealan.device import MideaDevice, MideaDeviceInitKwargs, _running_loop
+from midealan.devices import AC_BB_X20_LENGTHS
 from midealan.exceptions import MideaLanError
 from midealan.message import (
     ListTypes,
@@ -29,12 +30,15 @@ from .message import (
     AIR_RECORD_SPEEDS,
     BB_AIRFLOW_DIRECTION_CODES,
     BB_DRY_MODES,
+    BB_NEW_WIND_MACHINE_MASK,
     BB_STANDARD_FRESH_AIR_DEFAULT_SPEED,
     BB_STANDARD_FRESH_AIR_OFF,
     BB_STANDARD_FRESH_AIR_ON,
     BB_SWITCHES,
     BB_WIND,
     BB_WIRED_FOLLOW_ME_MASK,
+    BB_X20_EXTENSION_MASKS,
+    BB_X20_FRESH_AIR_MAX_SPEED,
     FRESH_AIR_1_RECORD_LENGTH,
     FRESH_AIR_LENGTH,
     CapabilitiesAdditionalQuery,
@@ -272,6 +276,7 @@ class ACModelCapabilities:
     supports_air_records: bool = False
     has_bb_airflow: bool = False
     has_standard_bb_fresh_air: bool = False
+    bb_control_masks: bytes = b""
 
 
 # These confirmed model/SN8 identifiers use the dedicated 0x41/0x61
@@ -349,6 +354,14 @@ AC_MODEL_CAPABILITIES = {
     ("22396563", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
     ("22396569", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
     ("22396923", 1): CENTRAL_AC_BB_AIRFLOW_CAPABILITIES,
+    **{
+        identity: ACModelCapabilities(
+            uses_bb_protocol=True,
+            has_standard_bb_fresh_air=True,
+            bb_control_masks=BB_X20_EXTENSION_MASKS[length],
+        )
+        for identity, length in AC_BB_X20_LENGTHS.items()
+    },
     ("22396713", 1): ACModelCapabilities(
         uses_bb_protocol=True,
         has_standard_bb_fresh_air=True,
@@ -747,6 +760,10 @@ class MideaACDevice(MideaDevice):
         self._standard_fresh_air_state_known = False
         self._bb_settings: bytes | None = None
         self._dry_modes: list[str] = []
+        self._bb_fresh_air_mode = BB_STANDARD_FRESH_AIR_ON
+        self._bb_control_extension = bytearray(
+            len(self._model_capabilities.bb_control_masks),
+        )
         self._bb_airflow_writer: StreamWriter | None = None
         self._bb_airflow_raw_angles: dict[DeviceAttributes, int] = {}
         self._fresh_air_version: DeviceAttributes | None = None
@@ -1293,6 +1310,7 @@ class MideaACDevice(MideaDevice):
             ),
             bb_settings_known=self._bb_settings is not None,
             standard_fresh_air=(self._model_capabilities.has_standard_bb_fresh_air),
+            bb_control_masks=self._model_capabilities.bb_control_masks,
         )
         self._fix_c0_temperature(message)
         self._fix_a0_screen_display(message)
@@ -1387,6 +1405,15 @@ class MideaACDevice(MideaDevice):
                 bool(message.fresh_air_power),
                 int(message.fresh_air_fan_speed),
             )
+            if not ignore_standard_fresh_air and hasattr(
+                message,
+                "bb_control_extension",
+            ):
+                data = vars(message)
+                self._bb_fresh_air_mode = cast("int", data["bb_fresh_air_mode"])
+                # Keep the unreported suffix across partial X20 replies.
+                extension = cast("bytes", data["bb_control_extension"])
+                self._bb_control_extension[: len(extension)] = extension
         # Empty X10 slots are common on controllers without an air sensor.
         # Register each channel independently and retain later zero readings.
         for channel in BB_AIR_QUALITY_ATTRIBUTES:
@@ -2096,18 +2123,33 @@ class MideaACDevice(MideaDevice):
         message.sleep_mode = self._attributes[DeviceAttributes.sleep_mode]
         message.bb_airflow = self._has_bb_airflow
         message.bb_settings = self._bb_settings
-        if self._model_capabilities.has_standard_bb_fresh_air:
-            fresh_air = self._standard_fresh_air_for_write(time.monotonic())
-            if fresh_air is not None:
-                power, speed = fresh_air
-                message.fresh_air_mode = (
-                    BB_STANDARD_FRESH_AIR_ON if power else BB_STANDARD_FRESH_AIR_OFF
-                )
-                message.fresh_air_fan_speed = speed
         message.sn8_flag = self._bb_sn8_flag
         message.timer = self._bb_timer
         self._refresh_bb_aux_flags(message)
+        if self._model_capabilities.has_standard_bb_fresh_air:
+            fresh_air = self._standard_fresh_air_for_write(time.monotonic())
+            if fresh_air is not None:
+                self._apply_standard_fresh_air(message, *fresh_air)
         return message
+
+    def _apply_standard_fresh_air(
+        self,
+        message: MessageSubProtocolSet,
+        power: bool,
+        speed: int,
+    ) -> None:
+        """Encode power separately from the reported BB mode in extended X20 frames."""
+        message.fresh_air_fan_speed = speed
+        if self._model_capabilities.bb_control_masks:
+            message.fresh_air_mode = self._bb_fresh_air_mode
+            message.bb_control_extension = bytes(self._bb_control_extension)
+            message.bb_aux_flags &= ~BB_NEW_WIND_MACHINE_MASK
+            if power:
+                message.bb_aux_flags |= BB_NEW_WIND_MACHINE_MASK
+        else:
+            message.fresh_air_mode = (
+                BB_STANDARD_FRESH_AIR_ON if power else BB_STANDARD_FRESH_AIR_OFF
+            )
 
     def _refresh_bb_aux_flags(self, message: MessageSubProtocolSet) -> None:
         """Preserve shared BB state while leaving wired Follow Me to its setter."""
@@ -2155,24 +2197,17 @@ class MideaACDevice(MideaDevice):
     ) -> None:
         """Preserve confirmed or pending fresh-air state in every full BB write."""
         with self._pending_mode_state_lock:
-            requested = cmd.standard_fresh_air_control
-            fresh_air = (
-                (
-                    cmd.fresh_air_mode > BB_STANDARD_FRESH_AIR_OFF,
-                    cmd.fresh_air_fan_speed,
-                )
-                if requested
-                else self._standard_fresh_air_for_write(time.monotonic())
+            self._refresh_bb_aux_flags(cmd)
+            requested = cmd.requested_fresh_air
+            fresh_air = requested or self._standard_fresh_air_for_write(
+                time.monotonic(),
             )
             if fresh_air is None:
                 raise MideaLanError(
                     "Fresh-air state is unknown; wait for the initial X11 status",
                 )
             power, speed = fresh_air
-            cmd.fresh_air_mode = (
-                BB_STANDARD_FRESH_AIR_ON if power else BB_STANDARD_FRESH_AIR_OFF
-            )
-            cmd.fresh_air_fan_speed = speed
+            self._apply_standard_fresh_air(cmd, power, speed)
 
             def confirm_write() -> None:
                 with self._pending_mode_state_lock:
@@ -2185,6 +2220,15 @@ class MideaACDevice(MideaDevice):
                     on_sent()
 
             super().build_send(cmd, query, confirm_write if requested else on_sent)
+
+    def _limit_bb_fresh_air_speed(self, speed: int) -> int:
+        """Keep the Lua speed range for extended X20 and percentages otherwise."""
+        maximum = (
+            BB_X20_FRESH_AIR_MAX_SPEED
+            if self._model_capabilities.bb_control_masks
+            else 100
+        )
+        return max(0, min(speed, maximum))
 
     def _standard_fresh_air_for_write(
         self,
@@ -2200,12 +2244,8 @@ class MideaACDevice(MideaDevice):
             bool(self._attributes[DeviceAttributes.fresh_air_power]),
             max(
                 BB_STANDARD_FRESH_AIR_DEFAULT_SPEED,
-                min(
-                    int(
-                        self._attributes[DeviceAttributes.fresh_air_fan_speed]
-                        or BB_STANDARD_FRESH_AIR_DEFAULT_SPEED,
-                    ),
-                    100,
+                self._limit_bb_fresh_air_speed(
+                    int(self._attributes[DeviceAttributes.fresh_air_fan_speed] or 0),
                 ),
             ),
         )
@@ -2405,16 +2445,15 @@ class MideaACDevice(MideaDevice):
     ) -> MessageSubProtocolSet:
         """Build the model-gated full BB fresh-air control frame."""
         message = self.make_subprotocol_message_set()
-        power = bool(self._attributes[DeviceAttributes.fresh_air_power])
-        current_speed = max(
-            1,
-            int(self._attributes[DeviceAttributes.fresh_air_fan_speed] or 1),
+        power, current_speed = self._standard_fresh_air_for_write(time.monotonic()) or (
+            False,
+            BB_STANDARD_FRESH_AIR_DEFAULT_SPEED,
         )
         speed = current_speed
         if attr == DeviceAttributes.fresh_air_power:
             power = bool(value)
         elif attr == DeviceAttributes.fresh_air_fan_speed:
-            requested_speed = max(0, min(int(value), 100))
+            requested_speed = self._limit_bb_fresh_air_speed(int(value))
             power = requested_speed > 0
             speed = requested_speed or current_speed
         else:
@@ -2425,11 +2464,8 @@ class MideaACDevice(MideaDevice):
             if requested_speed is not None:
                 power = requested_speed > 0
                 speed = requested_speed or current_speed
-        message.fresh_air_mode = (
-            BB_STANDARD_FRESH_AIR_ON if power else BB_STANDARD_FRESH_AIR_OFF
-        )
-        message.fresh_air_fan_speed = speed
-        message.standard_fresh_air_control = True
+        message.requested_fresh_air = (power, speed)
+        self._apply_standard_fresh_air(message, power, speed)
         return message
 
     def make_timer_message_set(

@@ -8,6 +8,14 @@ from midealan.const import DeviceType, ProtocolVersion
 from midealan.device import MideaDevice
 from midealan.tls import CertBundle
 
+# These identities can be reported as CE but speak AC BB. The Lua X20
+# control length cannot be inferred from the length of an X11 status.
+AC_BB_X20_LENGTHS = {
+    ("24296529", 0): 51,
+    ("24296529", 1): 51,
+    ("24296693", 1): 66,
+}
+
 
 def device_selector(
     name: str,
@@ -35,6 +43,8 @@ def device_selector(
 ) -> MideaDevice:
     """Select and load device."""
     try:
+        if device_type == DeviceType.CE and (model, subtype) in AC_BB_X20_LENGTHS:
+            device_type = DeviceType.AC
         if device_type < DeviceType.A0:
             device_path = f".{f'x{device_type:02x}'}"
         else:

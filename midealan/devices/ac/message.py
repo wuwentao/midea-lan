@@ -66,6 +66,19 @@ BB_FRESH_AIR_INTAKE_STATUS_MASK = 0x01
 BB_FRESH_AIR_EXHAUST_STATUS_MASK = 0x02
 BB_FRESH_AIR_INTAKE_SPEED_INDEX = 46
 BB_FRESH_AIR_EXHAUST_SPEED_INDEX = 47
+BB_NEW_WIND_MACHINE_MASK = 0x08
+BB_X20_EXTENSION_START = 37
+BB_X20_FRESH_AIR_MAX_SPEED = 103
+# X20 echo masks from Lua bodyBytes[37..50] and [37..65]. Byte 45 bit 7
+# (female_care) only exists in the longer layout. Byte 55 bit 7 advertises
+# a capability on read but enables a write on set. Never echo that bit.
+BB_X20_EXTENSION_MASKS = {
+    51: bytes.fromhex("ff f9 ff ff ff ff ff ff 7f ff ff ff ff ff"),
+    66: bytes.fromhex(
+        "ff f9 ff ff ff ff ff ff ff ff ff ff ff ff "
+        "00 7f ff 00 1f 7f fc 00 00 00 00 7f 7f 00 15",
+    ),
+}
 BB_STANDARD_FRESH_AIR_MODE_INDEX = 15
 BB_STANDARD_FRESH_AIR_SPEED_INDEX = 16
 BB_STANDARD_FRESH_AIR_OFF = 0
@@ -1323,7 +1336,8 @@ class MessageSubProtocolSet(MessageSubProtocol):
         self.wind_lr_angle: int | None = None
         self.fresh_air_mode = BB_STANDARD_FRESH_AIR_ON
         self.fresh_air_fan_speed = BB_STANDARD_FRESH_AIR_DEFAULT_SPEED
-        self.standard_fresh_air_control = False
+        self.requested_fresh_air: tuple[bool, int] | None = None
+        self.bb_control_extension = b""
 
     def _apply_bb_settings(self, body: bytearray, status: bytes) -> None:
         """Preserve X11 settings on full X20 writes without copying status flags."""
@@ -1422,6 +1436,7 @@ class MessageSubProtocolSet(MessageSubProtocol):
         )
         if self.bb_settings is not None:
             self._apply_bb_settings(body, self.bb_settings)
+        body.extend(self.bb_control_extension)
         if self.bb_airflow:
             vertical = 0 if self.swing_vertical else (self.wind_ud_angle or 0)
             horizontal = 0 if self.swing_horizontal else (self.wind_lr_angle or 0)
@@ -2921,6 +2936,7 @@ class SubProtocolBody(MessageBody):
         *,
         wired_follow_me: bool = False,
         standard_fresh_air: bool = False,
+        bb_control_masks: bytes = b"",
     ) -> None:
         """Initialize AC BB message body."""
         super().__init__(body)
@@ -2954,15 +2970,29 @@ class SubProtocolBody(MessageBody):
                 self.mode = 0
             self.target_temperature = (subprotocol_body[6] - 30) / 2
             self.fan_speed = subprotocol_body[7]
-            # The exact 22396713 Lua maps newWindModeValue/newWindSpeedValue
-            # to regular X11/X20 messageBytes 15 and 16 (zero-based here).
+            # X11/X20 newWindModeValue and newWindSpeedValue at bytes 15/16.
             if (
                 standard_fresh_air
                 and subprotocol_body_len > BB_STANDARD_FRESH_AIR_SPEED_INDEX + 1
             ):
-                self.fresh_air_power = (
-                    subprotocol_body[BB_STANDARD_FRESH_AIR_MODE_INDEX] > 0
-                )
+                mode = subprotocol_body[BB_STANDARD_FRESH_AIR_MODE_INDEX]
+                if bb_control_masks:
+                    # Extended X20 keeps the mode even when new_wind_machine is off.
+                    self.fresh_air_power = bool(
+                        self.bb_aux_flags & BB_NEW_WIND_MACHINE_MASK,
+                    )
+                    self.bb_fresh_air_mode = mode
+                    # Exclude the retained BB trailer and any status-only fields.
+                    self.bb_control_extension = bytes(
+                        value & mask
+                        for value, mask in zip(
+                            subprotocol_body[BB_X20_EXTENSION_START:-1],
+                            bb_control_masks,
+                            strict=False,
+                        )
+                    )
+                else:
+                    self.fresh_air_power = mode > 0
                 self.fresh_air_fan_speed = subprotocol_body[
                     BB_STANDARD_FRESH_AIR_SPEED_INDEX
                 ]
@@ -3215,6 +3245,7 @@ class MessageACResponse(MessageResponse):
         standard_controls: bool = True,
         bb_settings_known: bool = False,
         standard_fresh_air: bool = False,
+        bb_control_masks: bytes = b"",
     ) -> None:
         """Initialize AC message response."""
         super().__init__(message)
@@ -3299,6 +3330,7 @@ class MessageACResponse(MessageResponse):
                 super().body,
                 wired_follow_me=wired_follow_me,
                 standard_fresh_air=standard_fresh_air,
+                bb_control_masks=bb_control_masks,
             )
             if standard_controls:
                 subprotocol.parse_bb_controls(bb_settings_known)

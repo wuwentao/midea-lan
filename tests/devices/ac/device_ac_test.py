@@ -2,6 +2,8 @@
 
 import logging
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock, patch
@@ -1471,6 +1473,24 @@ class TestMideaACDevice:
             assert isinstance(follow_up, StateSet)
             assert follow_up.independent_ptc is True
 
+    def test_aux_heat_supersedes_pending_power_off(self) -> None:
+        """Forcing heat must supersede an unconfirmed turn-off."""
+        self.device._attributes[DeviceAttributes.power] = True
+        with patch.object(self.device, "build_send") as send:
+            self.device.set_attribute(DeviceAttributes.power, False)
+            self.device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            self.device.set_target_temperature(24, None)
+            assert send.call_args.args[0].power
+            assert send.call_args.args[0].mode == 4
+
+    def test_aux_heating_does_not_confirm_pending_fan(self) -> None:
+        """A legacy PTC write carries fan speed without publishing it as confirmed."""
+        with patch.object(self.device, "build_send") as send:
+            self.device.set_attribute(DeviceAttributes.fan_speed, 40)
+            self.device.set_attribute(DeviceAttributes.aux_heating, True)
+            assert send.call_args.args[0].fan_speed == 40
+            assert self.device.attributes[DeviceAttributes.fan_speed] == 102
+
     def test_set_aux_heat_mode_not_cached_when_send_fails(self) -> None:
         """A failed send must not commit power/mode to the cache."""
         self.device._attributes[DeviceAttributes.power] = False
@@ -1563,16 +1583,26 @@ class TestMideaACDevice:
             result = self.device.process_message(b"")
             assert result[DeviceAttributes.aux_heat_mode.value] == "aux_only"
 
-    def test_set_attribute_mode_change_from_dry(self) -> None:
-        """Test mode change out of dry mode forces fan speed to auto."""
+    @pytest.mark.parametrize("combined", [False, True])
+    def test_set_attribute_mode_change_from_dry(self, combined: bool) -> None:
+        """Keep the DRY exit flags in follow-up writes before a status arrives."""
         self.device._attributes[DeviceAttributes.mode] = 3  # DRY_MODE
+        self.device._attributes[DeviceAttributes.dry] = True
+        self.device._attributes[DeviceAttributes.fan_speed] = 40
         with patch.object(self.device, "build_send") as mock_build_send:
-            self.device.set_attribute(DeviceAttributes.mode.value, 1)
+            if combined:
+                self.device.set_target_temperature(23, 1)
+            else:
+                self.device.set_attribute(DeviceAttributes.mode.value, 1)
             message = mock_build_send.call_args[0][0]
             assert message.mode == 1
             assert message.power is True
             assert message.dry is False
             assert message.fan_speed == 102
+            self.device.set_swing(True, False)
+            follow_up = mock_build_send.call_args.args[0]
+            assert not follow_up.dry
+            assert follow_up.fan_speed == 102
 
     def test_set_attribute_mode_change_refreshes_temperature_limits(self) -> None:
         """Refresh mode-dependent limits before a follow-up temperature write."""
@@ -1605,6 +1635,237 @@ class TestMideaACDevice:
 
         assert self.device.attributes[DeviceAttributes.min_temperature] == 17
         assert self.device.attributes[DeviceAttributes.max_temperature] == 28
+
+    @pytest.mark.parametrize("speed", [60, "60"])
+    def test_pending_fan_survives_swing_until_confirmed(self, speed: int | str) -> None:
+        """A stale C0 must not undo a fan write in the following swing packet."""
+        device = self._make_device("22040057", 44204)
+        body = bytearray(32)
+        # Fan only, 26 C, low fan, swing off, no presets.
+        body[:4] = bytes((ListTypes.C0, 1, 0xAA, 40))
+        device.process_message(self._response(body))
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.fan_speed, speed)
+            assert device.attributes[DeviceAttributes.fan_speed] == 40
+            device.process_message(self._response(body))
+            device.set_swing(True, False)
+            swing = send.call_args.args[0].body
+            assert swing[3] == 60
+            assert swing[7] == 0x3C
+
+            # Confirm just the fan, then accept a remote change immediately.
+            body[3] = 60
+            device.process_message(self._response(body))
+            body[3] = 80
+            device.process_message(self._response(body))
+            device.set_target_temperature(25, None)
+            following = send.call_args.args[0].body
+            assert following[3] == 80
+            assert following[7] == 0x3C
+
+    @pytest.mark.parametrize("subprotocol", [False, True])
+    def test_pending_target_and_fan_writes(self, subprotocol: bool) -> None:
+        """Keep an explicit mode and the latest fractional setpoint across writes."""
+        self.device._used_subprotocol = subprotocol
+        with patch.object(self.device, "build_send") as send:
+            self.device.set_target_temperature(23, 2)
+            self.device.set_attribute(DeviceAttributes.fan_speed, 60)
+            assert send.call_args.args[0].target_temperature == 23
+            self.device.set_target_temperature(24.5, None)
+            assert send.call_args.args[0].fan_speed == 60
+            self.device.set_attribute(DeviceAttributes.fan_speed, 40)
+            message = send.call_args.args[0]
+            assert message.power
+            assert message.mode == 2
+            assert message.target_temperature == 24.5
+            assert message.fan_speed == 40
+
+    def test_pending_preset_preserves_device_fan_change(self) -> None:
+        """Only protect preset fields, allowing a unit to change its own fan."""
+        body = bytearray(32)
+        body[:4] = bytes((ListTypes.C0, 1, 0x4A, 60))
+        self.device.process_message(self._response(body))
+        with patch.object(self.device, "build_send") as send:
+            self.device.set_attribute(DeviceAttributes.eco_mode, True)
+            body[3] = 40
+            self.device.process_message(self._response(body))
+            self.device.set_swing(False, True)
+            assert send.call_args.args[0].eco_mode
+            assert send.call_args.args[0].fan_speed == 40
+            self.device.set_attribute(DeviceAttributes.comfort_mode, True)
+            # A status without presets followed by the older ECO command's reply.
+            self.device.process_message(self._response(body))
+            body[9] = 0x10
+            self.device.process_message(self._response(body))
+            assert self.device.attributes[DeviceAttributes.eco_mode]
+            self.device.set_target_temperature(25, None)
+            message = send.call_args.args[0]
+            assert not message.body[9] & 0x80
+            assert message.body[22] & 0x01
+            assert message.swing_horizontal
+
+    @pytest.mark.parametrize(
+        ("preset", "offset", "mask"),
+        [
+            (DeviceAttributes.eco_mode, 9, 0x10),
+            (DeviceAttributes.comfort_mode, 22, 0x01),
+            (DeviceAttributes.boost_mode, 8, 0x20),
+            (DeviceAttributes.sleep_mode, 10, 0x01),
+            (DeviceAttributes.frost_protect, 21, 0x80),
+        ],
+    )
+    def test_clear_pending_preset(
+        self,
+        preset: DeviceAttributes,
+        offset: int,
+        mask: int,
+    ) -> None:
+        """Cancel an unconfirmed preset once and preserve the cancellation."""
+        with patch.object(self.device, "build_send") as send:
+            self.device.set_attribute(preset, True)
+            assert getattr(send.call_args.args[0], preset)
+            self.device.clear_climate_preset()
+            self.device.clear_climate_preset()
+            assert send.call_count == 2
+            assert not getattr(send.call_args.args[0], preset)
+            body = bytearray(32)
+            body[:4] = bytes((ListTypes.C0, 1, 0x4A, 60))
+            body[offset] = mask
+            self.device.process_message(self._response(body))
+            assert self.device.attributes[preset]
+            self.device.clear_climate_preset()
+            assert send.call_count == 2
+            self.device.set_swing(True, False)
+            assert not getattr(send.call_args.args[0], preset)
+
+    def test_clear_reported_climate_preset(self) -> None:
+        """A confirmed preset also clears without waiting for the next report."""
+        self.device._attributes[DeviceAttributes.eco_mode] = True
+        with patch.object(self.device, "build_send") as send:
+            self.device.clear_climate_preset()
+            self.device.clear_climate_preset()
+            send.assert_called_once()
+            assert not send.call_args.args[0].eco_mode
+
+    def test_clear_pending_preset_ignores_other_controls_and_expiry(self) -> None:
+        """Neither power saving nor an expired preset warrants a preset cancel."""
+        with (
+            patch.object(self.device, "build_send") as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=0) as clock,
+        ):
+            self.device.set_attribute(DeviceAttributes.power_saving, True)
+            self.device.clear_climate_preset()
+            assert send.call_count == 1
+            self.device.set_attribute(DeviceAttributes.eco_mode, True)
+            clock.return_value = 6
+            self.device.clear_climate_preset()
+            assert send.call_count == 2
+
+    def test_pending_switches_survive_follow_up_write(self) -> None:
+        """Carry each pending switch into the next serialized state packet."""
+        with patch.object(self.device, "build_send") as send:
+            self.device.set_attribute(DeviceAttributes.natural_wind, True)
+            self.device.set_attribute(DeviceAttributes.smart_eye, True)
+            self.device.set_attribute(DeviceAttributes.anion, True)
+            self.device.set_attribute(DeviceAttributes.temp_fahrenheit, True)
+            self.device.set_swing(True, False)
+            body = send.call_args.args[0].body
+            assert body[9] & 0x21 == 0x21
+            assert body[10] & 0x04
+            assert body[17] & 0x40
+
+    def test_pending_controls_respect_subprotocol_fields(self) -> None:
+        """Carry ECO across BB detection without adding unsupported fields."""
+        self.device._attributes[DeviceAttributes.power_saving] = True
+        with patch.object(self.device, "build_send") as send:
+            self.device.set_attribute(DeviceAttributes.eco_mode, True)
+            self.device._used_subprotocol = True
+            self.device.set_target_temperature(25, None)
+            message = send.call_args.args[0]
+            assert isinstance(message, MessageSubProtocolSet)
+            assert message.eco_mode
+            assert not hasattr(message, "power_saving")
+
+    def test_pending_controls_expire_independently(self) -> None:
+        """Carrying an unconfirmed value forward must not extend its lifetime."""
+        with (
+            patch.object(self.device, "build_send") as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=0) as clock,
+        ):
+            self.device.set_target_temperature(21, None)
+            clock.return_value = 4
+            self.device.set_attribute(DeviceAttributes.fan_speed, 60)
+            assert send.call_args.args[0].target_temperature == 21
+            clock.return_value = 6
+            self.device.set_swing(True, False)
+            assert send.call_args.args[0].target_temperature == 24
+            assert send.call_args.args[0].fan_speed == 60
+            self.device.reset_init_query()
+            self.device.set_target_temperature(22, None)
+            assert send.call_args.args[0].fan_speed == 102
+            assert not send.call_args.args[0].swing_vertical
+
+    def test_failed_fan_write_preserves_previous_request(self) -> None:
+        """Keep the last successful request when enqueueing a replacement fails."""
+        with patch.object(self.device, "build_send") as send:
+            self.device.set_attribute(DeviceAttributes.fan_speed, 60)
+            send.side_effect = OSError("write failed")
+            with pytest.raises(OSError, match="write failed"):
+                self.device.set_attribute(DeviceAttributes.fan_speed, 80)
+            send.side_effect = None
+            self.device.set_swing(True, False)
+            assert send.call_args.args[0].fan_speed == 60
+
+    def test_pending_power_survives_follow_up_write(self) -> None:
+        """Keep explicit power changes in follow-up writes in both directions."""
+        with patch.object(self.device, "build_send") as send:
+            self.device.set_attribute(DeviceAttributes.power, True)
+            self.device.set_target_temperature(25, None)
+            assert send.call_args.args[0].power
+            self.device.set_attribute(DeviceAttributes.power, False)
+            self.device.set_swing(True, False)
+            assert not send.call_args.args[0].power
+            self.device.set_attribute(DeviceAttributes.power, True)
+            assert send.call_args.args[0].target_temperature == 25
+
+    def test_concurrent_ac_writes_are_serialized(self) -> None:
+        """A fan write being enqueued must precede a competing swing command."""
+        started, blocked, release = Event(), Event(), Event()
+        packets: list[bytes] = []
+        lock = self.device._pending_mode_state_lock
+
+        def acquire() -> None:
+            if not lock.acquire(blocking=False):
+                blocked.set()
+                assert lock.acquire(timeout=5)
+
+        def send(message: StateSet) -> None:
+            if not message.swing_vertical:
+                started.set()
+                assert release.wait(timeout=5)
+            packets.append(bytes(message.body))
+
+        with (
+            patch.object(self.device, "_pending_mode_state_lock") as observed,
+            patch.object(self.device, "build_send", side_effect=send),
+            ThreadPoolExecutor(max_workers=2) as executor,
+        ):
+            observed.__enter__.side_effect = acquire
+            observed.__exit__.side_effect = lock.__exit__
+            fan = executor.submit(
+                self.device.set_attribute,
+                DeviceAttributes.fan_speed,
+                60,
+            )
+            try:
+                assert started.wait(timeout=5)
+                swing = executor.submit(self.device.set_swing, True, False)
+                assert blocked.wait(timeout=5)
+            finally:
+                release.set()
+            fan.result(timeout=5)
+            swing.result(timeout=5)
+        assert [(body[3], body[7]) for body in packets] == [(60, 0x30), (60, 0x3C)]
 
     def test_set_mode_then_temperature_keeps_unit_on(self) -> None:
         """A mode change followed immediately by a temperature write stays on.

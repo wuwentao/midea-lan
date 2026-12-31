@@ -493,11 +493,11 @@ class TestTagDatasets:
 
     def test_dataset_sizes(self) -> None:
         """Test each dataset has the expected number of tags."""
-        assert len(COMMON_TAGS) == 16
+        assert len(COMMON_TAGS) == 17
         # purify (0x0232) and humidify (0x0235) are intentionally excluded from
         # PROPERTIES_TAGS; they are queried only via the isolated,
         # model-gated PropertiesAirQuery (see test_air_record_query_tags).
-        assert len(PROPERTIES_TAGS) == 23
+        assert len(PROPERTIES_TAGS) == 24
         assert len(CAPABILITY_ONLY_TAGS) == 19
 
     def test_common_tags_included_in_properties(self) -> None:
@@ -1179,6 +1179,18 @@ class TestMessageSubProtocolSet:
         msg.follow_me = True
 
         assert msg.body[14] & 0x80
+
+    def test_sub_protocol_set_preserves_aux_flags_and_remove_odor(self) -> None:
+        """Preserve bus-shared byte-4 flags and byte-36 remove-odor bit."""
+        msg = MessageSubProtocolSet(protocol_version=ProtocolVersion.V1)
+        msg.bb_aux_flags = 0x09  # new_wind_machine (0x08) | autoHumi (0x01)
+        msg.fresh_air_remove_odor = True
+
+        assert msg.body[10] == 0x09
+        assert msg.body[42] == 0x88
+
+        msg.wired_follow_me = True
+        assert msg.body[10] == 0x49
 
 
 class TestMessageSet:
@@ -2238,6 +2250,93 @@ class TestMessageACResponse:
         response = MessageACResponse(self.header + body)
         assert hasattr(response, "self_clean_active")
         assert response.self_clean_active is expected
+
+    @pytest.mark.parametrize(
+        ("raw_value", "expected"),
+        [(0x01, True), (0x00, False)],
+    )
+    def test_message_query_b1_cool_power_saving(
+        self,
+        raw_value: int,
+        expected: bool,
+    ) -> None:
+        """Test B1 reports the live cool power saving state."""
+        self.header[9] = 0x03
+        body = bytearray(
+            [
+                0xB1,
+                0x01,
+                CapabilityTag.cool_power_saving & 0xFF,
+                CapabilityTag.cool_power_saving >> 8,
+                0x00,
+                0x01,
+                raw_value,
+                0x00,
+            ],
+        )
+
+        response = MessageACResponse(self.header + body)
+        assert vars(response)["cool_power_saving"] is expected
+
+    @pytest.mark.parametrize(
+        ("message_type", "prefix", "tail", "expected"),
+        [
+            (0x03, "b1017e000022", "80", True),
+            (0x03, "b1017e000022", "7f", False),
+            (0x05, "b5017e0022", "80", True),
+            (0x05, "b502890001017e0022", "00", False),
+            (0x02, "b00289000001007e000022", "80", False),
+            (0x03, "b10289000001017e000022", "00", True),
+            (0x05, "b5017e0021", "", None),
+        ],
+    )
+    def test_cool_power_saving_extended_state(
+        self,
+        message_type: int,
+        prefix: str,
+        tail: str,
+        expected: bool | None,
+    ) -> None:
+        """Read 0x7e byte 33 unless a direct live property takes precedence."""
+        self.header[9] = message_type
+        body = bytearray.fromhex(prefix + "00" * 33 + tail + "00")
+        response = MessageACResponse(self.header + body)
+        assert vars(response).get("cool_power_saving") is expected
+
+    def test_message_notify2_b5_cool_power_saving_is_capability_only(self) -> None:
+        """Test B5 support does not overwrite the live cool saving state."""
+        body = bytearray(
+            [
+                0xB5,
+                0x01,
+                CapabilityTag.cool_power_saving & 0xFF,
+                CapabilityTag.cool_power_saving >> 8,
+                0x01,
+                0x01,
+                0x00,
+            ],
+        )
+
+        response = MessageACResponse(self.header + body)
+        assert not hasattr(response, "cool_power_saving")
+
+    def test_message_query_b5_cool_power_saving_reports_support(self) -> None:
+        """Test B5 advertises cool power saving for dynamic B1 queries."""
+        self.header[9] = 0x03
+        body = bytearray(
+            [
+                0xB5,
+                0x01,
+                CapabilityTag.cool_power_saving & 0xFF,
+                CapabilityTag.cool_power_saving >> 8,
+                0x01,
+                0x01,
+                0x00,
+            ],
+        )
+
+        response = MessageACResponse(self.header + body)
+        assert vars(response)["capabilities"]["cool_power_saving"] == 1
 
     @pytest.mark.parametrize(
         ("tag", "raw_value", "attribute", "expected"),
@@ -3496,6 +3595,30 @@ class TestMessageACResponse:
         assert full_body.humidify is True
         assert full_body.target_humidity == 50
 
+    def test_bb_0x11_parses_aux_flags_and_remove_odor_length_guard(self) -> None:
+        """Parse byte-4 aux flags and guard byte-36 remove-odor against trailer."""
+        # 6-byte BB head + 37-byte body: index 36 is the kept trailer byte.
+        short = bytearray(6 + 37)
+        short[5] = 0x11
+        short[6 + 4] = 0x08  # new_wind_machine
+        short[6 + 36] = 0x80  # trailer byte, must not be parsed
+
+        short_body = SubProtocolBody(short)
+
+        assert short_body.bb_aux_flags == 0x08
+        assert not hasattr(short_body, "bb_fresh_air_remove_odor")
+
+        # 6-byte BB head + 38-byte body: index 36 is payload, index 37 is trailer.
+        full = bytearray(6 + 38)
+        full[5] = 0x20
+        full[6 + 4] = 0x09
+        full[6 + 36] = 0x80
+
+        full_body = SubProtocolBody(full)
+
+        assert full_body.bb_aux_flags == 0x09
+        assert full_body.bb_fresh_air_remove_odor is True
+
     def test_captured_bb_0x11_humidify_zero_target(self) -> None:
         """Test that a zero X11 target humidity is reported as unknown."""
         frame = bytearray.fromhex(
@@ -4181,6 +4304,34 @@ class TestNewProtocolSetIeco:
         msg = PropertiesSet(protocol_version=ProtocolVersion.V1)
         body = msg.body
         assert body[1] == 0x00  # no params packed
+
+
+class TestNewProtocolSetCoolPowerSaving:
+    """Test PropertiesSet for cool power saving."""
+
+    @pytest.mark.parametrize(
+        ("value", "expected_byte"),
+        [(True, 0x01), (False, 0x00)],
+    )
+    def test_cool_power_saving_on_off(
+        self,
+        value: bool,
+        expected_byte: int,
+    ) -> None:
+        """Test property 0x0089 packs its one-byte switch value."""
+        msg = PropertiesSet(protocol_version=ProtocolVersion.V1)
+        msg.cool_power_saving = value
+
+        assert msg.body[:6] == bytearray(
+            [
+                0xB0,
+                0x01,
+                CapabilityTag.cool_power_saving & 0xFF,
+                CapabilityTag.cool_power_saving >> 8,
+                0x01,
+                expected_byte,
+            ],
+        )
 
 
 class TestMessageSetAnion:

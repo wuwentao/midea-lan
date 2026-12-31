@@ -7,6 +7,7 @@ import json
 import logging
 import sys
 from argparse import SUPPRESS, ArgumentParser, BooleanOptionalAction, Namespace
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -16,6 +17,7 @@ from colorlog import ColoredFormatter
 
 from midealan.cloud import (
     SUPPORTED_CLOUDS,
+    MideaAirCloud,
     MideaCloud,
     get_default_cloud,
     get_midea_cloud,
@@ -100,20 +102,27 @@ class MideaCLI:
             password=self.namespace.password,
         )
 
-    async def _get_keys(self, device_id: int) -> dict[int, dict[str, Any]]:
+    async def _get_keys(
+        self,
+        device_id: int,
+        udp_id: str | None = None,
+    ) -> AsyncIterator[tuple[int, dict[str, Any]]]:
         cloud = await self._get_cloud()
         default_keys = await cloud.get_default_keys()
         if not await cloud.login():
             _LOGGER.warning(
                 "Failed to authenticate to the cloud. Using only default keys.",
             )
-            return default_keys
-        # Login succeeded: keep this cloud so discover() can reuse it to build a
-        # cloud transparent-control fallback sender (no second login).
-        self._cloud = cloud
-        cloud_keys = await cloud.get_cloud_keys(device_id)
-
-        return {**cloud_keys, **default_keys}
+        else:
+            self._cloud = cloud
+            if udp_id:
+                async for candidate in cloud.iter_cloud_keys(device_id, udp_id):
+                    yield candidate
+            else:
+                for candidate in (await cloud.get_cloud_keys(device_id)).items():
+                    yield candidate
+        for candidate in default_keys.items():
+            yield candidate
 
     async def _get_cert_bundle(self) -> CertBundle | None:
         """Provision a LAN-control certificate for udp_version>=4 devices.
@@ -155,7 +164,12 @@ class MideaCLI:
         """
         if not getattr(self.namespace, "cloud_control", False):
             return True
+        if not self._has_user_credentials():
+            _LOGGER.error("Cloud control requires --cloud, --username and --password.")
+            return False
         cloud = await self._get_cloud()
+        if isinstance(cloud, MideaAirCloud):
+            cloud.enable_cloud_control()
         if not await cloud.login():
             _LOGGER.error(
                 "Cloud control requires a cloud login, but authentication "
@@ -171,35 +185,33 @@ class MideaCLI:
         device: dict[str, Any],
         *,
         cloud_control: bool,
-    ) -> tuple[CertBundle | None, dict[int, dict[str, Any]]] | None:
-        """Resolve the cert bundle and candidate LAN keys for one device.
-
-        Returns ``(cert_bundle, keys)`` to probe with, or ``None`` to skip the
-        device (a TLS device whose certificate could not be provisioned).
-        """
+    ) -> AsyncIterator[tuple[CertBundle | None, dict[str, Any]]]:
+        """Resolve credentials only as the caller requests another LAN probe."""
+        empty = {"token": "", "key": ""}
         if cloud_control:
             # Cloud-only control opens no LAN socket and drives the device
             # entirely over the cloud, so it reuses neither the LAN token/key
             # nor the TLS certificate. Probe exactly once with a single
             # empty-credential entry (cloud transport ignores token/key), so one
             # appliance yields one device.
-            return None, {0: {"token": "", "key": ""}}
-        if device.get("sn_encrypted"):
+            yield None, empty
+        elif device.get("sn_encrypted"):
             # TLS (udp_version>=4): provision one certificate for the whole scan
             # (cached, including a failed None) and drive control through it with
             # an empty token/key.
             if not self._cert_bundle_loaded:
                 self._shared_cert_bundle = await self._get_cert_bundle()
                 self._cert_bundle_loaded = True
-            if self._shared_cert_bundle is None:
-                return None  # no certificate -> cannot drive this TLS device
-            return self._shared_cert_bundle, {0: {"token": "", "key": ""}}
-        keys = (
-            {0: {"token": "", "key": ""}}
-            if device["protocol"] != ProtocolVersion.V3
-            else await self._get_keys(device["device_id"])
-        )
-        return None, keys
+            if self._shared_cert_bundle is not None:
+                yield self._shared_cert_bundle, empty
+        elif device["protocol"] == ProtocolVersion.V3:
+            async for _, pair in self._get_keys(
+                device["device_id"],
+                device.get("udp_id"),
+            ):
+                yield None, pair
+        else:
+            yield None, empty
 
     async def discover(self) -> list[MideaDevice]:
         """Discover device information."""
@@ -215,7 +227,13 @@ class MideaCLI:
         _LOGGER.info("Found %d devices.", len(devices))
         # get sn
         if getattr(self.namespace, "get_sn", False):
-            _LOGGER.info("Found devices: %s", devices)
+            _LOGGER.info(
+                "Found devices: %s",
+                {
+                    i: {k: v for k, v in d.items() if k != "udp_id"}
+                    for i, d in devices.items()
+                },
+            )
             for device in devices.values():
                 if device.get("sn_encrypted"):
                     _LOGGER.warning(
@@ -269,38 +287,32 @@ class MideaCLI:
                 )
                 continue
             # Resolve the cert bundle and candidate LAN keys for this device
-            # (cloud-only, TLS-cert, or plain token/key). None means skip it --
-            # e.g. a TLS device whose certificate could not be provisioned.
-            resolved = await self._resolve_device_keys(
+            # (cloud-only, TLS-cert, or plain token/key).
+            async for cert_bundle, key in self._resolve_device_keys(
                 device,
                 cloud_control=cloud_control,
-            )
-            if resolved is None:
-                continue
-            cert_bundle, keys = resolved
-
-            # When the user is logged in, install a cloud transparent-control
-            # coroutine factory bound to this appliance. build_send only uses it
-            # when the LAN socket is unavailable, so LAN-reachable devices are
-            # unaffected.
-            _cloud = self._cloud
-            cloud_send_factory = (
-                (
-                    lambda frame, _id=device["device_id"], _c=_cloud: (
-                        _c.send_transparent(
-                            _id,
-                            frame,
+            ):
+                # When the user is logged in, install a cloud transparent-control
+                # coroutine factory bound to this appliance. build_send only uses it
+                # when the LAN socket is unavailable, so LAN-reachable devices are
+                # unaffected.
+                _cloud = self._cloud
+                cloud_send_factory = (
+                    (
+                        lambda frame, _id=device["device_id"], _c=_cloud: (
+                            _c.send_transparent(
+                                _id,
+                                frame,
+                            )
                         )
                     )
+                    if _cloud is not None
+                    else None
                 )
-                if _cloud is not None
-                else None
-            )
-            # Cloud-only run mode (setattr --cloud-control): drive the device
-            # over the cloud factory with no LAN socket. Only meaningful when a
-            # cloud factory is installed (user logged in).
-            cloud_only = cloud_control and cloud_send_factory is not None
-            for key in keys.values():
+                # Cloud-only run mode (setattr --cloud-control): drive the device
+                # over the cloud factory with no LAN socket. Only meaningful when a
+                # cloud factory is installed (user logged in).
+                cloud_only = cloud_control and cloud_send_factory is not None
                 dev = device_selector(
                     name=device["device_id"],
                     device_id=device["device_id"],
@@ -318,6 +330,7 @@ class MideaCLI:
                     customize="",
                     mac=device["mac"],
                     serial_number=device["sn"],
+                    manufacturer_code=f"{device.get('manufacturer_code') or 0:04x}",
                     cloud_name=getattr(self.namespace, "cloud_name", None),
                     protocol_code=device.get("protocol_code"),
                     cert_bundle=cert_bundle,
@@ -344,7 +357,9 @@ class MideaCLI:
                         device_list.append(dev)
                         success = True
                     except AuthException:
-                        _LOGGER.debug("Unable to connect with key: %s", key)
+                        _LOGGER.debug(
+                            "Device rejected the current credential candidate.",
+                        )
                     except SocketException:
                         _LOGGER.exception("Device socket closed.")
                     except NoSupportedProtocol:
@@ -357,6 +372,19 @@ class MideaCLI:
                     finally:
                         if not success:
                             dev.close_socket()
+                    if success:
+                        break
+            else:
+                if (
+                    not cloud_control
+                    and device["protocol"] == ProtocolVersion.V3
+                    and not device.get("sn_encrypted")
+                ):
+                    _LOGGER.warning(
+                        "LAN setup failed after trying available credentials. "
+                        "Check connectivity or retry discover --cloud-control "
+                        "with your app account to query through the cloud.",
+                    )
         return device_list
 
     def message(self) -> None:
@@ -948,6 +976,14 @@ def main() -> NoReturn:
         help="Get device SN with host ip.",
         default=False,
         action=BooleanOptionalAction,
+    )
+    discover_parser.add_argument(
+        "--cloud-control",
+        action="store_true",
+        help=(
+            "Discover devices on the LAN, then query their status through the cloud "
+            "using your app account."
+        ),
     )
     discover_parser.set_defaults(func=cli.discover)
 

@@ -2553,6 +2553,71 @@ class TestMideaACDevice:
         assert command.body[10] == 0x40
         assert command.body[14] == 0x32
 
+    def test_bb_full_write_preserves_bus_new_wind_and_remove_odor(self) -> None:
+        """Preserve bus-shared new_wind_machine and fresh_air_remove_odor bits."""
+        device = self._make_device("22397077", 1)
+        x11 = bytearray(90)
+        x11[:6] = bytearray([0xBB, 0x60, 0x00, 0xFF, 0xFF, 0x11])
+        x11[6 + 4] = 0x08  # new_wind_machine on
+        x11[6 + 36] = 0x80  # fresh_air_remove_odor on
+        device.process_message(self._response(x11))
+
+        # Unrelated BB status group (X10) must not clear cached aux flags.
+        x10 = bytearray(90)
+        x10[:6] = bytearray([0xBB, 0x78, 0x00, 0xFF, 0xFF, 0x10])
+        device.process_message(self._response(x10))
+
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.power, False)
+        command = send.call_args.args[0]
+        assert isinstance(command, MessageSubProtocolSet)
+        assert command.body[10] == 0x08
+        assert command.body[42] == 0x88
+
+    def test_standard_bb_fresh_air_write_uses_latest_aux_flags(self) -> None:
+        """Keep shared flags across short reports until X20 explicitly clears them."""
+        device = self._make_device("22396713", 1)
+        body = bytearray(6 + 38)
+        body[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[10] = 0x08
+        body[42] = 0x80
+        device.process_message(self._response(body))
+
+        # In a short X20 the last byte is the trailer, not remove-odor state.
+        body[5] = ListTypes.X20
+        body[10] = 0x09
+        body[42] = 0
+        device.process_message(self._response(body[:-1]))
+        command = device.make_standard_bb_fresh_air_set(
+            DeviceAttributes.fresh_air_mode,
+            "high",
+        )
+        assert command.body[10] == 0x09
+        assert command.body[21:23] == bytes((1, 80))
+        assert command.body[42] == 0x88
+
+        body[10] = 0
+        device.process_message(self._response(body))
+        command = device.make_subprotocol_message_set()
+        assert command.body[10] == 0
+        assert command.body[42] == 0x08
+
+    def test_bb_wired_follow_me_toggle_keeps_other_byte4_flags(self) -> None:
+        """Turning wired follow_me off must not clear bus-shared byte-4 bits."""
+        device = self._make_device("23096633", 1)
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[10] = 0x48  # follow_body_sense (0x40) | new_wind_machine (0x08)
+        device.process_message(self._response(basic))
+
+        with (
+            patch.object(device, "build_send"),
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            device.set_attribute(DeviceAttributes.follow_me, False)
+            command = device.make_subprotocol_message_set()
+            assert command.body[10] == 0x08
+
     @pytest.mark.parametrize("enabled", [False, True])
     def test_bb_wired_follow_me_pending_write_survives_stale_report(
         self,
@@ -3942,6 +4007,33 @@ class TestMideaACDevice:
             device.process_message(self._response(body))
             assert not device._pending_bb_airflow
 
+    def test_central_airflow_queued_write_refreshes_shared_flags(self) -> None:
+        """A queued swing write must not restart fresh air after an X20 update."""
+        device = self._make_device("22396569", 1)
+        device._writer = Mock()
+        loop = Mock()
+        device._stream_loop = loop
+        body = bytearray(6 + 38)
+        body[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[10] = 0x08
+        body[42] = 0x80
+        device.process_message(self._response(body))
+
+        with patch.object(MideaDevice, "_build_send") as send:
+            device.set_swing(True, True)
+            callback, *args = loop.call_soon_threadsafe.call_args.args
+            send.assert_not_called()
+            body[5] = ListTypes.X20
+            body[10] = 0x01
+            body[42] = 0
+            device.process_message(self._response(body))
+            callback(*args)
+
+        command = send.call_args.args[0]
+        assert command.body[10] == 0x01
+        assert command.body[42] == 0x08
+        assert command.body[7] & 0x0F == 0x0F
+
     def test_central_airflow_stale_connection_drops_queued_write(self) -> None:
         """A command queued on an old stream cannot affect a later stream."""
         device = self._make_device("22396569", 1)
@@ -4239,6 +4331,14 @@ class TestMideaACDevice:
 
         message = mock_build_send.call_args[0][0]
         assert message.ieco is False
+
+    def test_set_cool_power_saving(self) -> None:
+        """Test the vendor 0x0089 cool power saving property set."""
+        with patch.object(self.device, "build_send") as mock_build_send:
+            self.device.set_attribute(DeviceAttributes.cool_power_saving.value, True)
+        message = mock_build_send.call_args[0][0]
+        assert isinstance(message, PropertiesSet)
+        assert message.cool_power_saving is True
 
     def test_process_message_captures_ieco_state_and_number(self) -> None:
         """Test process_message publishes iECO state and records its gear."""

@@ -2956,6 +2956,29 @@ class TestMideaACDevice:
                 body[21] = code
                 assert device.process_message(self._response(body))[attr] == name
 
+    def test_ventilation_snapshot_across_expiry(self) -> None:
+        """An ignored status can refresh unrelated flags but not exhaust strength."""
+        device = self._make_device("24296529", 1)
+        body = bytearray(30)
+        body[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[10] = 0x88
+        body[21:23] = bytes((3, 80))
+        device.process_message(self._response(body))
+        device._pending_standard_fresh_air = (True, 60, 10, "heat_exchange")
+        body[10] = 0x18
+        body[21] = 2
+        with patch("midealan.devices.ac.time.monotonic", return_value=9):
+            device.process_message(self._response(body))
+        with patch("midealan.devices.ac.time.monotonic", side_effect=[9, 10]):
+            pending = device.make_standard_bb_fresh_air_set(
+                DeviceAttributes.fresh_air_power,
+                True,
+            )
+            expired = device.make_subprotocol_message_set()
+        assert pending.body[21:23] == bytes((1, 60))
+        assert expired.body[21:23] == bytes((3, 80))
+        assert expired.body[10] == 0x98
+
     def test_extended_bb_pending_speed_survives_power_toggle(self) -> None:
         """Queue speed and power before either command reaches the stream loop."""
         device = self._make_device("24296693", 1)

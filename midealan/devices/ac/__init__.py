@@ -2128,7 +2128,16 @@ class MideaACDevice(MideaDevice):
         return message
 
     def make_subprotocol_message_set(self) -> MessageSubProtocolSet:
-        """Midea AC device make subprotocol message set."""
+        """Build a full BB write from one fresh-air snapshot."""
+        message = self._base_subprotocol_message()
+        if self._model_capabilities.has_standard_bb_fresh_air:
+            fresh_air = self._standard_fresh_air_for_write(time.monotonic())
+            if fresh_air is not None:
+                self._apply_standard_fresh_air(message, *fresh_air)
+        return message
+
+    def _base_subprotocol_message(self) -> MessageSubProtocolSet:
+        """Copy the shared BB fields before applying fresh-air controls."""
         message = MessageSubProtocolSet(self._message_protocol_version)
         message.power = self._attributes[DeviceAttributes.power]
         if self._model_capabilities.has_bb_wired_follow_me:
@@ -2151,10 +2160,6 @@ class MideaACDevice(MideaDevice):
         message.sn8_flag = self._bb_sn8_flag
         message.timer = self._bb_timer
         self._refresh_bb_aux_flags(message)
-        if self._model_capabilities.has_standard_bb_fresh_air:
-            fresh_air = self._standard_fresh_air_for_write(time.monotonic())
-            if fresh_air is not None:
-                self._apply_standard_fresh_air(message, *fresh_air)
         return message
 
     def _apply_standard_fresh_air(
@@ -2162,15 +2167,15 @@ class MideaACDevice(MideaDevice):
         message: MessageSubProtocolSet,
         power: bool,
         speed: int,
-    ) -> str | None:
-        """Apply the independent power flag and return any pending mode."""
+        mode: str | None,
+    ) -> None:
+        """Encode power, speed and ventilation from the same snapshot."""
         message.fresh_air_fan_speed = speed
         if self._model_capabilities.bb_control_masks:
             message.fresh_air_mode = self._bb_fresh_air_mode
-            mode = message.requested_ventilation_mode
-            pending = self._pending_standard_fresh_air
-            if mode is None and pending and time.monotonic() < pending[2]:
-                mode = pending[3]
+            # A stale report may update shared flags but cannot replace the
+            # strength bit belonging to the last accepted ventilation mode.
+            mode = mode or self._attributes.get(DeviceAttributes.ventilation_mode)
             if mode is not None:
                 message.fresh_air_mode, mask, bits = BB_VENTILATION_MODES[mode]
                 message.bb_aux_flags = (message.bb_aux_flags & ~mask) | bits
@@ -2178,12 +2183,10 @@ class MideaACDevice(MideaDevice):
             message.bb_aux_flags &= ~BB_NEW_WIND_MACHINE_MASK
             if power:
                 message.bb_aux_flags |= BB_NEW_WIND_MACHINE_MASK
-            return mode
+            return
         message.fresh_air_mode = (
             BB_STANDARD_FRESH_AIR_ON if power else BB_STANDARD_FRESH_AIR_OFF
         )
-
-        return None
 
     def _refresh_bb_aux_flags(self, message: MessageSubProtocolSet) -> None:
         """Preserve shared BB state while leaving wired Follow Me to its setter."""
@@ -2242,12 +2245,13 @@ class MideaACDevice(MideaDevice):
                 current[1] if current else BB_STANDARD_FRESH_AIR_DEFAULT_SPEED
             )
         elif current is not None:
-            power, speed = current
+            power, speed, _ = current
         else:
             raise MideaLanError(
                 "Fresh-air state is unknown; wait for the initial X11 status",
             )
-        mode = self._apply_standard_fresh_air(cmd, power, speed)
+        mode = cmd.requested_ventilation_mode or (current[2] if current else None)
+        self._apply_standard_fresh_air(cmd, power, speed, mode)
 
         def confirm_write() -> None:
             with self._pending_mode_state_lock:
@@ -2278,11 +2282,11 @@ class MideaACDevice(MideaDevice):
     def _standard_fresh_air_for_write(
         self,
         now: float,
-    ) -> tuple[bool, int] | None:
+    ) -> tuple[bool, int, str | None] | None:
         """Return pending intent, confirmed state, or None while state is unknown."""
         pending = self._pending_standard_fresh_air
         if pending is not None and now < pending[2]:
-            return pending[0], pending[1]
+            return pending[0], pending[1], pending[3]
         if not self._standard_fresh_air_state_known:
             return None
         return (
@@ -2293,6 +2297,7 @@ class MideaACDevice(MideaDevice):
                     int(self._attributes[DeviceAttributes.fresh_air_fan_speed] or 0),
                 ),
             ),
+            None,
         )
 
     def _ignore_stale_standard_fresh_air(
@@ -2494,10 +2499,13 @@ class MideaACDevice(MideaDevice):
         value: bool | float | str,
     ) -> MessageSubProtocolSet:
         """Build the model-gated full BB fresh-air control frame."""
-        message = self.make_subprotocol_message_set()
-        power, current_speed = self._standard_fresh_air_for_write(time.monotonic()) or (
+        message = self._base_subprotocol_message()
+        power, current_speed, mode = self._standard_fresh_air_for_write(
+            time.monotonic(),
+        ) or (
             False,
             BB_STANDARD_FRESH_AIR_DEFAULT_SPEED,
+            None,
         )
         requested_speed = None
         if attr == DeviceAttributes.fresh_air_power:
@@ -2512,7 +2520,12 @@ class MideaACDevice(MideaDevice):
         if requested_speed is not None:
             power = requested_speed > 0
         message.requested_fresh_air = (power, requested_speed or None)
-        self._apply_standard_fresh_air(message, power, requested_speed or current_speed)
+        self._apply_standard_fresh_air(
+            message,
+            power,
+            requested_speed or current_speed,
+            mode,
+        )
         return message
 
     def make_timer_message_set(

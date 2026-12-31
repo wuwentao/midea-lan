@@ -17,7 +17,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from midealan.cli import (
+    _ERROR_HINTS,
     MideaCLI,
+    _failure_details,
     _query_failure,
     get_config_file_path,
     main,
@@ -25,6 +27,7 @@ from midealan.cli import (
 from midealan.cloud import MideaAirCloud, SmartHomeCloud, get_midea_cloud
 from midealan.const import ProtocolVersion
 from midealan.device import AuthException, NoSupportedProtocol
+from midealan.diagnostics import ConnectionErrorCode
 from midealan.discover import _extract_mac
 from midealan.exceptions import SocketException
 from midealan.message import encode_toshiba_frame
@@ -1650,3 +1653,58 @@ async def test_cli_probe_failure_is_not_overwritten(
         assert await cli.discover() == []
     assert "error=token_auth_timeout method=0" in caplog.text
     assert "--cloud-control" not in caplog.text
+
+
+def test_cli_error_hints_cover_lan_and_cloud() -> None:
+    """Every known code has a hint. Preserve unfamiliar codes verbatim."""
+    assert set(_ERROR_HINTS) == set(ConnectionErrorCode) | set(CloudErrorCode)
+    assert "error=future_code" in _failure_details(SetupFailure("stage", "future_code"))
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        ("token_unavailable", "No matching"),
+        ("token_invalid", "malformed"),
+        ("token_input_invalid", "format"),
+        ("token_auth_failed", "rejected"),
+        ("token_auth_timeout", "timed out"),
+        ("token_auth_invalid_response", "Invalid"),
+        ("token_auth_verification_failed", "verify the signature"),
+    ],
+)
+def test_cli_token_hints(code: str, reason: str) -> None:
+    """Name the token in the explanation as well as in the stable code."""
+    hint = _ERROR_HINTS[code]
+    assert "token" in hint.lower()
+    assert reason in hint
+    assert ("--cloud-control" in hint) == (
+        code in {"token_unavailable", "token_auth_failed"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_cli_cloud_login_api_code(caplog: pytest.LogCaptureFixture) -> None:
+    """Show the service code even when login aborts before the device loop."""
+    cli = MideaCLI()
+    cli.namespace = Namespace(
+        cloud_control=True,
+        cloud_name="SmartHome",
+        username="test",
+        password="secret-marker",
+    )
+    cloud = AsyncMock(spec=SmartHomeCloud)
+    cloud.login.return_value = False
+    cloud.login_failure = SetupFailure(
+        SetupStage.CLOUD_LOGIN,
+        CloudErrorCode.CLOUD_API_ERROR,
+        cloud_error_code=4321,
+    )
+    with patch.object(cli, "_get_cloud", return_value=cloud):
+        assert not await cli._ensure_cloud_for_control()
+    assert (
+        "stage=cloud_login error=cloud_api_error method=None api_code=4321"
+        in caplog.text
+    )
+    assert "The cloud API returned an error." in caplog.text
+    assert "secret-marker" not in caplog.text

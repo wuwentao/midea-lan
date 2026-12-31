@@ -15,7 +15,6 @@ import aiohttp
 import platformdirs
 from colorlog import ColoredFormatter
 
-from midealan import device as device_module
 from midealan.cloud import (
     SUPPORTED_CLOUDS,
     MideaAirCloud,
@@ -29,8 +28,10 @@ from midealan.device import (
     AuthException,
     MideaDevice,
     NoSupportedProtocol,
+    QueryTimeout,
 )
 from midealan.devices import device_selector
+from midealan.diagnostics import ConnectionErrorCode
 from midealan.discover import (
     SERIAL_TYPE1_LENGTH,
     SUPPORT_UNSUPPORTED,
@@ -65,18 +66,51 @@ _CLOUD_HINT = (
     "Retry discover --cloud-control with your app account to query through the cloud."
 )
 _ERROR_HINTS: dict[str, str] = {
-    CloudErrorCode.TOKEN_UNAVAILABLE: "No matching LAN credentials. " + _CLOUD_HINT,
-    CloudErrorCode.TOKEN_INVALID: "The cloud returned malformed LAN credentials.",
-    "token_auth_failed": "The device rejected the LAN credentials. " + _CLOUD_HINT,
-    "token_auth_timeout": "Authentication timed out.",
-    "token_auth_invalid_response": "Invalid authentication reply.",
-    "token_auth_verification_failed": "Reply verification failed.",
-    "lan_query_timeout": "Connected, but no status reply arrived.",
-    "lan_timeout": "Check device power and LAN connectivity.",
-    CloudErrorCode.CLOUD_LOGIN_FAILED: "Check the selected app and account.",
-    CloudErrorCode.CLOUD_API_ERROR: "The cloud rejected the credential request.",
-    CloudErrorCode.CLOUD_QUERY_FAILED: "Check account and appliance status.",
+    CloudErrorCode.TOKEN_UNAVAILABLE: "No matching LAN token/key pair from the cloud. "
+    + _CLOUD_HINT,
+    CloudErrorCode.TOKEN_INVALID: "Missing or malformed LAN token/key from the cloud.",
+    CloudErrorCode.TOKEN_INPUT_INVALID: "Check the supplied LAN token and key format.",
+    ConnectionErrorCode.TOKEN_AUTH_FAILED: "Device rejected LAN token authentication. "
+    + _CLOUD_HINT,
+    ConnectionErrorCode.TOKEN_AUTH_TIMEOUT: "LAN token authentication timed out.",
+    ConnectionErrorCode.TOKEN_AUTH_INVALID_RESPONSE: "Invalid token auth response.",
+    ConnectionErrorCode.TOKEN_AUTH_VERIFICATION_FAILED: (
+        "Could not verify the signature of the LAN token authentication reply."
+    ),
+    ConnectionErrorCode.LAN_QUERY_TIMEOUT: "The LAN status query timed out.",
+    ConnectionErrorCode.LAN_TIMEOUT: "LAN timeout. Check device power and network.",
+    ConnectionErrorCode.LAN_UNREACHABLE: "LAN device or network unreachable.",
+    ConnectionErrorCode.LAN_CONNECTION_REFUSED: "The LAN connection was refused.",
+    ConnectionErrorCode.LAN_CONNECTION_RESET: "The LAN connection was reset.",
+    ConnectionErrorCode.LAN_CONNECTION_CLOSED: "LAN connection closed unexpectedly.",
+    ConnectionErrorCode.LAN_PROTOCOL_UNSUPPORTED: "No supported LAN protocol found.",
+    ConnectionErrorCode.LAN_UNKNOWN_ERROR: "Unknown LAN error. Check connectivity.",
+    ConnectionErrorCode.LEGACY_LOGIN_INVALID_RESPONSE: "Invalid legacy login reply.",
+    ConnectionErrorCode.TLS_HANDSHAKE_FAILED: "The LAN TLS handshake failed.",
+    ConnectionErrorCode.TLS_HANDSHAKE_TIMEOUT: "The LAN TLS handshake timed out.",
+    CloudErrorCode.TLS_CERT_UNAVAILABLE: "No LAN TLS certificate is available.",
+    CloudErrorCode.TLS_CERT_FAILED: "Could not obtain a LAN TLS certificate.",
+    CloudErrorCode.CLOUD_LOGIN_FAILED: "Cloud login failed. Check the app and account.",
+    CloudErrorCode.CLOUD_API_ERROR: "The cloud API returned an error.",
+    CloudErrorCode.CLOUD_UNAVAILABLE: "Could not reach the cloud service.",
+    CloudErrorCode.CLOUD_TIMEOUT: "The cloud request timed out.",
+    CloudErrorCode.CLOUD_INVALID_RESPONSE: "The cloud returned an invalid response.",
+    CloudErrorCode.DEVICE_NOT_BOUND: "The device is not linked to this cloud account.",
+    CloudErrorCode.CLOUD_QUERY_FAILED: "Cloud status query failed. Check the device.",
+    CloudErrorCode.CLOUD_QUERY_TIMEOUT: "The cloud status query timed out.",
+    CloudErrorCode.CLOUD_CONTROL_UNSUPPORTED: "Cloud control is unsupported.",
+    CloudErrorCode.CLOUD_CONTROL_FAILED: "The cloud control request failed.",
+    CloudErrorCode.CLOUD_CONTROL_TIMEOUT: "The cloud control request timed out.",
 }
+
+
+def _failure_details(failure: SetupFailure) -> str:
+    """Keep diagnostic codes visible even when the hint is unavailable."""
+    hint = _ERROR_HINTS.get(failure.code, "Check the reported stage and error code.")
+    return (
+        f"stage={failure.stage} error={failure.code} method={failure.method} "
+        f"api_code={failure.cloud_error_code}. {hint}"
+    )
 
 
 def _query_failure(
@@ -85,10 +119,7 @@ def _query_failure(
     method: int | None,
 ) -> SetupFailure:
     """Distinguish a failed query from an earlier successful authentication."""
-    timed_out = isinstance(
-        exc,
-        (TimeoutError, getattr(device_module, "QueryTimeout", TimeoutError)),
-    )
+    timed_out = isinstance(exc, (TimeoutError, QueryTimeout))
     if cloud_only:
         return SetupFailure(
             SetupStage.CLOUD_QUERY,
@@ -97,13 +128,13 @@ def _query_failure(
             else CloudErrorCode.CLOUD_QUERY_FAILED,
         )
     if timed_out:
-        code = "lan_query_timeout"
+        code = ConnectionErrorCode.LAN_QUERY_TIMEOUT
     elif isinstance(exc, NoSupportedProtocol):
-        code = "lan_protocol_unsupported"
+        code = ConnectionErrorCode.LAN_PROTOCOL_UNSUPPORTED
     elif isinstance(exc, SocketException):
-        code = "lan_connection_closed"
+        code = ConnectionErrorCode.LAN_CONNECTION_CLOSED
     else:
-        code = "lan_unknown_error"
+        code = ConnectionErrorCode.LAN_UNKNOWN_ERROR
     return SetupFailure(SetupStage.STATUS_QUERY, code, method)
 
 
@@ -243,9 +274,8 @@ class MideaCLI:
         if not await cloud.login():
             failure = cloud.login_failure
             _LOGGER.error(
-                "error=%s Cloud control requires a cloud login, but authentication "
-                "failed. Not falling back to LAN control.",
-                failure.code,
+                "Cloud control requires a cloud login. %s No LAN fallback.",
+                _failure_details(failure),
             )
             return False
         self._cloud = cloud
@@ -371,14 +401,7 @@ class MideaCLI:
                 device_list.append(found)
                 continue
             failure = summarize_connection_errors(attempts)
-            _LOGGER.warning(
-                "Device setup failed stage=%s error=%s method=%s api_code=%s. %s",
-                failure.stage,
-                failure.code,
-                failure.method,
-                failure.cloud_error_code,
-                _ERROR_HINTS.get(failure.code, "Check connectivity and retry."),
-            )
+            _LOGGER.warning("Device setup failed %s", _failure_details(failure))
         return device_list
 
     async def _probe_device(

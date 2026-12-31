@@ -1514,8 +1514,13 @@ class MideaACDevice(MideaDevice):
         new_status: dict[str, Any] = {}
         if hasattr(message, "fresh_air_1_tail"):
             self._fresh_air_1_tail = message.fresh_air_1_tail
-        records = getattr(message, "air_records", None)
-        if not records:
+        records = getattr(message, "air_records", {})
+        # A silent 0x0233 report still changes power. Keep the last shared
+        # gear so a later speed command only targets active functions.
+        fresh = self._air_records.get(CapabilityTag.fresh_air_1)
+        if fresh is not None and hasattr(message, "fresh_air_1_power"):
+            fresh[0] = message.fresh_air_1_power
+        elif not records:
             return new_status
         self._air_records.update(records)
         # BB X11 reports humidify state too. Only a validated 0x0235 record

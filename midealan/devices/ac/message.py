@@ -2066,6 +2066,8 @@ class PropertiesBody(NewProtocolMessageBody):
             ):
                 self.fresh_air_1_tail = bytes(record[FRESH_AIR_LENGTH:])
             if record[AIR_RECORD_SPEED_INDEX] not in AIR_RECORD_SPEEDS:
+                if tag == CapabilityTag.fresh_air_1:
+                    self.fresh_air_1_power = record[0]
                 continue
             self.air_records[tag] = bytearray(record)
             if name is not None:
@@ -2097,9 +2099,9 @@ class PropertiesBody(NewProtocolMessageBody):
         if CapabilityTag.screen_display in params:
             self.screen_display_alternate = params[CapabilityTag.screen_display][0] > 0
             self.screen_display_new = True
-        if CapabilityTag.fresh_air_1 in params:
+        data = params.get(CapabilityTag.fresh_air_1)
+        if data is not None and len(data) >= FRESH_AIR_LENGTH:
             self.fresh_air_1 = True
-            data = params[CapabilityTag.fresh_air_1]
             self.fresh_air_power = data[0] == INDIRECT_WIND_VALUE
             self.fresh_air_fan_speed = data[1]
         if CapabilityTag.fresh_air_2 in params:
@@ -3040,6 +3042,7 @@ class MessageACResponse(MessageResponse):
     auxiliary_fan_speed: int
     air_records: dict[int, bytearray]
     fresh_air_1_tail: bytes
+    fresh_air_1_power: int
     # Compressor frequency and coil temperatures populated by A5Body for a
     # validated notify1/A5 payload; realtime_power comes only from C1 group 0x44.
     compressor_frequency: int

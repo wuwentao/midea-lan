@@ -3098,6 +3098,55 @@ class TestMideaACDevice:
                 device.set_attribute(DeviceAttributes.fresh_air_power, True)
             send.assert_not_called()
 
+    @pytest.mark.parametrize("model", ["24296529", "24296693"])
+    @pytest.mark.parametrize(
+        ("power", "speed", "preset"),
+        [
+            (False, 10, "off"),
+            (True, 0, "off"),
+            (True, 1, "silent"),
+            (True, 19, "silent"),
+            (True, 20, "silent"),
+            (True, 39, "silent"),
+            (True, 40, "low"),
+            (True, 103, "full"),
+        ],
+    )
+    def test_extended_fresh_air_presets(
+        self,
+        model: str,
+        power: bool,
+        speed: int,
+        preset: str,
+    ) -> None:
+        """Keep raw speeds independent of the displayed preset."""
+        device = self._make_device(model, 1)
+        body = bytearray(30)
+        body[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[10] = 0x08 if power else 0
+        body[21:23] = bytes((1, speed))
+        status = device.process_message(self._response(body))
+        assert status[DeviceAttributes.fresh_air_mode] == preset
+        assert device.get_attribute(DeviceAttributes.fresh_air_fan_speed) == speed
+        assert device.make_subprotocol_message_set().body[22] == max(1, speed)
+
+    def test_reported_recirculation_before_capabilities(self) -> None:
+        """Show active recirculation without granting writes from X11 alone."""
+        device = self._make_device("24296529", 1)
+        attr = DeviceAttributes.fresh_air_ventilation_mode
+        body = bytearray(30)
+        body[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[10] = 0x08
+        body[21:23] = bytes((5, 60))
+        assert device.process_message(self._response(body))[attr] == "recirculation"
+        assert "recirculation" in device.fresh_air_ventilation_modes
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(attr, "recirculation")
+            send.assert_not_called()
+        body[21] = 1
+        device.process_message(self._response(body))
+        assert "recirculation" not in device.fresh_air_ventilation_modes
+
     @patch.object(MessageACBase, "_message_serial", 0)
     def test_bb_fresh_air_ventilation_modes(self) -> None:
         """Round-trip the plugin modes while preserving power, speed and other flags."""

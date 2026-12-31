@@ -3870,6 +3870,52 @@ class TestMideaACDevice:
             self.device.set_attribute(DeviceAttributes.power_saving, True)
             mock_build_send.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("model", "subtype"),
+        [("22396923", 1), ("22396559", 1), ("UNKNOWN", 42)],
+    )
+    def test_bb_air_quality(self, model: str, subtype: int) -> None:
+        """Replay the 22396923 X10 sample from integration issue 506."""
+        device = self._make_device(model, subtype)
+        assert DeviceAttributes.indoor_pm25 not in device.attributes
+        body = bytearray.fromhex(
+            "bb600000001080808080050000fc0800005014002a000000008023008000"
+            "1500a001d9023e526402273cec13da1700003b0000011208000082140000"
+            "0000ba130000000000002f25090e000000000000000000280a00313030303030000a3030",
+        )
+        frame = self._response(body)
+        status = device.process_message(frame)
+        assert status["indoor_humidity"] == 62
+        with patch.object(device, "send_message_v2") as send:
+            for attr, expected in (
+                (DeviceAttributes.indoor_pm25, 21),
+                (DeviceAttributes.indoor_tvoc, 416),
+                (DeviceAttributes.indoor_co2, 729),
+            ):
+                assert status[attr] == expected
+                assert attr not in device.process_message(self._response(body[:37]))
+                device.set_attribute(attr, 10)
+            send.assert_not_called()
+        body[30:36] = bytes(6)
+        assert device.process_message(self._response(body))["indoor_pm25"] == 0
+
+    def test_bb_air_quality_detection(self) -> None:
+        """Ignore missing channels, partial X10 samples and unrelated BB groups."""
+        device = self._make_device("OTHER", 8)
+        device.process_message(bytes.fromhex(_BB_QUERY_10_REPLY))
+        assert "indoor_pm25" not in device.attributes
+        body = bytearray([0xBB, 0x28, 0, 0, 0, 0x30]) + bytearray(34)
+        body[30:36] = bytes.fromhex("0000ffffd902")
+        device.process_message(self._response(body))
+        assert "indoor_co2" not in device.attributes
+        body[5] = 0x10
+        status = device.process_message(self._response(body))
+        assert status["indoor_co2"] == 729
+        assert "indoor_pm25" not in device.attributes
+        assert "indoor_tvoc" not in device.attributes
+        body[34:36] = bytes.fromhex("ffff")
+        assert device.process_message(self._response(body))["indoor_co2"] is None
+
     def test_set_swing(self) -> None:
         """Test set swing."""
         with patch.object(self.device, "send_message_v2") as mock_build_send:

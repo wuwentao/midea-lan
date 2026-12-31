@@ -34,6 +34,7 @@ from .message import (
     BB_FRESH_AIR_LINK_MODES,
     BB_FRESH_AIR_VENTILATION_MODES,
     BB_NEW_WIND_MACHINE_MASK,
+    BB_SPECIAL_VENTILATION_MODES,
     BB_STANDARD_FRESH_AIR_DEFAULT_SPEED,
     BB_STANDARD_FRESH_AIR_OFF,
     BB_STANDARD_FRESH_AIR_ON,
@@ -786,6 +787,7 @@ class MideaACDevice(MideaDevice):
         self._pending_wired_follow_me: tuple[bool, float] | None = None
         self._pending_bb_airflow: dict[DeviceAttributes, tuple[bool, int, float]] = {}
         self._has_inner_cycle = False
+        self._ventilation_modes = BB_FRESH_AIR_VENTILATION_MODES
         self._pending_standard_fresh_air: tuple[bool, int, float, str | None] | None = (
             None
         )
@@ -946,7 +948,7 @@ class MideaACDevice(MideaDevice):
             return []
         return [
             name
-            for name in BB_FRESH_AIR_VENTILATION_MODES
+            for name in self._ventilation_modes
             if self._can_set_ventilation_mode(name)
             or name == self._attributes.get(DeviceAttributes.fresh_air_ventilation_mode)
         ]
@@ -1466,6 +1468,7 @@ class MideaACDevice(MideaDevice):
         self._update_breeze_mode(message, new_status)
         has_breeze_mode = self._attributes[DeviceAttributes.breeze_mode] is not None
 
+        self._decode_ventilation_mode(message)
         if self._model_capabilities.has_standard_bb_fresh_air and hasattr(
             message,
             "fresh_air_power",
@@ -1662,6 +1665,30 @@ class MideaACDevice(MideaDevice):
         new_status.update(self._refresh_temperature_limits())
         new_status.update(self._process_air_records(message))
         return new_status
+
+    def _decode_ventilation_mode(self, message: MessageACResponse) -> None:
+        """Decode X11/X20 with the menu selected by X10, in either reply order."""
+        if hasattr(message, "special_ventilation"):
+            self._ventilation_modes = (
+                BB_SPECIAL_VENTILATION_MODES
+                if message.special_ventilation
+                else BB_FRESH_AIR_VENTILATION_MODES
+            )
+            if not self._standard_fresh_air_state_known:
+                return
+            mode = self._bb_fresh_air_mode
+        elif hasattr(message, "bb_fresh_air_mode"):
+            mode = message.bb_fresh_air_mode
+        else:
+            return
+        message.fresh_air_ventilation_mode = next(
+            (
+                name
+                for name, (code, mask, bits) in self._ventilation_modes.items()
+                if code == mode and self._bb_aux_flags & mask == bits
+            ),
+            None,
+        )
 
     def _process_air_records(self, message: MessageACResponse) -> dict[str, Any]:
         """Cache raw air records and derive the shared auxiliary fan mode.
@@ -2271,10 +2298,8 @@ class MideaACDevice(MideaDevice):
             mode = mode or self._attributes.get(
                 DeviceAttributes.fresh_air_ventilation_mode,
             )
-            if mode is not None:
-                message.fresh_air_mode, mask, bits = BB_FRESH_AIR_VENTILATION_MODES[
-                    mode
-                ]
+            if mode is not None and mode in self._ventilation_modes:
+                message.fresh_air_mode, mask, bits = self._ventilation_modes[mode]
                 message.bb_aux_flags = (message.bb_aux_flags & ~mask) | bits
             message.bb_control_extension = bytes(self._bb_control_extension)
             message.bb_aux_flags &= ~BB_NEW_WIND_MACHINE_MASK

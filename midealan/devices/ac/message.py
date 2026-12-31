@@ -80,6 +80,16 @@ BB_FRESH_AIR_VENTILATION_MODES = {
     "recirculation": (5, 0, 0),
     "auto": (4, 0, 0),
 }
+# FreshAirPage.js getMode selects this menu only for special_machine_type 1.
+BB_SPECIAL_VENTILATION_MODES = {
+    "heat_exchange": BB_FRESH_AIR_VENTILATION_MODES["heat_exchange"],
+    "boost": (7, 0, 0),
+    "holiday": (8, 0, 0),
+    "auto": BB_FRESH_AIR_VENTILATION_MODES["auto"],
+}
+BB_MACHINE_TYPE_INDEX = 58
+BB_MACHINE_TYPE_MASK = 0x70
+BB_SPECIAL_VENTILATION_TYPE = 0x10
 BB_X20_EXTENSION_START = 37
 BB_X20_FRESH_AIR_MAX_SPEED = 103
 # X20 echo masks from Lua bodyBytes[37..50] and [37..65]. Byte 45 bit 7
@@ -3105,18 +3115,6 @@ class SubProtocolBody(MessageBody):
                         self.bb_aux_flags & BB_NEW_WIND_MACHINE_MASK,
                     )
                     self.bb_fresh_air_mode = mode
-                    self.fresh_air_ventilation_mode = next(
-                        (
-                            name
-                            for name, (
-                                code,
-                                mask,
-                                bits,
-                            ) in BB_FRESH_AIR_VENTILATION_MODES.items()
-                            if code == mode and self.bb_aux_flags & mask == bits
-                        ),
-                        None,
-                    )
                     # Exclude the retained BB trailer and any status-only fields.
                     self.bb_control_extension = bytes(
                         value & mask
@@ -3214,6 +3212,14 @@ class SubProtocolBody(MessageBody):
                 self.has_inner_cycle = bool(
                     subprotocol_body[BB_INNER_CYCLE_INDEX] & BB_INNER_CYCLE_MASK,
                 )
+            # Only the 66-byte X20 Lua defines X10 messageBytes[58] bits 4..6.
+            if (
+                bb_control_masks == BB_X20_EXTENSION_MASKS[66]
+                and subprotocol_body_len > BB_MACHINE_TYPE_INDEX + 2
+            ):
+                self.special_ventilation = (
+                    subprotocol_body[BB_MACHINE_TYPE_INDEX] & BB_MACHINE_TYPE_MASK
+                ) == BB_SPECIAL_VENTILATION_TYPE
             if subprotocol_body_len > BB_SN8_FLAG_INDEX:
                 self.sn8_flag = subprotocol_body[80] == XBB_SN8_BYTE_FLAG
         elif data_type == ListTypes.X12:
@@ -3352,6 +3358,7 @@ class MessageACResponse(MessageResponse):
     air_records: dict[int, bytearray]
     fresh_air_1_tail: bytes
     fresh_air_1_power: int
+    fresh_air_ventilation_mode: str | None
     # Compressor frequency and coil temperatures populated by A5Body for a
     # validated notify1/A5 payload; realtime_power comes only from C1 group 0x44.
     compressor_frequency: int

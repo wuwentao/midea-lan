@@ -4365,3 +4365,17 @@ async def test_validate_bulk_lookup() -> None:
             0: {"token": "bb", "key": "aa"},
         }
     assert attempts[0].code == "token_invalid"
+
+
+@pytest.mark.asyncio
+async def test_bulk_validation_is_opt_in() -> None:
+    """Existing bulk callers keep their results before and after a strict scan."""
+    cloud = get_midea_cloud("SmartHome", Mock(), "account", "password")
+    original = {"token": "legacy-token", "key": "legacy-key"}
+    response = {"tokenlist": [{"udpId": UDP_IDS[1], **original}]}
+    with patch.object(cloud, "_api_request", return_value=response):
+        assert await cloud.get_cloud_keys(100) == {1: original}
+        with capture_connection_errors() as attempts:
+            assert await cloud.get_cloud_keys(100, validate=True) == {}
+        assert attempts[0].code == "token_invalid"
+        assert await cloud.get_cloud_keys(100) == {1: original}

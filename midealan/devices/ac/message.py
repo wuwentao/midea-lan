@@ -3171,7 +3171,7 @@ class SubProtocolBody(MessageBody):
             # Only the 66-byte X20 Lua defines X10 messageBytes[58] bits 4..6.
             if (
                 bb_control_masks == BB_X20_EXTENSION_MASKS[66]
-                and subprotocol_body_len > BB_MACHINE_TYPE_INDEX + 1
+                and subprotocol_body_len > BB_MACHINE_TYPE_INDEX + 2
             ):
                 self.special_ventilation = (
                     subprotocol_body[BB_MACHINE_TYPE_INDEX] & BB_MACHINE_TYPE_MASK

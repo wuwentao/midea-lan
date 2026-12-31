@@ -3150,6 +3150,7 @@ class TestMideaACDevice:
             assert device.get_attribute(attr) is None
             device.process_message(self._response(info))
         assert device.get_attribute(attr) == "boost"
+        info[64] = 0
         device.process_message(self._response(info[:66]))
         assert device.fresh_air_ventilation_modes == [
             "heat_exchange",

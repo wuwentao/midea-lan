@@ -1336,7 +1336,8 @@ class MessageSubProtocolSet(MessageSubProtocol):
         self.wind_lr_angle: int | None = None
         self.fresh_air_mode = BB_STANDARD_FRESH_AIR_ON
         self.fresh_air_fan_speed = BB_STANDARD_FRESH_AIR_DEFAULT_SPEED
-        self.requested_fresh_air: tuple[bool, int] | None = None
+        # A missing speed preserves the latest value when the stream writes.
+        self.requested_fresh_air: tuple[bool, int | None] | None = None
         self.bb_control_extension = b""
 
     def _apply_bb_settings(self, body: bytearray, status: bytes) -> None:

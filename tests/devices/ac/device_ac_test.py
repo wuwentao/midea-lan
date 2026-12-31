@@ -2902,14 +2902,42 @@ class TestMideaACDevice:
         assert device._pending_standard_fresh_air is None
 
     @patch.object(MessageACBase, "_message_serial", 0)
+    def test_extended_bb_requires_status_before_fresh_air_write(self) -> None:
+        """Do not send constructor defaults in a full X20 control."""
+        device = self._make_device("24296529", 1)
+        with patch.object(MideaDevice, "build_send") as send:
+            with pytest.raises(MideaLanError, match="Fresh-air state is unknown"):
+                device.set_attribute(DeviceAttributes.fresh_air_power, True)
+            send.assert_not_called()
+
+    @patch.object(MessageACBase, "_message_serial", 0)
     def test_extended_bb_pending_speed_survives_power_toggle(self) -> None:
-        """An off command before the speed echo keeps the last sent speed."""
+        """Queue speed and power before either command reaches the stream loop."""
         device = self._make_device("24296693", 1)
-        with patch.object(MideaDevice, "build_send", autospec=True) as send:
+        device._writer = Mock()
+        loop = Mock()
+        device._stream_loop = loop
+        body = bytearray(30)
+        body[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[10] = 0x08
+        body[21:23] = bytes((6, 80))
+        device.process_message(self._response(body))
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as send:
             device.set_attribute(DeviceAttributes.fresh_air_fan_speed, 60)
-            send.call_args.args[3]()
             device.set_attribute(DeviceAttributes.fresh_air_power, False)
-            assert send.call_args.args[1].body[22] == 60
+            send.assert_not_called()
+            assert device._pending_standard_fresh_air is None
+            for queued in loop.call_soon_threadsafe.call_args_list:
+                callback, *args = queued.args
+                callback(*args)
+        first, second = (call.args[0].body for call in send.call_args_list)
+        assert first[10] == 0x08
+        assert second[10] == 0
+        assert first[21:23] == second[21:23] == bytes((6, 60))
 
     def test_failed_standard_bb_fresh_air_write_is_not_pending(self) -> None:
         """Commit pending fresh-air intent only after the transport writes."""

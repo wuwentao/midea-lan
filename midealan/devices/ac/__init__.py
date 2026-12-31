@@ -2169,29 +2169,33 @@ class MideaACDevice(MideaDevice):
         on_sent: Callable[[], None] | None = None,
     ) -> None:
         """Merge pending BB state immediately before serializing a full write."""
-        if (
-            isinstance(cmd, MessageSubProtocolSet)
-            and self._model_capabilities.has_standard_bb_fresh_air
+        if not isinstance(cmd, MessageSubProtocolSet) or not (
+            cmd.bb_airflow or self._model_capabilities.has_standard_bb_fresh_air
         ):
-            self._send_standard_bb_fresh_air(cmd, query, on_sent)
-            return
-        if not isinstance(cmd, MessageSubProtocolSet) or not cmd.bb_airflow:
             super().build_send(cmd, query, on_sent)
             return
+        # Extended X20 rewrites the complete AC state, including timer fields.
+        if (
+            self._model_capabilities.bb_control_masks
+            and not self._standard_fresh_air_state_known
+        ):
+            raise MideaLanError(
+                "Fresh-air state is unknown; wait for the initial X11 status",
+            )
 
         with self._stream_state_lock:
             writer = self._writer
             loop = self._stream_loop
         if writer is not None and loop is not None and _running_loop() is not loop:
             loop.call_soon_threadsafe(
-                self._send_scheduled_bb_airflow,
+                self._send_scheduled_bb_control,
                 writer,
                 cmd,
                 query,
                 on_sent,
             )
             return
-        self._send_bb_airflow(writer, cmd, query, on_sent)
+        self._send_bb_control(writer, cmd, query, on_sent)
 
     def _send_standard_bb_fresh_air(
         self,
@@ -2200,30 +2204,32 @@ class MideaACDevice(MideaDevice):
         on_sent: Callable[[], None] | None,
     ) -> None:
         """Preserve confirmed or pending fresh-air state in every full BB write."""
-        with self._pending_mode_state_lock:
-            self._refresh_bb_aux_flags(cmd)
-            requested = cmd.requested_fresh_air
-            fresh_air = requested or self._standard_fresh_air_for_write(
-                time.monotonic(),
+        requested = cmd.requested_fresh_air
+        current = self._standard_fresh_air_for_write(time.monotonic())
+        if requested is not None:
+            power, target_speed = requested
+            speed = target_speed or (
+                current[1] if current else BB_STANDARD_FRESH_AIR_DEFAULT_SPEED
             )
-            if fresh_air is None:
-                raise MideaLanError(
-                    "Fresh-air state is unknown; wait for the initial X11 status",
+        elif current is not None:
+            power, speed = current
+        else:
+            raise MideaLanError(
+                "Fresh-air state is unknown; wait for the initial X11 status",
+            )
+        self._apply_standard_fresh_air(cmd, power, speed)
+
+        def confirm_write() -> None:
+            with self._pending_mode_state_lock:
+                self._pending_standard_fresh_air = (
+                    power,
+                    speed,
+                    time.monotonic() + BB_STANDARD_FRESH_AIR_WRITE_GRACE_PERIOD,
                 )
-            power, speed = fresh_air
-            self._apply_standard_fresh_air(cmd, power, speed)
+            if on_sent is not None:
+                on_sent()
 
-            def confirm_write() -> None:
-                with self._pending_mode_state_lock:
-                    self._pending_standard_fresh_air = (
-                        power,
-                        speed,
-                        time.monotonic() + BB_STANDARD_FRESH_AIR_WRITE_GRACE_PERIOD,
-                    )
-                if on_sent is not None:
-                    on_sent()
-
-            super().build_send(cmd, query, confirm_write if requested else on_sent)
+        super().build_send(cmd, query, confirm_write if requested else on_sent)
 
     def _limit_bb_fresh_air_speed(self, speed: int) -> int:
         """Keep the Lua speed range for extended X20 and percentages otherwise."""
@@ -2273,7 +2279,7 @@ class MideaACDevice(MideaDevice):
                 return False
             return True
 
-    def _send_scheduled_bb_airflow(
+    def _send_scheduled_bb_control(
         self,
         writer: "StreamWriter",
         cmd: MessageSubProtocolSet,
@@ -2282,16 +2288,16 @@ class MideaACDevice(MideaDevice):
     ) -> None:
         """Handle deferred LAN write failures on the device's stream loop."""
         try:
-            self._send_bb_airflow(writer, cmd, query, on_sent)
+            self._send_bb_control(writer, cmd, query, on_sent)
         except (MideaLanError, OSError, RuntimeError, ValueError):
             _LOGGER.debug(
-                "[%s] Scheduled BB airflow send failed",
+                "[%s] Scheduled BB control send failed",
                 self.device_id,
                 exc_info=True,
             )
             self.close_socket()
 
-    def _send_bb_airflow(
+    def _send_bb_control(
         self,
         writer: "StreamWriter | None",
         cmd: MessageSubProtocolSet,
@@ -2303,6 +2309,9 @@ class MideaACDevice(MideaDevice):
                 return
             # X11/X20 may have updated bytes 4 and 36 while this write was queued.
             self._refresh_bb_aux_flags(cmd)
+            if self._model_capabilities.has_standard_bb_fresh_air:
+                self._send_standard_bb_fresh_air(cmd, query, on_sent)
+                return
             cmd.bb_settings = self._bb_settings
             now = time.monotonic()
             pending = (
@@ -2453,23 +2462,20 @@ class MideaACDevice(MideaDevice):
             False,
             BB_STANDARD_FRESH_AIR_DEFAULT_SPEED,
         )
-        speed = current_speed
+        requested_speed = None
         if attr == DeviceAttributes.fresh_air_power:
             power = bool(value)
         elif attr == DeviceAttributes.fresh_air_fan_speed:
             requested_speed = self._limit_bb_fresh_air_speed(int(value))
-            power = requested_speed > 0
-            speed = requested_speed or current_speed
         else:
             requested_speed = self.get_dict_key_by_value(
                 "_fresh_air_fan_speeds",
                 str(value),
             )
-            if requested_speed is not None:
-                power = requested_speed > 0
-                speed = requested_speed or current_speed
-        message.requested_fresh_air = (power, speed)
-        self._apply_standard_fresh_air(message, power, speed)
+        if requested_speed is not None:
+            power = requested_speed > 0
+        message.requested_fresh_air = (power, requested_speed or None)
+        self._apply_standard_fresh_air(message, power, requested_speed or current_speed)
         return message
 
     def make_timer_message_set(

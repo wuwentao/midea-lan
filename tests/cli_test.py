@@ -18,6 +18,7 @@ import pytest
 
 from midealan.cli import (
     MideaCLI,
+    _query_failure,
     get_config_file_path,
     main,
 )
@@ -27,6 +28,12 @@ from midealan.device import AuthException, NoSupportedProtocol
 from midealan.discover import _extract_mac
 from midealan.exceptions import SocketException
 from midealan.message import encode_toshiba_frame
+from midealan.setup_diagnostics import (
+    CloudErrorCode,
+    SetupFailure,
+    SetupStage,
+    summarize_connection_errors,
+)
 
 
 class TestMideaCLI(IsolatedAsyncioTestCase):
@@ -84,7 +91,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
 
     async def test_get_keys(self) -> None:
         """Test get keys."""
-        mock_cloud = AsyncMock()
+        mock_cloud = AsyncMock(spec=SmartHomeCloud)
         with (
             patch("midealan.cli.get_midea_cloud", return_value=mock_cloud),
             patch.object(
@@ -112,7 +119,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             assert keys[99]["token"] == "token99"
             mock_default_keys.assert_called_once()
             mock_default_keys.reset_mock()
-            mock_cloud_keys.assert_called_once_with(0)
+            mock_cloud_keys.assert_called_once_with(0, validate=True)
             mock_cloud_keys.reset_mock()
 
             keys = {k: v async for k, v in self.cli._get_keys(0)}
@@ -168,7 +175,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
 
     async def test_get_cert_bundle_login_failure(self) -> None:
         """A failed cloud login returns no cert bundle."""
-        mock_cloud = AsyncMock()
+        mock_cloud = AsyncMock(spec=SmartHomeCloud)
         mock_cloud.login.return_value = False
         with (
             patch.object(self.cli, "_get_cloud", return_value=mock_cloud),
@@ -631,7 +638,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             "sn": "0000AC12300000001234567890ABCDEF",
             "mac": "1234567890AB",
         }
-        mock_cloud_instance = AsyncMock()
+        mock_cloud_instance = AsyncMock(spec=SmartHomeCloud)
         mock_cloud_instance.login.return_value = False
         mock_device_instance = MagicMock()
         mock_device_instance.connect = AsyncMock(return_value=True)
@@ -1562,3 +1569,81 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             patch.object(mock_path, "exists", return_value=False),
         ):
             get_config_file_path()
+
+
+@pytest.mark.parametrize(
+    ("exc", "cloud", "code"),
+    [
+        (TimeoutError(), True, "cloud_query_timeout"),
+        (NoSupportedProtocol(), True, "cloud_query_failed"),
+        (TimeoutError(), False, "lan_query_timeout"),
+    ],
+)
+def test_query_failure(exc: Exception, *, cloud: bool, code: str) -> None:
+    """A cloud probe cannot fail LAN authentication."""
+    assert _query_failure(exc, cloud, None).code == code
+
+
+def test_summary_preserves_credential_source() -> None:
+    """Distinguish a missing cloud key from a rejected built-in fallback."""
+    missing = SetupFailure(
+        SetupStage.TOKEN_LOOKUP,
+        CloudErrorCode.TOKEN_UNAVAILABLE,
+        1,
+    )
+    fallback = SetupFailure(
+        "token_auth",
+        "token_auth_failed",
+        99,
+    )
+    service = SetupFailure(
+        SetupStage.TOKEN_LOOKUP,
+        CloudErrorCode.CLOUD_API_ERROR,
+        0,
+        9999,
+    )
+    assert summarize_connection_errors([missing, fallback]) == missing
+    assert summarize_connection_errors([missing, service, fallback]) == service
+
+
+@pytest.mark.asyncio
+async def test_cli_probe_failure_is_not_overwritten(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A default credential rejection cannot replace a real credential's timeout."""
+    cli = MideaCLI()
+    cli.namespace = Namespace(
+        host="192.0.2.1",
+        cloud_name="SmartHome",
+        username="test",
+        password="test",
+    )
+    device = {
+        "device_id": 1,
+        "protocol": ProtocolVersion.V3,
+        "type": 0xAC,
+        "ip_address": "192.0.2.1",
+        "port": 6444,
+        "model": "AC",
+        "mac": "",
+        "sn": "",
+    }
+    cloud = AsyncMock(spec=SmartHomeCloud)
+    cloud.get_cloud_keys.return_value = {0: {"token": "00", "key": "11"}}
+    cloud.get_default_keys.return_value = {99: {"token": "22", "key": "33"}}
+    first = MagicMock(
+        connect=AsyncMock(return_value=False),
+        last_connection_error=SetupFailure("token_auth", "token_auth_timeout"),
+    )
+    fallback = MagicMock(
+        connect=AsyncMock(return_value=False),
+        last_connection_error=SetupFailure("token_auth", "token_auth_failed"),
+    )
+    with (
+        patch("midealan.cli.discover", return_value={1: device}),
+        patch.object(cli, "_get_cloud", return_value=cloud),
+        patch("midealan.cli.device_selector", side_effect=[first, fallback]),
+    ):
+        assert await cli.discover() == []
+    assert "error=token_auth_timeout method=0" in caplog.text
+    assert "--cloud-control" not in caplog.text

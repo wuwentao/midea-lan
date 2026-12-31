@@ -239,6 +239,7 @@ class DeviceAttributes(StrEnum):
     compressor_power = "compressor_power"
 
 
+BB_FRESH_AIR_SILENT_SPEED = 20
 BB_FRESH_AIR_DEFAULT_SPEED = 60
 # The BB exhaust preset map has no "medium" (60) entry; use the first
 # advertised non-silent exhaust mode when a power-on command has no prior speed.
@@ -589,7 +590,7 @@ class MideaACDevice(MideaDevice):
 
     _fresh_air_fan_speeds: ClassVar[dict[int, str]] = {
         0: "off",
-        20: "silent",
+        BB_FRESH_AIR_SILENT_SPEED: "silent",
         40: "low",
         60: "medium",
         80: "high",
@@ -930,14 +931,19 @@ class MideaACDevice(MideaDevice):
 
     @property
     def fresh_air_ventilation_modes(self) -> list[str]:
-        """Offer inner circulation only when X10 advertises has_inner_cycle."""
+        """Include the current X11 mode even before X10 confirms write support."""
         if not self._model_capabilities.bb_control_masks:
             return []
         return [
             name
             for name in BB_FRESH_AIR_VENTILATION_MODES
-            if name != "recirculation" or self._has_inner_cycle
+            if self._can_set_ventilation_mode(name)
+            or name == self._attributes.get(DeviceAttributes.fresh_air_ventilation_mode)
         ]
+
+    def _can_set_ventilation_mode(self, name: str) -> bool:
+        """Only X10 has_inner_cycle authorizes writing recirculation."""
+        return name != "recirculation" or self._has_inner_cycle
 
     @property
     def fresh_air_fan_speeds(self) -> list[str]:
@@ -1559,16 +1565,18 @@ class MideaACDevice(MideaDevice):
         if self._has_bb_airflow:
             self._update_bb_airflow(message)
         if has_fresh_air:
-            if self._attributes[DeviceAttributes.fresh_air_power]:
-                for k, v in MideaACDevice._fresh_air_fan_speeds.items():
-                    if self._attributes[DeviceAttributes.fresh_air_fan_speed] < k:
-                        break
-                    self._attributes[DeviceAttributes.fresh_air_mode] = v
-            else:
-                self._attributes[DeviceAttributes.fresh_air_mode] = "off"
-            new_status[DeviceAttributes.fresh_air_mode.value] = self._attributes[
-                DeviceAttributes.fresh_air_mode
-            ]
+            speed = self._attributes[DeviceAttributes.fresh_air_fan_speed]
+            # Extended X11 reports continuous speeds below the first preset.
+            # Keep byte 16 unchanged for subsequent full-state writes.
+            if self._model_capabilities.bb_control_masks and speed > 0:
+                speed = max(speed, BB_FRESH_AIR_SILENT_SPEED)
+            preset = self._fresh_air_mode(
+                self._attributes[DeviceAttributes.fresh_air_power],
+                speed,
+                self._fresh_air_fan_speeds,
+            )
+            self._attributes[DeviceAttributes.fresh_air_mode] = preset
+            new_status[DeviceAttributes.fresh_air_mode.value] = preset
         if not has_breeze_mode and (
             not self._attributes[DeviceAttributes.power]
             or (
@@ -3175,7 +3183,10 @@ class MideaACDevice(MideaDevice):
                     )
                     message.prompt_tone = self._attributes[DeviceAttributes.prompt_tone]
             elif attr == DeviceAttributes.fresh_air_ventilation_mode:
-                if value in self.fresh_air_ventilation_modes:
+                if (
+                    value in self.fresh_air_ventilation_modes
+                    and self._can_set_ventilation_mode(str(value))
+                ):
                     message = self.make_subprotocol_message_set()
                     message.requested_fresh_air_ventilation_mode = str(value)
             elif self._model_capabilities.has_standard_bb_fresh_air and attr in {

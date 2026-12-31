@@ -36,6 +36,7 @@ class ConnectionErrorCode(StrEnum):
     TOKEN_AUTH_TIMEOUT = auto()
     TOKEN_AUTH_INVALID_RESPONSE = auto()
     TOKEN_AUTH_VERIFICATION_FAILED = auto()
+    LEGACY_LOGIN_INVALID_RESPONSE = auto()
     TLS_HANDSHAKE_FAILED = auto()
     TLS_HANDSHAKE_TIMEOUT = auto()
     LAN_QUERY_TIMEOUT = auto()
@@ -64,6 +65,11 @@ def lan_error_code(stage: ConnectionStage, error: Exception) -> ConnectionErrorC
         }.get(stage, ConnectionErrorCode.LAN_TIMEOUT)
     if isinstance(cause, (OSError, SocketException)):
         return _socket_error(cause)
+    if stage == ConnectionStage.LEGACY_LOGIN and isinstance(
+        cause,
+        (asyncio.IncompleteReadError, ValueError, MessageWrongFormat),
+    ):
+        return ConnectionErrorCode.LEGACY_LOGIN_INVALID_RESPONSE
     if stage == ConnectionStage.TLS_HANDSHAKE:
         return ConnectionErrorCode.TLS_HANDSHAKE_FAILED
     if stage == ConnectionStage.TOKEN_AUTH:

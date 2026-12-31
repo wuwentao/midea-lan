@@ -4,8 +4,10 @@ import asyncio
 import contextlib
 import logging
 import time
+import traceback
 from collections.abc import Callable, Coroutine
 from enum import IntEnum, StrEnum
+from pathlib import Path
 from threading import Lock
 from typing import Any, ClassVar, NotRequired, TypedDict, Unpack
 
@@ -635,7 +637,7 @@ class MideaDevice:
 
     @property
     def last_connection_error(self) -> ConnectionErrorInfo | None:
-        """Return the latest LAN setup failure, cleared by a successful connect."""
+        """Return the result of the latest started LAN attempt once complete."""
         return self._last_connection_error
 
     async def connect(self, check_protocol: bool = False) -> bool:
@@ -679,7 +681,7 @@ class MideaDevice:
             # active connection at the success linearization point.
             self._require_current_stream(reader, writer)
             connected = True
-        except Exception as exc:  # noqa: BLE001 - preserve the boolean connect API
+        except Exception as exc:  # noqa: BLE001 - keep the boolean API
             if isinstance(exc, QueryTimeout):
                 code = ConnectionErrorCode.LAN_QUERY_TIMEOUT
             elif isinstance(exc, NoSupportedProtocol):
@@ -687,21 +689,40 @@ class MideaDevice:
             else:
                 code = lan_error_code(stage, exc)
             failure = ConnectionErrorInfo(stage, code)
-            _LOGGER.debug("LAN setup failed stage=%s error=%s", stage, code)
+            self._log_setup_failure(failure, exc)
         finally:
             # Failed logins stay pending until detachment, never briefly plain.
             if not connected:
                 self._close_failed_connection(stream_writer)
         # A late failed attempt must not overwrite a newer connection's result.
         with self._stream_state_lock:
-            current = self._connect_attempt == attempt and self._writer is (
-                stream_writer if connected else None
-            )
-            if current:
+            if self._connect_attempt == attempt:
                 self._last_connection_error = failure
+            # The live stream may belong to an older dial that completed last.
+            current = self._writer is (stream_writer if connected else None)
         if check_protocol and current:
             self.set_available(connected)
         return connected
+
+    def _log_setup_failure(self, failure: ConnectionErrorInfo, exc: Exception) -> None:
+        """Keep stack locations without exception text, local values or frames."""
+        context = (str(self._device_id)[-4:], failure.stage, failure.code)
+        message = "[***%s] LAN setup failed stage=%s error=%s"
+        if isinstance(exc, (AuthException, NoSupportedProtocol)):
+            _LOGGER.warning(message, *context)
+        elif isinstance(exc, (OSError, SocketException)):
+            _LOGGER.debug(message, *context)
+        else:
+            locations = " <- ".join(
+                f"{Path(frame.filename).name}:{frame.lineno} {frame.name}"
+                for frame in traceback.extract_tb(exc.__traceback__)
+            )
+            _LOGGER.error(
+                "[***%s] LAN setup failed stage=%s error=%s exception=%s stack=%s",
+                *context,
+                type(exc).__name__,
+                locations,
+            )
 
     def _install_stream(
         self,

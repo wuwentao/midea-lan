@@ -656,15 +656,51 @@ class TestMideaDevice:
         assert lan_error_code(stage, exception) == code
 
     @pytest.mark.asyncio
-    async def test_connect_generic_exception(self) -> None:
+    async def test_connect_generic_exception(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
         """Test connect with generic exception."""
         self.device._buffer = b"stale"
-        open_connection = AsyncMock(side_effect=Exception())
+        open_connection = AsyncMock(side_effect=ValueError("sensitive-placeholder"))
         with patch("asyncio.open_connection", open_connection):
             assert await self.device.connect() is False
             assert self.device.available is False
             assert self.device._writer is None
             assert self.device._buffer == b""
+
+        assert "exception=ValueError" in caplog.text
+        assert "device.py:" in caplog.text
+        assert "sensitive-placeholder" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_overlapping_dial_owns_availability(self) -> None:
+        """A newer timeout has diagnostics, but the live stream is available."""
+        started = asyncio.Event()
+        resume = asyncio.Event()
+        reader, writer = self._stream_mocks()
+
+        async def dial(
+            *_args: object,
+        ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+            started.set()
+            await resume.wait()
+            return reader, writer
+
+        with (
+            patch("asyncio.open_connection", side_effect=dial),
+            patch.object(self.device, "authenticate"),
+            patch.object(self.device, "refresh_status"),
+        ):
+            first = asyncio.create_task(self.device.connect(check_protocol=True))
+            await started.wait()
+            with patch("asyncio.open_connection", side_effect=TimeoutError):
+                assert not await self.device.connect(check_protocol=True)
+            resume.set()
+            assert await first
+        assert self.device.available
+        assert self.device.last_connection_error is not None
+        assert self.device.last_connection_error.code == "lan_timeout"
 
     @pytest.mark.asyncio
     async def test_failed_dial_does_not_close_replacement_stream(self) -> None:
@@ -674,6 +710,8 @@ class TestMideaDevice:
         with patch("asyncio.open_connection", AsyncMock(side_effect=TimeoutError)):
             assert await self.device.connect() is False
         assert self.device._writer is replacement
+        assert self.device.last_connection_error is not None
+        assert self.device.last_connection_error.code == "lan_timeout"
         replacement.close.assert_not_called()
 
     @pytest.mark.asyncio
@@ -5000,8 +5038,14 @@ class TestMideaDeviceLegacy:
         """A login that can leave bytes in the stream raises AuthException."""
         reader, _ = self._install_login_streams(b"")
         reader.readexactly = AsyncMock(side_effect=read_result)
-        with caplog.at_level(logging.DEBUG), pytest.raises(AuthException):
+        with caplog.at_level(logging.DEBUG), pytest.raises(AuthException) as caught:
             await self.device.authenticate_legacy()
+        code = lan_error_code(ConnectionStage.LEGACY_LOGIN, caught.value)
+        assert code == (
+            "lan_timeout"
+            if read_result is TimeoutError
+            else "legacy_login_invalid_response"
+        )
         assert "V1 legacy login failed" in caplog.text
         assert _LOGIN[-16:].hex() not in caplog.text
         assert self.device._legacy_session is None

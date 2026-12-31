@@ -2547,6 +2547,17 @@ class TestMideaACDevice:
             published_caps = capabilities_updates[-1]["capabilities"]
             assert published_caps["self_clean"] is True
 
+    def test_q13_fan_mode_speed_support(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Decode the Q13 B5 capture from #435 without changing the fan profile."""
+        frame = bytes.fromhex(
+            "aa43ac00000000000803b50d100201051f020100300001001302010119020101"
+            "39000100930001009400010191000100950001009800010016020100ce0001010000e3b4",
+        )
+        self.device.process_message(frame)
+        assert self.device.capabilities["fan_mode_speed_support"] == 1
+        assert "fan_speeds" in self.device.capabilities
+        assert "Unknown capability tag" not in caplog.text
+
     def test_customize_capabilities_publishes_event_on_clear(self) -> None:
         """Test set_customize emits a capabilities event when clearing overrides.
 

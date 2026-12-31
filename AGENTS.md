@@ -87,8 +87,8 @@ user-facing harnesses.
   `docs(contributing): clarify PR titles`) and list affected types in the PR body.
   Use the scoped PR title as the squash subject so git-cliff can show the scope
   in the changelog and release notes.
-- **Commits** must follow Conventional Commits. The scope is optional on
-  individual commits. Do not rewrite commit history just to add a scope.
+- **Commits** must follow Conventional Commits. We recommend including
+  a scope in commit messages.
   Do not commit directly to `main` (prek `no-commit-to-branch`).
 - Recommended dev environment is **uv + a local `.venv`** (`./scripts/setup.sh` or
   `scripts\setup.ps1`); see `.github/CONTRIBUTING.md`.

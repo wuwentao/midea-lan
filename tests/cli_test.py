@@ -17,15 +17,26 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from midealan.cli import (
+    _ERROR_HINTS,
     MideaCLI,
+    _failure_details,
+    _query_failure,
     get_config_file_path,
     main,
 )
-from midealan.cloud import SmartHomeCloud
+from midealan.cloud import MideaAirCloud, SmartHomeCloud, get_midea_cloud
 from midealan.const import ProtocolVersion
 from midealan.device import AuthException, NoSupportedProtocol
+from midealan.diagnostics import ConnectionErrorCode
 from midealan.discover import _extract_mac
 from midealan.exceptions import SocketException
+from midealan.message import encode_toshiba_frame
+from midealan.setup_diagnostics import (
+    CloudErrorCode,
+    SetupFailure,
+    SetupStage,
+    summarize_connection_errors,
+)
 
 
 class TestMideaCLI(IsolatedAsyncioTestCase):
@@ -54,6 +65,14 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             func=MagicMock(),
         )
         self.cli.namespace = self.namespace
+
+    async def asyncTearDown(self) -> None:
+        """Close sessions created by tests that call cloud helpers directly."""
+        session = getattr(self.cli, "session", None)
+        if session is not None and hasattr(session, "close"):
+            result = session.close()
+            if hasattr(result, "__await__"):
+                await result
 
     async def test_get_cloud(self) -> None:
         """Test get cloud."""
@@ -95,7 +114,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             ) as mock_cloud_keys,
             patch.object(mock_cloud, "login", side_effect=[True, False]),
         ):
-            keys = await self.cli._get_keys(0)
+            keys = {k: v async for k, v in self.cli._get_keys(0)}
             assert len(keys) == 3
             assert keys[0]["key"] == "key0"
             assert keys[1]["key"] == "key1"
@@ -108,12 +127,49 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             mock_cloud_keys.assert_called_once_with(0)
             mock_cloud_keys.reset_mock()
 
-            keys = await self.cli._get_keys(0)
+            keys = {k: v async for k, v in self.cli._get_keys(0)}
             assert len(keys) == 1
             assert keys[99]["key"] == "key99"
             assert keys[99]["token"] == "token99"
             mock_default_keys.assert_called_once()
             mock_cloud_keys.assert_not_called()
+
+    async def test_discovery_requests_keys_on_demand(self) -> None:
+        """A successful status reply avoids every subsequent token request."""
+        cloud = SmartHomeCloud("SmartHome", MagicMock(), "user", "password")
+        udp_id = "ab" * 16
+        device = {
+            "device_id": 100,
+            "protocol": ProtocolVersion.V3,
+            "type": 0xAC,
+            "ip_address": "192.0.2.1",
+            "port": 6444,
+            "model": "",
+            "sn": "",
+            "mac": "",
+            "udp_id": udp_id,
+        }
+        dev = MagicMock()
+        dev.connect = AsyncMock(return_value=True)
+        dev.refresh_status = AsyncMock()
+        response = {"tokenlist": [{"udpId": udp_id, "token": "aa", "key": "bb"}]}
+        with (
+            patch("midealan.cli.discover", return_value={100: device}),
+            patch("midealan.cli.device_selector", return_value=dev) as select,
+            patch.object(self.cli, "_get_cloud", return_value=cloud),
+            patch.object(cloud, "login", return_value=True),
+            patch.object(cloud, "_api_request", return_value=response) as request,
+        ):
+            assert await self.cli.discover() == [dev]
+            request.assert_awaited_once()
+            assert request.await_args_list[0].kwargs["data"]["udpid"] == udp_id
+            assert select.call_args.kwargs["token"] == "aa"
+            request.reset_mock()
+            dev.refresh_status.side_effect = [AuthException, None]
+            assert await self.cli.discover() == [dev]
+            # No derived ID matched the response. The default comes last.
+            assert request.await_count == 4
+            assert select.call_args.kwargs["token"] != "aa"
 
     async def test_get_cert_bundle_no_credentials(self) -> None:
         """Without user credentials cert provisioning is refused."""
@@ -238,6 +294,25 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
                 for line in logs.output
             )
             refresh_status_mock.reset_mock()
+
+            # Stop at the first successful status query, including method 0.
+            mock_device_selector.assert_called_once()
+            mock_device_selector.reset_mock()
+            mock_cloud_instance.get_cloud_keys.return_value = {
+                method: {"token": f"token{method}", "key": f"key{method}"}
+                for method in (1, 2, 0)
+            }
+            mock_device_instance.connect.side_effect = [False, False, True]
+            assert await self.cli.discover() == [mock_device_instance]
+            assert [
+                call.kwargs["token"] for call in mock_device_selector.call_args_list
+            ] == ["token1", "token2", "token0"]
+            refresh_status_mock.assert_awaited_once_with(True)
+            refresh_status_mock.reset_mock()
+            mock_device_instance.connect.side_effect = None
+            mock_cloud_instance.get_cloud_keys.return_value = {
+                0: {"token": "token", "key": "key"},
+            }
 
             # V3 device where refresh_status raises: each failure is caught and
             # the device is simply not added to the list.
@@ -489,10 +564,65 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         # Probed exactly once (single empty-credential entry), told cloud_only.
         device_selector_mock.assert_called_once()
         assert device_selector_mock.call_args.kwargs["cloud_only"] is True
+        assert device_selector_mock.call_args.kwargs["manufacturer_code"] == "0000"
         # No LAN socket is opened; the cloud probe stands in for connect().
         mock_device_instance.connect.assert_not_called()
         mock_device_instance.refresh_status.assert_awaited_once_with(True)
         assert result == [mock_device_instance]
+
+    async def test_discover_toshiba_iolife_cloud_only(self) -> None:
+        """Route manufacturer 8 to the Toshiba washer query without LAN auth."""
+        self.namespace.cloud_control = True
+        self.namespace.cloud_name = "Toshiba Iolife"
+        washer = {
+            "device_id": 2,
+            "protocol": ProtocolVersion.V3,
+            "type": 0xDB,
+            "ip_address": "192.0.2.3",
+            "port": 6444,
+            "model": "0000000C",
+            "device_subtype": 9216,
+            "manufacturer_code": 8,
+            "sn": "",
+            "mac": None,
+        }
+        cloud = get_midea_cloud(self.namespace.cloud_name, MagicMock(), "test", "test")
+        query = bytes.fromhex("55aacc330f0001db000000000000030000e687")
+        body = bytearray(47)
+        body[22] = 2
+
+        async def relay(_device_id: int, frame: bytes) -> bytes | None:
+            if frame != query:
+                return None
+            return bytes(encode_toshiba_frame(0xDB, 3, body))
+
+        with (
+            patch("midealan.cli.discover", return_value={2: washer}),
+            patch.object(self.cli, "_get_cloud", return_value=cloud),
+            patch.object(cloud, "login", return_value=True),
+            patch.object(cloud, "get_cloud_keys") as keys,
+            patch.object(cloud, "send_transparent", side_effect=relay) as send,
+            patch("midealan.device.MideaDevice.connect") as connect,
+        ):
+            devices = await self.cli.discover()
+        keys.assert_not_called()
+        connect.assert_not_called()
+        send.assert_any_await(2, query)
+        assert len(devices) == 1
+        assert devices[0].manufacturer_code == "0008"
+        assert devices[0].cloud_only
+        assert devices[0].attributes["status"] == "running"
+
+    async def test_direct_cloud_control_login(self) -> None:
+        """Choose the direct relay endpoint before authenticating."""
+        self.namespace.cloud_control = True
+        cloud = MagicMock(spec=MideaAirCloud)
+        cloud.login = AsyncMock(return_value=True)
+        with patch.object(self.cli, "_get_cloud", return_value=cloud):
+            assert await self.cli._ensure_cloud_for_control()
+        cloud.enable_cloud_control.assert_called_once_with()
+        self.namespace.password = ""
+        assert not await self.cli._ensure_cloud_for_control()
 
     async def test_discover_cloud_control_without_login_aborts(self) -> None:
         """--cloud-control aborts (no LAN fallback) when the cloud login fails.
@@ -1452,3 +1582,139 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             patch.object(mock_path, "exists", return_value=False),
         ):
             get_config_file_path()
+
+
+@pytest.mark.parametrize(
+    ("exc", "cloud", "code"),
+    [
+        (TimeoutError(), True, "cloud_query_timeout"),
+        (NoSupportedProtocol(), True, "cloud_query_failed"),
+        (TimeoutError(), False, "lan_query_timeout"),
+    ],
+)
+def test_query_failure(exc: Exception, *, cloud: bool, code: str) -> None:
+    """A cloud probe cannot fail LAN authentication."""
+    assert _query_failure(exc, cloud, None).code == code
+
+
+def test_summary_preserves_credential_source() -> None:
+    """Distinguish a missing cloud key from a rejected built-in fallback."""
+    missing = SetupFailure(
+        SetupStage.TOKEN_LOOKUP,
+        CloudErrorCode.TOKEN_UNAVAILABLE,
+        1,
+    )
+    fallback = SetupFailure(
+        "token_auth",
+        "token_auth_failed",
+        99,
+    )
+    service = SetupFailure(
+        SetupStage.TOKEN_LOOKUP,
+        CloudErrorCode.CLOUD_API_ERROR,
+        0,
+        9999,
+    )
+    assert summarize_connection_errors([missing, fallback]) == missing
+    assert summarize_connection_errors([missing, service, fallback]) == service
+    login = SetupFailure(SetupStage.CLOUD_LOGIN, CloudErrorCode.CLOUD_TIMEOUT)
+    cert = SetupFailure(SetupStage.TLS_CERT, CloudErrorCode.TLS_CERT_FAILED)
+    assert summarize_connection_errors([login, cert]) == login
+
+
+@pytest.mark.asyncio
+async def test_cli_probe_failure_is_not_overwritten(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A default credential rejection cannot replace a real credential's timeout."""
+    cli = MideaCLI()
+    cli.namespace = Namespace(
+        host="192.0.2.1",
+        cloud_name="SmartHome",
+        username="test",
+        password="test",
+    )
+    device = {
+        "device_id": 1,
+        "protocol": ProtocolVersion.V3,
+        "type": 0xAC,
+        "ip_address": "192.0.2.1",
+        "port": 6444,
+        "model": "AC",
+        "mac": "",
+        "sn": "",
+    }
+    cloud = AsyncMock(spec=SmartHomeCloud)
+    cloud.get_cloud_keys.return_value = {0: {"token": "00", "key": "11"}}
+    cloud.get_default_keys.return_value = {99: {"token": "22", "key": "33"}}
+    first = MagicMock(
+        connect=AsyncMock(return_value=False),
+        last_connection_error=SetupFailure("token_auth", "token_auth_timeout"),
+    )
+    fallback = MagicMock(
+        connect=AsyncMock(return_value=False),
+        last_connection_error=SetupFailure("token_auth", "token_auth_failed"),
+    )
+    with (
+        patch("midealan.cli.discover", return_value={1: device}),
+        patch.object(cli, "_get_cloud", return_value=cloud),
+        patch("midealan.cli.device_selector", side_effect=[first, fallback]),
+    ):
+        assert await cli.discover() == []
+    assert "error=token_auth_timeout method=0" in caplog.text
+    assert "--cloud-control" not in caplog.text
+
+
+def test_cli_error_hints_cover_lan_and_cloud() -> None:
+    """Every known code has a hint. Preserve unfamiliar codes verbatim."""
+    assert set(_ERROR_HINTS) == set(ConnectionErrorCode) | set(CloudErrorCode)
+    assert "error=future_code" in _failure_details(SetupFailure("stage", "future_code"))
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        ("token_unavailable", "No matching"),
+        ("token_invalid", "malformed"),
+        ("token_input_invalid", "format"),
+        ("token_auth_failed", "rejected"),
+        ("token_auth_timeout", "timed out"),
+        ("token_auth_invalid_response", "Invalid"),
+        ("token_auth_verification_failed", "verify the signature"),
+    ],
+)
+def test_cli_token_hints(code: str, reason: str) -> None:
+    """Name the token in the explanation as well as in the stable code."""
+    hint = _ERROR_HINTS[code]
+    assert "token" in hint.lower()
+    assert reason in hint
+    assert ("--cloud-control" in hint) == (
+        code in {"token_unavailable", "token_auth_failed"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_cli_cloud_login_api_code(caplog: pytest.LogCaptureFixture) -> None:
+    """Show the service code even when login aborts before the device loop."""
+    cli = MideaCLI()
+    cli.namespace = Namespace(
+        cloud_control=True,
+        cloud_name="SmartHome",
+        username="test",
+        password="secret-marker",
+    )
+    cloud = AsyncMock(spec=SmartHomeCloud)
+    cloud.login.return_value = False
+    cloud.login_failure = SetupFailure(
+        SetupStage.CLOUD_LOGIN,
+        CloudErrorCode.CLOUD_API_ERROR,
+        cloud_error_code=4321,
+    )
+    with patch.object(cli, "_get_cloud", return_value=cloud):
+        assert not await cli._ensure_cloud_for_control()
+    assert (
+        "stage=cloud_login error=cloud_api_error method=None api_code=4321"
+        in caplog.text
+    )
+    assert "The cloud API returned an error." in caplog.text
+    assert "secret-marker" not in caplog.text

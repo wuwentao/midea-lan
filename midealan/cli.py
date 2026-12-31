@@ -7,6 +7,7 @@ import json
 import logging
 import sys
 from argparse import SUPPRESS, ArgumentParser, BooleanOptionalAction, Namespace
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -17,6 +18,7 @@ from colorlog import ColoredFormatter
 from midealan.cloud import (
     COUNTRY_CODE_VALUES,
     SUPPORTED_CLOUDS,
+    MideaAirCloud,
     MideaCloud,
     get_default_cloud,
     get_midea_cloud,
@@ -27,14 +29,25 @@ from midealan.device import (
     AuthException,
     MideaDevice,
     NoSupportedProtocol,
+    QueryTimeout,
 )
 from midealan.devices import device_selector
+from midealan.diagnostics import ConnectionErrorCode
 from midealan.discover import (
     SERIAL_TYPE1_LENGTH,
     SUPPORT_UNSUPPORTED,
     discover,
 )
-from midealan.exceptions import SocketException
+from midealan.exceptions import CloudError, SocketException
+from midealan.setup_diagnostics import (
+    CloudErrorCode,
+    SetupFailure,
+    SetupStage,
+    capture_connection_errors,
+    probe_failure,
+    record_connection_error,
+    summarize_connection_errors,
+)
 from midealan.tls import CertBundle
 from midealan.version import __version__
 
@@ -48,6 +61,82 @@ SN8_START = 9
 SN8_LENGTH = 8
 SYNTHETIC_SN_PREFIX_LENGTH = SN8_START
 SYNTHETIC_SN_FILL = "0"
+
+
+_CLOUD_HINT = (
+    "Retry discover --cloud-control with your app account to query through the cloud."
+)
+_ERROR_HINTS: dict[str, str] = {
+    CloudErrorCode.TOKEN_UNAVAILABLE: "No matching LAN token/key pair from the cloud. "
+    + _CLOUD_HINT,
+    CloudErrorCode.TOKEN_INVALID: "Missing or malformed LAN token/key from the cloud.",
+    CloudErrorCode.TOKEN_INPUT_INVALID: "Check the supplied LAN token and key format.",
+    ConnectionErrorCode.TOKEN_AUTH_FAILED: "Device rejected LAN token authentication. "
+    + _CLOUD_HINT,
+    ConnectionErrorCode.TOKEN_AUTH_TIMEOUT: "LAN token authentication timed out.",
+    ConnectionErrorCode.TOKEN_AUTH_INVALID_RESPONSE: "Invalid token auth response.",
+    ConnectionErrorCode.TOKEN_AUTH_VERIFICATION_FAILED: (
+        "Could not verify the signature of the LAN token authentication reply."
+    ),
+    ConnectionErrorCode.LAN_QUERY_TIMEOUT: "The LAN status query timed out.",
+    ConnectionErrorCode.LAN_TIMEOUT: "LAN timeout. Check device power and network.",
+    ConnectionErrorCode.LAN_UNREACHABLE: "LAN device or network unreachable.",
+    ConnectionErrorCode.LAN_CONNECTION_REFUSED: "The LAN connection was refused.",
+    ConnectionErrorCode.LAN_CONNECTION_RESET: "The LAN connection was reset.",
+    ConnectionErrorCode.LAN_CONNECTION_CLOSED: "LAN connection closed unexpectedly.",
+    ConnectionErrorCode.LAN_PROTOCOL_UNSUPPORTED: "No supported LAN protocol found.",
+    ConnectionErrorCode.LAN_UNKNOWN_ERROR: "Unknown LAN error. Check connectivity.",
+    ConnectionErrorCode.LEGACY_LOGIN_INVALID_RESPONSE: "Invalid legacy login reply.",
+    ConnectionErrorCode.TLS_HANDSHAKE_FAILED: "The LAN TLS handshake failed.",
+    ConnectionErrorCode.TLS_HANDSHAKE_TIMEOUT: "The LAN TLS handshake timed out.",
+    CloudErrorCode.TLS_CERT_UNAVAILABLE: "No LAN TLS certificate is available.",
+    CloudErrorCode.TLS_CERT_FAILED: "Could not obtain a LAN TLS certificate.",
+    CloudErrorCode.CLOUD_LOGIN_FAILED: "Cloud login failed. Check the app and account.",
+    CloudErrorCode.CLOUD_API_ERROR: "The cloud API returned an error.",
+    CloudErrorCode.CLOUD_UNAVAILABLE: "Could not reach the cloud service.",
+    CloudErrorCode.CLOUD_TIMEOUT: "The cloud request timed out.",
+    CloudErrorCode.CLOUD_INVALID_RESPONSE: "The cloud returned an invalid response.",
+    CloudErrorCode.DEVICE_NOT_BOUND: "The device is not linked to this cloud account.",
+    CloudErrorCode.CLOUD_QUERY_FAILED: "Cloud status query failed. Check the device.",
+    CloudErrorCode.CLOUD_QUERY_TIMEOUT: "The cloud status query timed out.",
+    CloudErrorCode.CLOUD_CONTROL_UNSUPPORTED: "Cloud control is unsupported.",
+    CloudErrorCode.CLOUD_CONTROL_FAILED: "The cloud control request failed.",
+    CloudErrorCode.CLOUD_CONTROL_TIMEOUT: "The cloud control request timed out.",
+}
+
+
+def _failure_details(failure: SetupFailure) -> str:
+    """Keep diagnostic codes visible even when the hint is unavailable."""
+    hint = _ERROR_HINTS.get(failure.code, "Check the reported stage and error code.")
+    return (
+        f"stage={failure.stage} error={failure.code} method={failure.method} "
+        f"api_code={failure.cloud_error_code}. {hint}"
+    )
+
+
+def _query_failure(
+    exc: Exception,
+    cloud_only: bool,
+    method: int | None,
+) -> SetupFailure:
+    """Distinguish a failed query from an earlier successful authentication."""
+    timed_out = isinstance(exc, (TimeoutError, QueryTimeout))
+    if cloud_only:
+        return SetupFailure(
+            SetupStage.CLOUD_QUERY,
+            CloudErrorCode.CLOUD_QUERY_TIMEOUT
+            if timed_out
+            else CloudErrorCode.CLOUD_QUERY_FAILED,
+        )
+    if timed_out:
+        code = ConnectionErrorCode.LAN_QUERY_TIMEOUT
+    elif isinstance(exc, NoSupportedProtocol):
+        code = ConnectionErrorCode.LAN_PROTOCOL_UNSUPPORTED
+    elif isinstance(exc, SocketException):
+        code = ConnectionErrorCode.LAN_CONNECTION_CLOSED
+    else:
+        code = ConnectionErrorCode.LAN_UNKNOWN_ERROR
+    return SetupFailure(SetupStage.STATUS_QUERY, code, method)
 
 
 class MideaCLI:
@@ -102,20 +191,38 @@ class MideaCLI:
             country_code=getattr(self.namespace, "country_code", None),
         )
 
-    async def _get_keys(self, device_id: int) -> dict[int, dict[str, Any]]:
+    async def _get_keys(
+        self,
+        device_id: int,
+        udp_id: str | None = None,
+        *,
+        validate: bool = False,
+    ) -> AsyncIterator[tuple[int, dict[str, Any]]]:
+        """Keep raw bulk lookups compatible. Discovery requests decodable keys."""
         cloud = await self._get_cloud()
         default_keys = await cloud.get_default_keys()
         if not await cloud.login():
+            record_connection_error(
+                cloud.login_failure,
+            )
             _LOGGER.warning(
                 "Failed to authenticate to the cloud. Using only default keys.",
             )
-            return default_keys
-        # Login succeeded: keep this cloud so discover() can reuse it to build a
-        # cloud transparent-control fallback sender (no second login).
-        self._cloud = cloud
-        cloud_keys = await cloud.get_cloud_keys(device_id)
-
-        return {**cloud_keys, **default_keys}
+        else:
+            self._cloud = cloud
+            if udp_id:
+                async for candidate in cloud.iter_cloud_keys(device_id, udp_id):
+                    yield candidate
+            else:
+                keys = (
+                    await cloud.get_cloud_keys(device_id, validate=True)
+                    if validate
+                    else await cloud.get_cloud_keys(device_id)
+                )
+                for candidate in keys.items():
+                    yield candidate
+        for candidate in default_keys.items():
+            yield candidate
 
     async def _get_cert_bundle(self) -> CertBundle | None:
         """Provision a LAN-control certificate for udp_version>=4 devices.
@@ -134,6 +241,9 @@ class MideaCLI:
             return None
         cloud = await self._get_cloud()
         if not await cloud.login():
+            record_connection_error(
+                cloud.login_failure,
+            )
             _LOGGER.warning("Failed to authenticate to the cloud for cert apply.")
             return None
         # Login succeeded: keep this cloud so discover() can reuse it to build a
@@ -157,12 +267,17 @@ class MideaCLI:
         """
         if not getattr(self.namespace, "cloud_control", False):
             return True
+        if not self._has_user_credentials():
+            _LOGGER.error("Cloud control requires --cloud, --username and --password.")
+            return False
         cloud = await self._get_cloud()
+        if isinstance(cloud, MideaAirCloud):
+            cloud.enable_cloud_control()
         if not await cloud.login():
+            failure = cloud.login_failure
             _LOGGER.error(
-                "Cloud control requires a cloud login, but authentication "
-                "failed. Re-run with valid --cloud, --username and --password; "
-                "not falling back to LAN control.",
+                "Cloud control requires a cloud login. %s No LAN fallback.",
+                _failure_details(failure),
             )
             return False
         self._cloud = cloud
@@ -173,35 +288,41 @@ class MideaCLI:
         device: dict[str, Any],
         *,
         cloud_control: bool,
-    ) -> tuple[CertBundle | None, dict[int, dict[str, Any]]] | None:
-        """Resolve the cert bundle and candidate LAN keys for one device.
-
-        Returns ``(cert_bundle, keys)`` to probe with, or ``None`` to skip the
-        device (a TLS device whose certificate could not be provisioned).
-        """
+    ) -> AsyncIterator[tuple[CertBundle | None, int | None, dict[str, Any]]]:
+        """Resolve credentials only as the caller requests another LAN probe."""
+        empty = {"token": "", "key": ""}
         if cloud_control:
             # Cloud-only control opens no LAN socket and drives the device
             # entirely over the cloud, so it reuses neither the LAN token/key
             # nor the TLS certificate. Probe exactly once with a single
             # empty-credential entry (cloud transport ignores token/key), so one
             # appliance yields one device.
-            return None, {0: {"token": "", "key": ""}}
-        if device.get("sn_encrypted"):
+            yield None, None, empty
+        elif device.get("sn_encrypted"):
             # TLS (udp_version>=4): provision one certificate for the whole scan
             # (cached, including a failed None) and drive control through it with
             # an empty token/key.
             if not self._cert_bundle_loaded:
                 self._shared_cert_bundle = await self._get_cert_bundle()
                 self._cert_bundle_loaded = True
-            if self._shared_cert_bundle is None:
-                return None  # no certificate -> cannot drive this TLS device
-            return self._shared_cert_bundle, {0: {"token": "", "key": ""}}
-        keys = (
-            {0: {"token": "", "key": ""}}
-            if device["protocol"] != ProtocolVersion.V3
-            else await self._get_keys(device["device_id"])
-        )
-        return None, keys
+            if self._shared_cert_bundle is not None:
+                yield self._shared_cert_bundle, None, empty
+            else:
+                record_connection_error(
+                    SetupFailure(
+                        SetupStage.TLS_CERT,
+                        CloudErrorCode.TLS_CERT_FAILED,
+                    ),
+                )
+        elif device["protocol"] == ProtocolVersion.V3:
+            async for method, pair in self._get_keys(
+                device["device_id"],
+                device.get("udp_id"),
+                validate=True,
+            ):
+                yield None, method, pair
+        else:
+            yield None, None, empty
 
     async def discover(self) -> list[MideaDevice]:
         """Discover device information."""
@@ -217,7 +338,13 @@ class MideaCLI:
         _LOGGER.info("Found %d devices.", len(devices))
         # get sn
         if getattr(self.namespace, "get_sn", False):
-            _LOGGER.info("Found devices: %s", devices)
+            _LOGGER.info(
+                "Found devices: %s",
+                {
+                    i: {k: v for k, v in d.items() if k != "udp_id"}
+                    for i, d in devices.items()
+                },
+            )
             for device in devices.values():
                 if device.get("sn_encrypted"):
                     _LOGGER.warning(
@@ -270,17 +397,27 @@ class MideaCLI:
                     device.get("support_reason") or "no device package",
                 )
                 continue
-            # Resolve the cert bundle and candidate LAN keys for this device
-            # (cloud-only, TLS-cert, or plain token/key). None means skip it --
-            # e.g. a TLS device whose certificate could not be provisioned.
-            resolved = await self._resolve_device_keys(
-                device,
-                cloud_control=cloud_control,
-            )
-            if resolved is None:
+            with capture_connection_errors() as attempts:
+                found = await self._probe_device(device, cloud_control)
+            if found is not None:
+                device_list.append(found)
                 continue
-            cert_bundle, keys = resolved
+            failure = summarize_connection_errors(attempts)
+            _LOGGER.warning("Device setup failed %s", _failure_details(failure))
+        return device_list
 
+    async def _probe_device(
+        self,
+        device: dict[str, Any],
+        cloud_control: bool,
+    ) -> MideaDevice | None:
+        """Stop at the first successful status reply, keeping failures per device."""
+        # Resolve the cert bundle and candidate LAN keys for this device
+        # (cloud-only, TLS-cert, or plain token/key).
+        async for cert_bundle, method, key in self._resolve_device_keys(
+            device,
+            cloud_control=cloud_control,
+        ):
             # When the user is logged in, install a cloud transparent-control
             # coroutine factory bound to this appliance. build_send only uses it
             # when the LAN socket is unavailable, so LAN-reachable devices are
@@ -302,64 +439,52 @@ class MideaCLI:
             # over the cloud factory with no LAN socket. Only meaningful when a
             # cloud factory is installed (user logged in).
             cloud_only = cloud_control and cloud_send_factory is not None
-            for key in keys.values():
-                dev = device_selector(
-                    name=device["device_id"],
-                    device_id=device["device_id"],
-                    device_type=device["type"],
-                    ip_address=device["ip_address"],
-                    port=device["port"],
-                    token=key["token"],
-                    key=key["key"],
-                    device_protocol=device["protocol"],
-                    model=device["model"],
-                    # Reuse the subtype discover() already decoded instead of 0,
-                    # so the instantiated device matches the real appliance (and
-                    # its 0xA0 reply no longer looks like a subtype mismatch).
-                    subtype=device.get("device_subtype", 0),
-                    customize="",
-                    mac=device["mac"],
-                    serial_number=device["sn"],
-                    cloud_name=getattr(self.namespace, "cloud_name", None),
-                    protocol_code=device.get("protocol_code"),
-                    cert_bundle=cert_bundle,
-                    cloud_send_factory=cloud_send_factory,
-                    cloud_only=cloud_only,
-                )
-                if cloud_only:
-                    # No LAN socket: refresh_status(True) below probes the
-                    # protocol over the cloud (build_send routes there because
-                    # _reader is None and we are on the event loop).
-                    _LOGGER.debug("Probing device over cloud (no socket).")
-                    connected = True
-                else:
-                    _LOGGER.debug("Opening socket for device.")
-                    connected = await dev.connect()
-                if connected:
-                    success = False
-                    try:
-                        # connect() already authenticates V3 devices, so there
-                        # is no need to call authenticate() again here.
-                        _LOGGER.debug("Trying to retrieve device attributes.")
-                        await dev.refresh_status(True)
-                        _LOGGER.info("Found device:\n%s", dev.attributes)
-                        device_list.append(dev)
-                        success = True
-                    except AuthException:
-                        _LOGGER.debug("Unable to connect with key: %s", key)
-                    except SocketException:
-                        _LOGGER.exception("Device socket closed.")
-                    except NoSupportedProtocol:
-                        _LOGGER.exception("Unable to retrieve device attributes.")
-                    except OSError:
-                        # OSError covers TimeoutError/ConnectionResetError raised
-                        # by authenticate()/refresh_status(); catch it so one
-                        # unreachable device doesn't abort the whole scan.
-                        _LOGGER.exception("Connection error during device query.")
-                    finally:
-                        if not success:
-                            dev.close_socket()
-        return device_list
+            dev = device_selector(
+                name=device["device_id"],
+                device_id=device["device_id"],
+                device_type=device["type"],
+                ip_address=device["ip_address"],
+                port=device["port"],
+                token=key["token"],
+                key=key["key"],
+                device_protocol=device["protocol"],
+                model=device["model"],
+                # Reuse the subtype discover() already decoded instead of 0,
+                # so the instantiated device matches the real appliance (and
+                # its 0xA0 reply no longer looks like a subtype mismatch).
+                subtype=device.get("device_subtype", 0),
+                customize="",
+                mac=device["mac"],
+                serial_number=device["sn"],
+                manufacturer_code=f"{device.get('manufacturer_code') or 0:04x}",
+                cloud_name=getattr(self.namespace, "cloud_name", None),
+                protocol_code=device.get("protocol_code"),
+                cert_bundle=cert_bundle,
+                cloud_send_factory=cloud_send_factory,
+                cloud_only=cloud_only,
+            )
+            if not cloud_only and not await dev.connect():
+                record_connection_error(probe_failure(dev, method))
+                continue
+            success = False
+            try:
+                await dev.refresh_status(True)
+                success = True
+            except (
+                AuthException,
+                SocketException,
+                NoSupportedProtocol,
+                OSError,
+                CloudError,
+            ) as exc:
+                record_connection_error(_query_failure(exc, cloud_only, method))
+            finally:
+                if not success:
+                    dev.close_socket()
+            if success:
+                _LOGGER.info("Found device:\n%s", dev.attributes)
+                return dev
+        return None
 
     def message(self) -> None:
         """Load message into device."""
@@ -957,6 +1082,14 @@ def main() -> NoReturn:
         help="Get device SN with host ip.",
         default=False,
         action=BooleanOptionalAction,
+    )
+    discover_parser.add_argument(
+        "--cloud-control",
+        action="store_true",
+        help=(
+            "Discover devices on the LAN, then query their status through the cloud "
+            "using your app account."
+        ),
     )
     discover_parser.set_defaults(func=cli.discover)
 

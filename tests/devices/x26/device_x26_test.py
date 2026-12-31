@@ -182,6 +182,19 @@ class TestMidea26Device:
         assert self.device.attributes[DeviceAttributes.current_radar] == 1
         assert self.device.attributes[DeviceAttributes.current_temperature] == 25
 
+    def test_process_message_lamp_controls(self) -> None:
+        """Test Lua function settings are exposed as device attributes."""
+        self.device.process_message(
+            _build_message(
+                MessageType.query,
+                _build_body({2: 80, 4: 20, 5: 1, 6: 15, 7: 30, 8: 2, 29: 1, 30: 10}),
+            ),
+        )
+        assert self.device.attributes[DeviceAttributes.main_light_brightness] == 80
+        assert self.device.attributes[DeviceAttributes.night_light_brightness] == 20
+        assert self.device.attributes[DeviceAttributes.radar_induction_enable] == 1
+        assert self.device.attributes[DeviceAttributes.delay_time] == 10
+
     def test_process_message_sensors_invalid(self) -> None:
         """Test process message with 0xFF sensors keeps them unset."""
         self.device.process_message(
@@ -297,6 +310,30 @@ class TestMidea26Device:
             message = mock_build_send.call_args[0][0]
             assert isinstance(message, MessageSet)
             assert message.fields["MAIN_LIGHT_BRIGHTNESS"] == 100
+
+    def test_set_attribute_brightness(self) -> None:
+        """Test brightness controls reuse the complete function frame."""
+        self.device.process_message(
+            _build_message(MessageType.query, _build_body({2: 100, 4: 20})),
+        )
+        with patch.object(self.device, "build_send") as mock_build_send:
+            self.device.set_attribute(DeviceAttributes.main_light_brightness.value, 60)
+            message = mock_build_send.call_args[0][0]
+            assert isinstance(message, MessageSet)
+            assert message.fields["MAIN_LIGHT_BRIGHTNESS"] == 60
+            assert message._body[1] == 60
+            assert message._body[3] == 20
+
+    def test_brightness_preserves_pending_light_state(self) -> None:
+        """Test brightness writes keep a preceding requested light state."""
+        self.device._attributes[DeviceAttributes.mode] = "off"
+        self.device._attributes[DeviceAttributes.direction] = "oscillate"
+        with patch.object(self.device, "build_send") as mock_build_send:
+            self.device.set_attribute(DeviceAttributes.main_light.value, True)
+            self.device.set_attribute(DeviceAttributes.main_light_brightness.value, 60)
+            brightness_message = mock_build_send.call_args_list[1][0][0]
+            assert isinstance(brightness_message, MessageSet)
+            assert brightness_message.main_light is True
 
     def test_set_attribute_not_settable(self) -> None:
         """Test set attribute with a read-only attribute does not send."""

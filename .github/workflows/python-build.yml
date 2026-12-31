@@ -50,14 +50,11 @@ jobs:
         run: uv python install ${{ matrix.python-version }}
       - name: Install dependencies
         run: |
-          uv venv --python ${{ matrix.python-version }}
-          uv pip install -r requirements-all.txt prek build
+          uv sync --python ${{ matrix.python-version }}
         shell: bash
       - name: Activate virtualenv
-        # This repo has no pyproject.toml, so expose the .venv to later steps by
-        # putting it on PATH. On Windows the venv layout is .venv/Scripts and
-        # GITHUB_PATH needs a native path (cygpath), otherwise system hooks like
-        # pylint can't find their executable.
+        # Expose the uv-managed .venv to later steps. On Windows the venv layout
+        # is .venv/Scripts and GITHUB_PATH needs a native path.
         run: |
           if [ -d .venv/bin ]; then
             echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
@@ -78,7 +75,7 @@ jobs:
         run: prek run --show-diff-on-failure --color=always --all-files
         shell: bash
       - name: Build midea-lan
-        run: python -m build
+        run: uv build
         shell: bash
       - name: Test with pytest
         run: |
@@ -129,9 +126,7 @@ jobs:
         run: uv python install 3.14
       - name: Build package
         run: |
-          uv venv --python 3.14
-          uv pip install build
-          .venv/bin/python3 -m build
+          uv build
         shell: bash
       - name: Publish package
         uses: pypa/gh-action-pypi-publish@release/v1

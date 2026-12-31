@@ -18,7 +18,7 @@ GitHub 路径：`.github/CONTRIBUTING.zh.md`
   - [3. 安装 uv](#3-安装-uv)
   - [4. 快速开始](#4-快速开始)
   - [5. Windows 用户](#5-windows-用户)
-  - [6. 中国大陆网络镜像](#6-中国大陆网络镜像)
+  - [6. 依赖来源](#6-依赖来源)
   - [7. 常用命令](#7-常用命令)
   - [8. 提交与 Pull Request 工作流](#8-提交与-pull-request-工作流)
   - [9. 代码风格、prek 与测试](#9-代码风格prek-与测试)
@@ -113,19 +113,11 @@ uv run prek install --hook-type commit-msg
 
 ---
 
-## 6. 中国大陆网络镜像
+## 6. 依赖来源
 
-如果 PyPI 或 Python 下载较慢，可在运行 setup 脚本**之前**将 uv 指向镜像：
-
-```bash
-# PyPI 包镜像（以清华源为例）
-export UV_DEFAULT_INDEX="https://pypi.tuna.tsinghua.edu.cn/simple"
-# Python 解释器下载镜像
-export UV_PYTHON_INSTALL_MIRROR="https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone/"
-```
-
-在 Windows PowerShell 中使用 `$env:UV_DEFAULT_INDEX = "..."` 代替 `export`。
-你也可以将它们写入 shell 配置文件长期生效。
+提交 `uv.lock` 前，请确认包索引为 `https://pypi.org/simple`，下载地址以
+`https://files.pythonhosted.org/` 开头。请将本地网络设置保留在本机，避免影响
+其他贡献者和 GitHub Actions。
 
 ---
 

@@ -139,6 +139,8 @@ midealan discover --host 192.0.2.121 \
   --cloud "美的美居" --username "user@example.com" --password "secret"
 ```
 
+局域网认证失败时，可在 `discover` 命令中使用个人 App 账号并加上 `--cloud-control`。设备发现仍通过局域网进行，状态查询通过所选云服务转发，无需 LAN Token/Key。已注册的七个 App 均有转发实现，实际可用性取决于账号、云服务及设备。
+
 `--get_sn` 只读取设备序列号，而不读取完整属性。2024 年后的 TLS 设备在局域网上的序列号是加密
 的，无法通过这种方式读取；请改用 `info` 显示的云端序列号。
 
@@ -308,7 +310,7 @@ cd midea-lan
 和端到端测试。集成仓库的 CI 与本地开发环境直接从 `manifest.json` 安装运行时依赖；其
 `pyproject.toml` 与 `uv.lock` 只包含开发和测试依赖，不包含 `midea-lan`。库 PR 合并后，只需
 将 manifest 改为 `wuwentao/midea-lan@main`（若已指向则无需修改）。集成 PR 只能在 manifest
-指向上游 `main` 或包含集成 PR 所依赖全部库改动的正式发布版本时才能合并，因此无需等待库发布。lib PR 合并后不会立即发布库版本，但集成 PR 无需等待：将 manifest 切换到上游 `main` 后即可继续验证。维护者会根据已合并的 PR 定期发布集成版本：生成 changelog，将 manifest 中的 `midea-lan` 更新为包含所需库改动的正式发布版本，并发布 `midea_ac_lan` release。
+指向上游 `main` 或包含集成 PR 所依赖全部库改动的正式发布版本时才能合并，因此无需等待库发布。lib PR 合并后不会立即发布库版本，但集成 PR 无需等待：将 manifest 切换到上游 `main` 后即可继续验证。维护者会根据已合并的 PR 定期发布集成版本：生成 changelog，将 manifest 中的 `midea-lan` 更新为包含所需库改动的正式发布版本，并发布 `midea_ac_lan` release。每个生成的 release 都会在最前面单独列出 `⚠ BREAKING CHANGES`，GitHub Release note 也从同一个 changelog 区块提取。
 
 ### 新增设备支持
 

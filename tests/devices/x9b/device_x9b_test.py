@@ -1,6 +1,6 @@
 """Test x9b Device."""
 
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Mapping
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -21,7 +21,6 @@ from midealan.devices.x9b.message import (
     X9BProtocol,
 )
 from midealan.exceptions import SocketException, ValueOutOfRange, ValueWrongType
-from midealan.message import MessageType
 
 
 class TestMideaX9BDevice:
@@ -48,6 +47,10 @@ class TestMideaX9BDevice:
     def test_appliance_alias(self) -> None:
         """The MideaAppliance alias resolves to the device class."""
         assert issubclass(MideaAppliance, MideaX9BDevice)
+
+    def test_power_save_silence_expected(self) -> None:
+        """0x9B opts into power-save silence handling (issue #307)."""
+        assert self.device._power_save_silence_expected() is True
 
     def test_initial_attributes(self) -> None:
         """All decoder attributes start as None."""
@@ -156,26 +159,234 @@ class TestMideaX9BDevice:
             status_v4_protocol=False,
         )
 
-    def test_status_v4_controls_are_read_only(self) -> None:
-        """Unverified VALUE_VERSION=4 controls are ignored until device testing."""
+    def test_status_v4_power_maps_to_work_status(self) -> None:
+        """V4 power drives work_status (standby on / save_power off), issue #307.
+
+        The firmware ignores the dedicated power command (0x11/0x01 decode as
+        ota_updating/save_power in the V4 status map), so a V4 power write must
+        set the status byte through work_status instead of ``message.power``.
+        """
         device = self._make_device(model="unlisted")
         device._protocol_flags[X9BProtocol.STATUS_V4] = True
         with patch.object(device, "build_send") as mock_send:
             device.set_attribute("power", value=True)
-        mock_send.assert_not_called()
+        message = mock_send.call_args.args[0]
+        assert isinstance(message, MessageSetState)
+        assert message.power is None  # not the ignored dedicated power command
+        assert message.work_status == "standby"
+        assert message._status_v4 is True
+        # standby -> 0x02 in the status byte, not the ignored power 0x11
+        assert list(message.body) == [0x02, 0x02, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
 
-    def test_status_v4_blocks_direct_set_commands(self) -> None:
-        """The outbound path also blocks V4 structured and custom set commands."""
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute("power", value=False)
+        message = mock_send.call_args.args[0]
+        assert isinstance(message, MessageSetState)
+        assert message.work_status == "save_power"
+        assert list(message.body)[:2] == [0x02, 0x01]  # save_power -> 0x01
+
+    def test_status_v4_param_uses_v4_encoding(self) -> None:
+        """A V4 numeric parameter threads the V4 flag into the param message."""
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute("fire_power", "fire_power_5")
+        message = mock_send.call_args.args[0]
+        assert isinstance(message, MessageSetParam)
+        assert message._status_v4 is True
+        assert list(message.body)[3:5] == [0x02, 0x05]
+
+    def test_status_v4_time_write_preserves_other_components(self) -> None:
+        """A V4 single time-field write keeps the device's current h/m/s."""
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        device._attributes["hour_set"] = 1
+        device._attributes["second_set"] = 45
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute("minute_set", 30)
+        message = mock_send.call_args.args[0]
+        assert isinstance(message, MessageSetParam)
+        assert (message.hour_set, message.minute_set, message.second_set) == (
+            1,
+            30,
+            45,
+        )
+        assert list(message.body)[3:7] == [0x01, 1, 30, 45]  # full h/m/s preserved
+
+    def test_status_v4_time_write_without_known_siblings_fills_zero(self) -> None:
+        """Unknown sibling time components fall back to the encoder's 0x00."""
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute("minute_set", 30)
+        message = mock_send.call_args.args[0]
+        assert isinstance(message, MessageSetParam)
+        assert message.hour_set is None
+        assert message.second_set is None
+        assert list(message.body)[3:7] == [0x01, 0x00, 30, 0x00]
+
+    def test_status_v4_time_write_merges_pending_sibling(self) -> None:
+        """Two rapid single-field time writes merge, not clobber (issue #307).
+
+        Fire-and-forget writes never refresh ``_attributes``, so the second
+        write must seed the first field from the value just sent, not the stale
+        decoded cache.
+        """
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        device._attributes["hour_set"] = 0
+        device._attributes["minute_set"] = 20
+        device._attributes["second_set"] = 0
+        # First write: hour_set -> 1. Siblings seed from the decoded cache.
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute("hour_set", 1)
+        first = mock_send.call_args.args[0]
+        assert list(first.body)[3:7] == [0x01, 1, 20, 0]
+        assert {k: v.value for k, v in device._pending_v4_time.items()} == {
+            "hour_set": 1,
+        }
+        # Second write before any status refresh: minute_set -> 30. hour_set
+        # must come from the pending first write (1), not the stale cache (0).
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute("minute_set", 30)
+        second = mock_send.call_args.args[0]
+        assert (second.hour_set, second.minute_set, second.second_set) == (1, 30, 0)
+        assert list(second.body)[3:7] == [0x01, 1, 30, 0]
+        assert {k: v.value for k, v in device._pending_v4_time.items()} == {
+            "hour_set": 1,
+            "minute_set": 30,
+        }
+
+    def test_status_v4_time_refresh_clears_confirmed_pending(self) -> None:
+        """A refresh reporting the sent value confirms and clears pending (#307)."""
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        with patch.object(device, "build_send"):
+            device.set_attribute("hour_set", 5)
+        assert device._pending_v4_time["hour_set"].value == 5
+        # A response without time fields (camera OTA) leaves pending intact.
+        with patch("midealan.devices.x9b.MessageX9BResponse") as mock_response:
+            instance = mock_response.return_value
+            instance.protocol_version = ProtocolVersion.V3
+            instance.response_protocol = X9BProtocol.CAMERA_OTA
+            instance.detected_protocols = {X9BProtocol.CAMERA_OTA}
+            instance.protocol_evidence = {X9BProtocol.CAMERA_OTA: "camera OTA frame"}
+            instance.attributes = {"camera_version": "V1.2.3"}
+            device.process_message(b"camera response")
+        assert device._pending_v4_time["hour_set"].value == 5
+        # A status refresh reporting the same value confirms and clears it.
+        self._feed_v4_status(
+            device,
+            {"hour_set": 5, "minute_set": 0, "second_set": 0},
+        )
+        assert device._pending_v4_time == {}
+
+    @staticmethod
+    def _feed_v4_status(
+        device: MideaX9BDevice,
+        attributes: Mapping[str, object],
+    ) -> None:
+        """Deliver a V4 status response carrying ``attributes`` to ``device``."""
+        with patch("midealan.devices.x9b.MessageX9BResponse") as mock_response:
+            instance = mock_response.return_value
+            instance.protocol_version = ProtocolVersion.V3
+            instance.response_protocol = X9BProtocol.STATUS
+            instance.detected_protocols = {X9BProtocol.STATUS, X9BProtocol.STATUS_V4}
+            instance.protocol_evidence = {
+                X9BProtocol.STATUS: "status frame",
+                X9BProtocol.STATUS_V4: "complete V4 status tail",
+            }
+            instance.attributes = dict(attributes)
+            device.process_message(b"V4 status response")
+
+    def test_status_v4_time_refresh_keeps_then_retires_unconfirmed(self) -> None:
+        """A stale snapshot must not resurrect an older time sibling (issue #307).
+
+        A periodic query reply can be an older snapshot that predates a write
+        (refresh_status parses periodic replies asynchronously), so a refresh
+        reporting a different value does not confirm the write: the pending
+        value is kept so a following sibling write still merges it, and is
+        retired only after repeated refreshes keep disagreeing (a rejected or
+        panel-overridden write).
+        """
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        device._attributes["hour_set"] = 0
+        device._attributes["minute_set"] = 20
+        device._attributes["second_set"] = 0
+        # Write hour -> 1 (records pending hour 1), simulating a user change.
+        with patch.object(device, "build_send"):
+            device.set_attribute("hour_set", 1)
+        assert device._pending_v4_time["hour_set"].value == 1
+        # A stale in-flight snapshot still reporting hour 0 must not confirm it.
+        self._feed_v4_status(
+            device,
+            {"hour_set": 0, "minute_set": 20, "second_set": 0},
+        )
+        assert device._pending_v4_time["hour_set"].value == 1
+        # So a sibling write still merges the kept hour 1, not the stale 0.
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute("minute_set", 30)
+        merged = mock_send.call_args.args[0]
+        assert list(merged.body)[3:7] == [0x01, 1, 30, 0]
+        # A second disagreeing refresh retires the never-confirmed hour write.
+        self._feed_v4_status(
+            device,
+            {"hour_set": 0, "minute_set": 30, "second_set": 0},
+        )
+        assert "hour_set" not in device._pending_v4_time
+
+    def test_status_v4_set_commands_pass_through(self) -> None:
+        """With the V4 gate removed, set and query frames reach the transport."""
         device = self._make_device(model="unlisted")
         device._protocol_flags[X9BProtocol.STATUS_V4] = True
         with patch.object(device, "send_message") as mock_send:
-            device.build_send(MessageSetCooking(ProtocolVersion.V3))
-            mock_send.assert_not_called()
-            device.send_command(MessageType.set, bytearray([0x01]))
-            mock_send.assert_not_called()
-            device.build_send(MessageQuery(ProtocolVersion.V3), query=True)
+            device.build_send(MessageSetCooking(ProtocolVersion.V3, status_v4=True))
             mock_send.assert_called_once()
+            device.build_send(MessageQuery(ProtocolVersion.V3), query=True)
+            assert mock_send.call_count == 2
             assert mock_send.call_args.kwargs == {"query": True}
+
+    @pytest.mark.parametrize(
+        ("attr", "value"),
+        [
+            ("camera", True),
+            ("hot_wind", True),
+            ("screen_luminance", 5),
+            ("volume", 7),
+        ],
+    )
+    def test_status_v4_rejects_non_v4_state_attributes(
+        self,
+        attr: str,
+        value: bool | int,
+    ) -> None:
+        """Attributes absent from the V4 state frame are dropped, not mis-encoded."""
+        device = self._make_device(model="unlisted")
+        device._protocol_flags[X9BProtocol.STATUS_V4] = True
+        with patch.object(device, "build_send") as mock_send:
+            device.set_attribute(attr, value)
+        mock_send.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("attr", "value"),
+        [
+            ("camera", True),
+            ("hot_wind", True),
+            ("screen_luminance", 5),
+            ("volume", 7),
+        ],
+    )
+    def test_non_v4_routes_those_state_attributes(
+        self,
+        attr: str,
+        value: bool | int,
+    ) -> None:
+        """Without the V4 layout the same attributes still build a state frame."""
+        with patch.object(self.device, "build_send") as mock_send:
+            self.device.set_attribute(attr, value)
+        message = mock_send.call_args.args[0]
+        assert isinstance(message, MessageSetState)
 
     def test_camera_ota_alone_does_not_block_standard_set(self) -> None:
         """An OTA extension response alone does not select the V4 write layout."""

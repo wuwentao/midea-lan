@@ -2,11 +2,12 @@
 
 import logging
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
 from midealan.discover import (
+    DEVICE_INFO_MSG,
     DISCOVERY_MIN_REPLY_LENGTH,
     SUPPORT_EXPERIMENTAL,
     SUPPORT_SUPPORTED,
@@ -23,8 +24,10 @@ from midealan.discover import (
     enum_all_broadcast,
     get_device_info,
     get_id_from_response,
+    probe_legacy_login,
 )
-from midealan.exceptions import ElementMissing
+from midealan.exceptions import ElementMissing, MessageWrongFormat
+from midealan.legacy import build_login
 from midealan.security import LocalSecurity
 
 SSID = b"net_ac_XXXX"
@@ -70,9 +73,11 @@ def _build_v2_packet(
     return bytes(header) + encrypt_data + b"\x00" * 16
 
 
-def _build_v3_packet(device_id: int = DEVICE_ID) -> bytes:
+def _build_v3_packet(device_id: int = DEVICE_ID, udp_id: bytes = bytes(16)) -> bytes:
     """Build a v3 discover response packet wrapping a v2 packet."""
-    return b"\x83\x70" + b"\x00" * 6 + _build_v2_packet(device_id) + b"\x00" * 16
+    inner = bytearray(_build_v2_packet(device_id))
+    inner[4:6] = len(inner).to_bytes(2, "little")
+    return b"\x83\x70" + bytes(6) + inner + udp_id
 
 
 def _mock_sock_with(data: bytes, ip: str = DEVICE_IP) -> MagicMock:
@@ -219,6 +224,36 @@ class TestParseDiscoverResponse:
             "support_reason": "",
         }
 
+    def test_discovered_udp_id(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Preserve leading zeros and wire order without logging the identifier."""
+        udp_id = bytes(range(16))
+        data = _build_v3_packet(udp_id=udp_id)
+        with caplog.at_level("DEBUG"):
+            device_id, device = _parse_discover_response(_mock_sock_with(data), {})
+        assert device is not None
+        assert device["udp_id"] == udp_id.hex()
+        assert udp_id.hex() not in caplog.text
+        duplicate = _build_v3_packet(udp_id=bytes(reversed(udp_id)))
+        assert _parse_discover_response(
+            _mock_sock_with(duplicate),
+            {device_id: device},
+        ) == (0, None)
+
+    def test_inconsistent_inner_length(self) -> None:
+        """Keep a decodable device even if its trailer cannot be identified."""
+        data = bytearray(_build_v3_packet(udp_id=bytes(range(16))))
+        data[12:14] = bytes(2)
+        _, device = _parse_discover_response(_mock_sock_with(bytes(data)), {})
+        assert device is not None
+        assert "udp_id" not in device
+
+    @pytest.mark.parametrize("size", [0, 1, 15, 17])
+    def test_incomplete_udp_id(self, size: int) -> None:
+        """A missing or misaligned trailer must not expose inner frame bytes."""
+        data = _build_v3_packet(udp_id=bytes(range(1, size + 1)))
+        _, device = _parse_discover_response(_mock_sock_with(data), {})
+        assert device is None or "udp_id" not in device
+
     def test_parse_extended_fields(self) -> None:
         """Test every extended identity field decodes at the right offset.
 
@@ -298,6 +333,7 @@ class TestParseDiscoverResponse:
         data = b"\x83\x70" + b"\x00" * 118
         assert _parse_discover_response(_mock_sock_with(data), {}) == (0, None)
         assert "Unexpected 8370 discovery response" in caplog.text
+        assert data.hex() not in caplog.text
 
     def test_parse_decrypt_failure(self) -> None:
         """Test undecryptable encrypt_data is reported as unsupported."""
@@ -344,6 +380,7 @@ class TestParseDiscoverResponse:
         assert device["udp_version"] == 4
         assert device["protocol"] == 3
         assert device["sn_encrypted"] is True
+        assert "udp_id" not in device
         # 0xAC has a package, but udp_version >= 4 means the TLS transport, so
         # the verdict is experimental rather than fully supported.
         assert device["support"] == SUPPORT_EXPERIMENTAL
@@ -490,7 +527,7 @@ class TestSupportVerdict:
             return_value=_build_id_response(),
         ) as mock_info:
             device_id, device = _parse_discover_response(sock, {})
-        mock_info.assert_called_once_with(DEVICE_IP, DEVICE_PORT)
+        mock_info.assert_called_once_with(DEVICE_IP, DEVICE_PORT, sn, deadline=None)
         assert device_id == 0x78563412
         assert device == {
             "device_id": 0x78563412,
@@ -504,6 +541,24 @@ class TestSupportVerdict:
             "support": "supported",
             "support_reason": "",
         }
+
+    def test_parse_v1_missing_id(self) -> None:
+        """Keep the UDP metadata for ordinary V1 devices that do not answer."""
+        with patch("midealan.discover.get_device_info", return_value=bytearray()):
+            sock = _mock_sock_with(V1_XML % SN_TYPE1)
+            device_id, device = _parse_discover_response(sock, {})
+        assert device is not None
+        assert device_id == device["device_id"] == 0
+        assert device["sn"] == SN_TYPE1.decode()
+        assert device["model"] == "12345678"
+
+    def test_parse_v1_login_missing_id(self) -> None:
+        """A successful SK-101 login without a usable ID must be skipped."""
+        reply = _accepted_login().replace(b"12345678", b"00000000")
+        with patch("midealan.discover.get_device_info", return_value=bytearray(reply)):
+            sock = _mock_sock_with(V1_XML % SN_TYPE1)
+            with pytest.raises(ElementMissing):
+                _parse_discover_response(sock, {})
 
     def test_parse_v1_missing_element(self) -> None:
         """Test a v1 XML response without a body/device element."""
@@ -624,11 +679,14 @@ class TestDiscover:
             result = discover(discover_type=[0xFF], ip_address=["192.168.1.255"])
         assert result == {}
 
+    @pytest.mark.parametrize("bad_xml", [False, True])
     def test_discover_skips_unparsable_response(
         self,
         caplog: pytest.LogCaptureFixture,
+        *,
+        bad_xml: bool,
     ) -> None:
-        """Test a malformed reply is skipped without aborting the scan.
+        """Skip both invalid device types and malformed device-info XML.
 
         A V1 XML reply whose ``apc_type`` is not an integer makes
         ``int(m["apc_type"])`` raise ValueError. The scan must swallow it
@@ -639,6 +697,8 @@ class TestDiscover:
             b'<device port="6444" apc_sn="0000AC00" apc_type="xyz"><pad/></device>'
             b"</body></root>"
         )
+        if bad_xml:
+            bad_reply = V1_XML % SN_TYPE1
         good_device_id = DEVICE_ID + 1
         send_sock = MagicMock()
         send_sock.recvfrom.side_effect = [
@@ -647,6 +707,10 @@ class TestDiscover:
         ]
         with (
             _patch_discover_sockets(send_sock),
+            patch(
+                "midealan.discover.get_device_info",
+                return_value=_build_id_response(b'<?xml version="1.0"?><broken>'),
+            ),
             patch(
                 "midealan.discover.select.select",
                 side_effect=[
@@ -800,29 +864,236 @@ def test_bytes2port(value_bytes: bytes | bytearray | None, expected: int) -> Non
     assert bytes2port(value_bytes) == expected
 
 
+def _device_info_reply(result: int) -> bytes:
+    return bytes(40) + result.to_bytes(4, "big") + bytes(16)
+
+
+def _legacy_device_info_reply(result: int) -> bytes:
+    reply = bytearray(60)
+    reply[:4] = b"\x5a\x5a\x01\x01"
+    reply[4:6] = (60).to_bytes(2, "big")
+    reply[6:8] = b"\x80\x04"
+    reply[40:44] = result.to_bytes(4, "big")
+    return bytes(reply)
+
+
+_LOGIN = build_login("SN")
+
+
+def _accepted_login() -> bytes:
+    reply = _build_id_response()
+    reply[:8] = _legacy_device_info_reply(0)[:8]
+    reply[4:6] = len(reply).to_bytes(2, "big")
+    reply[-16:] = _LOGIN[-16:]
+    return bytes(reply)
+
+
 class TestGetDeviceInfo:
     """get_device_info test case."""
 
-    def test_get_device_info(self) -> None:
-        """Test a successful device info exchange."""
+    @staticmethod
+    def _get_device_info(
+        sn: str | None,
+        replies: list[bytes],
+    ) -> tuple[bytearray, MagicMock]:
         sock = MagicMock()
-        sock.recv.return_value = b"\x12\x34"
+        sock.recv.side_effect = replies
         mock_socket = MagicMock()
         mock_socket.__enter__.return_value = sock
-        with patch("midealan.discover.socket.socket", return_value=mock_socket):
-            assert get_device_info(DEVICE_IP, DEVICE_PORT) == bytearray(b"\x12\x34")
+        with (
+            patch("midealan.discover.socket.socket", return_value=mock_socket),
+            patch(
+                "midealan.discover.build_login",
+                return_value=_LOGIN,
+            ),
+        ):
+            response = get_device_info(DEVICE_IP, DEVICE_PORT, sn)
+        return response, sock
+
+    @pytest.mark.parametrize("sn", [None, "SN"])
+    def test_get_device_info(self, sn: str | None) -> None:
+        """An ordinary V1 module gets only DEVICE_INFO_MSG, as before."""
+        reply = _device_info_reply(0)
+        response, sock = self._get_device_info(sn, [reply])
+        assert response == bytearray(reply)
         sock.connect.assert_called_once_with((DEVICE_IP, DEVICE_PORT))
-        sock.sendall.assert_called_once()
+        sock.sendall.assert_called_once_with(bytes(DEVICE_INFO_MSG))
+
+    @pytest.mark.parametrize(
+        ("reply", "expected"),
+        [
+            (b"", False),
+            (_legacy_device_info_reply(11)[:-1], False),
+            (
+                _legacy_device_info_reply(11)[:3]
+                + b"\x11"
+                + _legacy_device_info_reply(11)[4:],
+                False,
+            ),
+            (_legacy_device_info_reply(11), True),
+            (_accepted_login(), False),
+            (_accepted_login()[:-16] + bytes(DEVICE_INFO_MSG[-16:]), True),
+        ],
+    )
+    def test_probe_legacy_login(self, reply: bytes, *, expected: bool) -> None:
+        """A shared 5a5a prefix or an unrelated login cannot select signed control."""
+        with (
+            patch("midealan.discover.time.monotonic", return_value=10),
+            patch(
+                "midealan.discover._request_device_info",
+                return_value=bytearray(reply),
+            ) as info,
+        ):
+            assert probe_legacy_login(DEVICE_IP, DEVICE_PORT) is expected
+        info.assert_called_once_with(
+            DEVICE_IP,
+            DEVICE_PORT,
+            bytes(DEVICE_INFO_MSG),
+            deadline=12,
+            failure_level=logging.DEBUG,
+        )
+
+    def test_get_device_info_sk101(self) -> None:
+        """If the module rejects DEVICE_INFO_MSG, the serial number login follows."""
+        rejected = _legacy_device_info_reply(11)
+        accepted = _accepted_login()
+        response, sock = self._get_device_info("SN", [rejected, accepted])
+        assert response == bytearray(accepted)
+        assert get_id_from_response(response) == 0x78563412
+        first, second = (call.args[0] for call in sock.sendall.call_args_list)
+        assert first == bytes(DEVICE_INFO_MSG)
+        # The login frame (type 0x0004) carries the MD5 proof of the serial.
+        assert second[6:8] == b"\x00\x04"
+        assert second != first
+
+    def test_get_device_info_rejects_unrelated_login(self) -> None:
+        """Even valid XML must belong to this request."""
+        unrelated = _accepted_login()[:-16] + bytes([1]) * 16
+        with pytest.raises(MessageWrongFormat, match="another request"):
+            self._get_device_info("SN", [_legacy_device_info_reply(11), unrelated])
+
+    def test_parse_v1_unanswered_login(self) -> None:
+        """An unanswered SK-101 retry must not register device ID zero."""
+        with patch(
+            "midealan.discover._request_device_info",
+            side_effect=[bytearray(_legacy_device_info_reply(11)), bytearray()],
+        ):
+            sock = _mock_sock_with(V1_XML % SN_TYPE1)
+            with pytest.raises(MessageWrongFormat, match="wrong length"):
+                _parse_discover_response(sock, {}, deadline=10.0)
+
+    def test_get_device_info_limits_retry(self) -> None:
+        """The retry cannot consume all remaining discovery time."""
+        with patch("midealan.discover.time.monotonic", return_value=10):
+            _, sock = self._get_device_info(
+                "SN",
+                [_legacy_device_info_reply(11), _accepted_login()],
+            )
+        assert sock.settimeout.call_args_list == [call(8)] * 3 + [call(4)] * 3
+
+    def test_get_device_info_coalesced_replies(self) -> None:
+        """A following frame cannot invalidate either login exchange."""
+        rejected = _legacy_device_info_reply(11)
+        accepted = _accepted_login()
+        response, sock = self._get_device_info(
+            "SN",
+            [rejected + accepted, accepted + rejected],
+        )
+        assert response == accepted
+        assert sock.sendall.call_count == 2
+
+    def test_get_device_info_reads_split_legacy_reply(self) -> None:
+        """A split legacy rejection is assembled before the fallback decision."""
+        rejected = bytearray(60)
+        rejected[:2] = b"\x5a\x5a"
+        rejected[2] = 0x01
+        rejected[4:6] = (60).to_bytes(2, "big")
+        rejected[6:8] = b"\x80\x04"
+        rejected[40:44] = (11).to_bytes(4, "big")
+        accepted = _accepted_login()
+        response, sock = self._get_device_info(
+            "SN",
+            [bytes(rejected[:4]), bytes(rejected[4:]), bytes(accepted)],
+        )
+        assert response == accepted
+        assert sock.sendall.call_count == 2
+
+    def test_get_device_info_reads_split_plain_v1_reply(self) -> None:
+        """A split normal V1 envelope uses its little-endian declared length."""
+        reply = bytearray(60)
+        reply[:4] = b"\x5a\x5a\x01\x11"
+        reply[4:6] = len(reply).to_bytes(2, "little")
+        response, sock = self._get_device_info(
+            "SN",
+            [bytes(reply[:8]), bytes(reply[8:])],
+        )
+        assert response == reply
+        sock.sendall.assert_called_once_with(bytes(DEVICE_INFO_MSG))
+
+    def test_get_device_info_does_not_retry_incomplete_rejection(self) -> None:
+        """A declared but incomplete rejection cannot trigger another login."""
+        reply = bytearray(_legacy_device_info_reply(11))[:44]
+        response, sock = self._get_device_info("SN", [bytes(reply), b""])
+        assert response == reply
+        sock.sendall.assert_called_once_with(bytes(DEVICE_INFO_MSG))
+
+    def test_get_device_info_uses_one_read_deadline(self) -> None:
+        """Repeated partial reads share one eight-second exchange deadline."""
+        reply = _legacy_device_info_reply(11)
+        sock = MagicMock()
+        sock.recv.side_effect = [reply[:20], reply[20:40]]
+        mock_socket = MagicMock()
+        mock_socket.__enter__.return_value = sock
+        with (
+            patch("midealan.discover.socket.socket", return_value=mock_socket),
+            patch(
+                "midealan.discover.time.monotonic",
+                side_effect=[10, 10, 10, 11, 16, 19],
+            ),
+        ):
+            response = get_device_info(DEVICE_IP, DEVICE_PORT, "SN")
+        assert response == reply[:40]
+        assert sock.recv.call_count == 2
+        assert sock.settimeout.call_args_list[-2:] == [call(7), call(2)]
+
+    @pytest.mark.parametrize(
+        ("sn", "reply"),
+        [
+            (None, _legacy_device_info_reply(11)),
+            ("SN", b"\x12\x34"),
+            ("SN", _legacy_device_info_reply(0)),
+            ("SN", _legacy_device_info_reply(12)),
+        ],
+        ids=["no serial number", "no result code", "success", "other error"],
+    )
+    def test_get_device_info_no_fallback(self, sn: str | None, reply: bytes) -> None:
+        """Only the known SK-101 rejection with a serial permits a retry."""
+        response, sock = self._get_device_info(sn, [reply])
+        assert response == bytearray(reply)
+        sock.sendall.assert_called_once_with(bytes(DEVICE_INFO_MSG))
 
     @pytest.mark.parametrize("exception", [TimeoutError, OSError])
-    def test_get_device_info_errors(self, exception: type[Exception]) -> None:
+    def test_get_device_info_errors(
+        self,
+        exception: type[Exception],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
         """Test timeout and socket errors return an empty response."""
         sock = MagicMock()
         sock.connect.side_effect = exception
         mock_socket = MagicMock()
         mock_socket.__enter__.return_value = sock
-        with patch("midealan.discover.socket.socket", return_value=mock_socket):
-            assert get_device_info(DEVICE_IP, DEVICE_PORT) == bytearray(0)
+        with (
+            patch("midealan.discover.socket.socket", return_value=mock_socket),
+            caplog.at_level(logging.DEBUG, logger="midealan.discover"),
+        ):
+            assert get_device_info(DEVICE_IP, DEVICE_PORT, "SN") == bytearray(0)
+            assert caplog.records[0].levelno == logging.WARNING
+            failure = caplog.messages[0]
+            caplog.clear()
+            assert not probe_legacy_login(DEVICE_IP, DEVICE_PORT)
+            assert failure in caplog.messages
+            assert all(record.levelno == logging.DEBUG for record in caplog.records)
 
 
 def _mock_ip(

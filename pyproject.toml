@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "midea-lan"
+dynamic = ["version"]
+description = "Control your Midea M-Smart appliances via LAN network"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+authors = [{ name = "wuwentao", email = "wuwentao2000@126.com" }]
+classifiers = ["Programming Language :: Python :: 3", "Operating System :: OS Independent"]
+dependencies = [
+  "aiofiles", "aiohttp", "colorlog", "defusedxml", "ifaddr", "platformdirs",
+  "pycryptodome", "typing_extensions>=4.5.0",
+]
+
+[dependency-groups]
+dev = ["build", "mypy", "pylint", "pytest", "pytest-asyncio", "pytest-cov", "ruff", "setuptools", "types-aiofiles", "prek"]
+
+[project.urls]
+Homepage = "https://github.com/wuwentao/midea-lan"
+
+[project.scripts]
+midealan = "midealan.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "midealan.version.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["midealan", "midealan.*"]
+
+[tool.uv]
+default-groups = ["dev"]
+
+[tool.codespell]
+ignore-words-list = "astroid"

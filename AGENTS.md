@@ -12,7 +12,7 @@ message encoding/decoding. Python ≥ 3.12 (CI tests 3.12–3.14).
 
 The dev environment uses [uv](https://docs.astral.sh/uv/). Bootstrap it with
 `./scripts/setup.sh` (Linux/macOS/WSL2) or `scripts\setup.ps1` (Windows), which creates a
-`.venv`, installs everything (runtime + dev + types) from `requirements-all.txt`, and
+`.venv`, installs the project and development dependency group from `pyproject.toml`, and
 installs the [prek](https://github.com/j178/prek) hooks. Prefix commands with `uv run` to
 use that environment.
 
@@ -27,6 +27,11 @@ use that environment.
 `ruff` uses `lint.select = ["ALL"]` with curated ignores in `ruff.toml`; `mypy` runs in
 strict mode (`mypy.ini`). Fix all reported issues before committing — CI runs the full
 prek suite across the OS/Python matrix and blocks merge on failure.
+
+Keep `uv.lock` on official PyPI. Before committing a lockfile change, verify that
+registry entries use `https://pypi.org/simple` and artifact URLs start with
+`https://files.pythonhosted.org/`. Keep local network settings out of tracked
+files and GitHub Actions.
 
 ## Architecture
 
@@ -78,8 +83,17 @@ user-facing harnesses.
   (e.g. `tests/devices/ac/message_ac_test.py`). Sample binary payloads live in
   `tests/responses/`. `tests/*` has relaxed ruff/mypy rules (asserts, private access, etc.).
   Added or changed executable code must have 100% Codecov patch coverage.
-- **Commits** must follow Conventional Commits (`feat:`, `fix:`, `chore:`, `docs:`,
-  `refactor:`, `test:`); commitlint/commitizen enforce this and CI validates PR messages.
+- **PR titles must include a scope.** Use Conventional
+  Commits `type(scope): summary` or `type(scope)!: summary` for breaking changes.
+  For one appliance type, use its lowercase device package name in both repos
+  (e.g. `feat(ac): expose indoor CO₂`, `fix(x13): correct fan speed`). Put model
+  and subtype limits in the summary or PR body. For shared or multi-device work,
+  use the affected component (e.g. `fix(cloud): handle login timeouts` or
+  `docs(contributing): clarify PR titles`) and list affected types in the PR body.
+  Use the scoped PR title as the squash subject so git-cliff can show the scope
+  in the changelog and release notes.
+- **Commits** must follow Conventional Commits. We recommend including
+  a scope in commit messages.
   Do not commit directly to `main` (prek `no-commit-to-branch`).
 - Recommended dev environment is **uv + a local `.venv`** (`./scripts/setup.sh` or
   `scripts\setup.ps1`); see `.github/CONTRIBUTING.md`.
@@ -175,10 +189,13 @@ first; link the full PR URL from the `midea-lan` PR.
 
 ## Submitting issues and pull requests (AI agents)
 
-Most issues and PRs here are now drafted with an AI agent. The agent MUST drive the
-submission through the repository templates — not around them. Free-form,
-AI-generated issue/PR text that skips the template is the single most common reason
-reports are incomplete and get closed or stalled. Follow these rules:
+Before creating or editing an issue or PR, AI agents must read and follow the
+target repository's `AGENTS.md`. This applies in the GitHub UI, CLI, and API.
+Preserve the template's content, formatting, and order, including field labels,
+instructions, tables, code blocks, and checklists. Keep existing answers when
+editing. For an inapplicable item, retain it and add `N/A` with a specific reason
+in the answer or a separate note. Leave inapplicable checkboxes unchecked.
+Compare the completed submission with the original template before posting.
 
 - **Use the repository template as the outline, verbatim.** For issues, open one of
   the forms in `.github/ISSUE_TEMPLATE/` (bug or enhancement, in the submitter's

@@ -18,7 +18,7 @@ GitHub Path: `.github/CONTRIBUTING.md`
   - [3. Install uv](#3-install-uv)
   - [4. Quick Start](#4-quick-start)
   - [5. Windows Users](#5-windows-users)
-  - [6. China Mainland Network Mirrors](#6-china-mainland-network-mirrors)
+  - [6. Dependency Sources](#6-dependency-sources)
   - [7. Common Commands](#7-common-commands)
   - [8. Commit \& Pull Request Workflow](#8-commit--pull-request-workflow)
   - [9. Code Style, prek \& Testing](#9-code-style-prek--testing)
@@ -114,20 +114,11 @@ If you prefer WSL2:
 
 ---
 
-## 6. China Mainland Network Mirrors
+## 6. Dependency Sources
 
-If PyPI or the Python download is slow, point uv at a mirror **before** running the setup
-script:
-
-```bash
-# PyPI package mirror (Tsinghua shown as an example)
-export UV_DEFAULT_INDEX="https://pypi.tuna.tsinghua.edu.cn/simple"
-# Python interpreter download mirror
-export UV_PYTHON_INSTALL_MIRROR="https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone/"
-```
-
-On Windows PowerShell use `$env:UV_DEFAULT_INDEX = "..."` instead of `export`. You can also
-persist these in your shell profile.
+Before committing `uv.lock`, check that the package index is `https://pypi.org/simple`
+and artifact URLs start with `https://files.pythonhosted.org/`. Keep local network
+settings on your machine so they do not affect other contributors or GitHub Actions.
 
 ---
 

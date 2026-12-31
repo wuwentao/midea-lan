@@ -30,24 +30,132 @@ _LOGGER = logging.getLogger(__name__)
 CapabilityValue = bool | int | list[str] | dict[str, dict[str, float] | bool]
 
 BB_AC_MODES = [0, 3, 1, 2, 4, 5]
+# Standard BB Lua binToModel and X20 use the same zero-based offsets.
+BB_EXTENDED_MODES = (*BB_AC_MODES, 7, 8)  # dryconstant (6), dryauto (7)
+BB_SWITCHES = {
+    "breezeless": (0, 0x08),  # no_wind_sense
+    "cool_hot_sense": (2, 0x01),
+    "wind_straight": (2, 0x04),
+    "wind_avoid": (2, 0x08),
+    "self_clean": (2, 0x40),
+    "nobody_energy_save": (3, 0x02),
+}
+BB_WIND = ("breezeless", "wind_straight", "wind_avoid")
+BB_MODE_INDEX = 5
+BB_STANDBY_MODE = 5
+BB_AIRFLOW_FLAGS = 20
+BB_AIRFLOW_FEATURES = 0x0C  # has_wind_lr, has_no_wind_sense
+BB_SHORT_STATUS_LENGTH = 32
+BB_SHORT_AIRFLOW_FLAGS = 0x0F
+BB_UNSUPPORTED_INDEX = 58
+BB_UNSUPPORTED_SWITCHES = {"cool_hot_sense": 0x80, "nobody_energy_save": 0x40}
+BB_SELF_CLEAN_SUPPORT = 0x10
+BB_DRY_MODES = {3: "dry", 6: "dryconstant", 7: "dryauto"}
+BB_DRYCONSTANT_INDEX = 72
+BB_DRYCONSTANT_MASK = 0x02
+BB_DRYAUTO_INDEX = 73
+BB_DRYAUTO_MASK = 0x20
+BB_DEHUMIDITY_INDEX = 8
+BB_OPTIMIZATION = slice(21, 24)
+BB_AIR_FLAGS = 3
+BB_OPTIMIZATION_MASK = 0x01
+BB_WIND_LEVEL_MASK = 0x30
 BB_MIN_BODY_LENGTH = 21
 BB_FRESH_AIR_SWITCH_INDEX = 45
 BB_FRESH_AIR_INTAKE_STATUS_MASK = 0x01
 BB_FRESH_AIR_EXHAUST_STATUS_MASK = 0x02
 BB_FRESH_AIR_INTAKE_SPEED_INDEX = 46
 BB_FRESH_AIR_EXHAUST_SPEED_INDEX = 47
+BB_NEW_WIND_MACHINE_MASK = 0x08
+BB_INNER_CYCLE_INDEX = 87
+BB_INNER_CYCLE_MASK = 0x10
+# FreshAirPage.js combines Lua fresh_air_mode (byte 15) with byte 4
+# wind_strength / exhaust_strength. Each entry is (mode, mask, bits).
+BB_FRESH_AIR_VENTILATION_MODES = {
+    "heat_exchange": (1, 0, 0),
+    "gentle_intake": (2, 0x04, 0),
+    "rapid_intake": (2, 0x04, 0x04),
+    "gentle_exhaust": (3, 0x80, 0),
+    "rapid_exhaust": (3, 0x80, 0x80),
+    "recirculation": (5, 0, 0),
+    "auto": (4, 0, 0),
+}
+# FreshAirPage.js getMode selects this menu only for special_machine_type 1.
+BB_SPECIAL_VENTILATION_MODES = {
+    "heat_exchange": BB_FRESH_AIR_VENTILATION_MODES["heat_exchange"],
+    "boost": (7, 0, 0),
+    "holiday": (8, 0, 0),
+    "auto": BB_FRESH_AIR_VENTILATION_MODES["auto"],
+}
+BB_MACHINE_TYPE_INDEX = 58
+BB_MACHINE_TYPE_MASK = 0x70
+BB_SPECIAL_VENTILATION_TYPE = 0x10
+BB_X20_EXTENSION_START = 37
+BB_X20_FRESH_AIR_MAX_SPEED = 103
+# X20 echo masks from Lua bodyBytes[37..50] and [37..65]. Byte 45 bit 7
+# (female_care) only exists in the longer layout. Byte 55 bit 7 advertises
+# a capability on read but enables a write on set. Never echo that bit.
+BB_X20_EXTENSION_MASKS = {
+    51: bytes.fromhex("ff f9 ff ff ff ff ff ff 7f ff ff ff ff ff"),
+    66: bytes.fromhex(
+        "ff f9 ff ff ff ff ff ff ff ff ff ff ff ff "
+        "00 7f ff 00 1f 7f fc 00 00 00 00 7f 7f 00 15",
+    ),
+}
+BB_STANDARD_FRESH_AIR_MODE_INDEX = 15
+BB_STANDARD_FRESH_AIR_SPEED_INDEX = 16
+BB_STANDARD_FRESH_AIR_OFF = 0
+BB_STANDARD_FRESH_AIR_ON = 1
+BB_STANDARD_FRESH_AIR_DEFAULT_SPEED = 1
 BB_COMPRESSOR_TARGET_FREQUENCY_INDEX = 10
 BB_COMPRESSOR_FREQUENCY_INDEX = 11
 BB_BASIC_FAN_SPEED_INDEX = 7
+BB_WIRED_FOLLOW_ME_INDEX = 4
+BB_WIRED_FOLLOW_ME_MASK = 0x40
+BB_WIRED_FOLLOW_ME_MIN_PAYLOAD = 16
+BB_AUX_FLAGS_INDEX = 4
+# Extended BB X10 advertises the two optional controls independently.
+BB_HAS_REMOVE_ODOR_MASK = 0x20
+BB_HAS_FRESH_AIR_LINK_INDEX = 90
+BB_HAS_FRESH_AIR_LINK_MASK = 0x10
+BB_FRESH_AIR_LINK_MASK = 0x10
+BB_FRESH_AIR_LINK_MODES = (4, 6)
+BB_FRESH_AIR_REMOVE_ODOR_INDEX = 36
+BB_FRESH_AIR_REMOVE_ODOR_MASK = 0x80
+BB_SET_TAIL_FLAG = 0x08
+BB_FOLLOW_ME_CONTROL_MASK = 0x10
 BB_HUMIDIFY_INDEX = 4
 BB_HUMIDIFY_MASK = 0x01
 BB_TARGET_HUMIDITY_INDEX = 13
+# Zero-based offsets within the property value, after the B0/B1 or B5 header.
+PM25_VALUE_OFFSET = 1
+CURRENT_CO2_OFFSET = 8
+E0_PM25_OFFSET = 17
+E0_TVOC_OFFSET = 19
+E0_NOTIFY_TVOC_OFFSET = 21
+AIR_READING_SIZE = 2
+BB_INDOOR_PM25_INDEX = 24
+BB_INDOOR_TVOC_INDEX = 26
+BB_INDOOR_CO2_INDEX = 28
 BB_INDOOR_TEMPERATURE_HIGH_INDEX = 8
 BB_INDOOR_HUMIDITY_INDEX = 30
 BB_SN8_FLAG_INDEX = 80
 BB_OUTDOOR_TEMPERATURE_HIGH_INDEX = 6
 
 A0_A1_C0_MIN_BODY_LENGTH = 18
+# The notify1/A5 layout was captured from 00000Q1A subtype 0 in issue #318.
+# It is decoded for every AC identity after the minimum-length check below:
+# bytes 1 and 3 are the target and actual compressor frequencies; bytes 8-9
+# are compressor voltage/current, not power (issue #405). Bytes 23-24 are
+# T2/T3 as (byte - 50) / 2; byte 25 is discharge pipe.
+A5_MIN_BODY_LENGTH = 27
+A5_TARGET_FREQUENCY_OFFSET = 1
+A5_FREQUENCY_OFFSET = 3
+A5_INDOOR_COIL_OFFSET = 23
+A5_OUTDOOR_COIL_OFFSET = 24
+A5_DISCHARGE_PIPE_OFFSET = 25
+A5_TEMPERATURE_BASE = 50
+A5_TEMPERATURE_DIVISOR = 2
 # Toshiba AC versions 24-30 share these base-status offsets. Their C0/D0
 # bodies differ from the ordinary Midea C0 body despite matching type bytes.
 TOSHIBA_AC_BASE_LENGTH = 22
@@ -87,8 +195,34 @@ SWING_LR_MIN_LENGTH = 22
 FRESH_AIR_C0_MIN_LENGTH = 30
 ECO_MODE_MIN_SUBPROTOCOL_LENGTH = 27
 FRESH_AIR_LENGTH = 2
+FRESH_AIR_1_RECORD_LENGTH = 10
+FRESH_AIR_1_DEFAULT_TAIL = bytes(FRESH_AIR_1_RECORD_LENGTH - FRESH_AIR_LENGTH)
 FROST_PROTECT_MIN_LENGTH = 24
 INDIRECT_WIND_VALUE = 0x02
+# Lua fa_no_wind_sense (0x0043) uses 0x01 to write off and also reports 0x00.
+BREEZE_MODE_CODES = {
+    "off": 0x01,
+    "breeze_away": 0x02,
+    "breeze_mild": 0x03,
+    "breezeless": 0x04,
+}
+BREEZE_MODE_BY_CODE = {
+    0x00: "off",
+    **{code: mode for mode, code in BREEZE_MODE_CODES.items()},
+}
+B5_BREEZE_MODE_SUPPORTED = 0x01
+
+# Micro-climate air records (purify 0x0232, fresh_air_1 0x0233, humidify
+# 0x0235). Each record is power + shared blower speed followed by model
+# sub-fields (mode/auto timers/CO2/PM). Power byte: 1 = off, 2 = on. Speed
+# byte: 40/60/80/100 maps to low/medium/high/full and is shared across all
+# three functions (one physical blower). The remaining bytes are echoed back
+# unchanged on a set so they are never cleared.
+AIR_RECORD_POWER_OFF = 1
+AIR_RECORD_POWER_ON = 2
+AIR_RECORD_MIN_LENGTH = 2
+AIR_RECORD_SPEED_INDEX = 1
+AIR_RECORD_SPEEDS = {40: "low", 60: "medium", 80: "high", 100: "full"}
 MAX_MSG_SERIAL_NUM = 254
 # Outdoor Silent uses a model-specific activation value and 0x00 to deactivate:
 # - 0x02: https://github.com/wuwentao/midea_ac_lan/issues/1128
@@ -98,7 +232,16 @@ DEFAULT_OUT_SILENT_VALUE = 0x03
 WIND_STRAIGHT_ON_VALUE = 0x01
 OUT_SILENT_OFF_VALUE = 0x00
 POWER_SAVING_VALUE = 0x08
-SCREEN_DISPLAY_BYTE_CHECK = 0x07
+SCREEN_DISPLAY_STATUS_MASK = 0x07
+SCREEN_DISPLAY_OFF_VALUE = 0x07
+TOGGLE_DISPLAY_61_COMMAND = 0x61
+TOGGLE_DISPLAY_61_RESERVED_LENGTH = 14
+TOGGLE_DISPLAY_C1_COMMAND = 0xC1
+TOGGLE_DISPLAY_81_COMMAND = 0x81
+TOGGLE_DISPLAY_C1_RESERVED_LENGTH = 15
+LEGACY_TOGGLE_DISPLAY_COMMAND = 0x02
+LEGACY_TOGGLE_DISPLAY_TONE_MASK = 0x40
+LEGACY_TOGGLE_DISPLAY_RESERVED_LENGTH = 13
 # Electric auxiliary heat (PTC) bit masks.
 #   - aux_heating / PTCValue: the ordinary electric aux-heat flag, byte 9 bit
 #     0x08 on both the set body and the A0/C0 status bodies. Vendor lua
@@ -123,6 +266,7 @@ AUX_HEATING_PTC_MASK = 0x08
 INDEPENDENT_PTC_SET_MASK = 0x08
 INDEPENDENT_PTC_C0_MASK = 0x40
 INDEPENDENT_PTC_A0_MASK = 0x08
+FOLLOW_ME_C0_MASK = 0x80
 SMART_EYE_A0_MASK = 0x01
 SUB_PROTOCOL_BODY_TEMP_CHECK = 0x80
 TEMP_DECIMAL_MIN_BODY_LENGTH = 20
@@ -131,6 +275,8 @@ XBB_SN8_BYTE_FLAG = 0x31
 XC1_SUBBODY_TYPE_40 = 0x40
 XC1_SUBBODY_TYPE_41 = 0x41
 XC1_SUBBODY_TYPE_42 = 0x42
+XC1_SUBBODY_TYPE_03 = 0x03
+XC1_SUBBODY_TYPE_43 = 0x43
 XC1_SUBBODY_TYPE_44 = 0x44
 XC1_SUBBODY_TYPE_45 = 0x45
 XC1_SUBBODY_TYPE_47 = 0x47
@@ -156,6 +302,8 @@ XC1_OPERATING_TIME_MIN_LENGTH = 19
 
 # Group data query: the third payload byte selects the group, 0x40 | group number.
 XC1_GROUP_QUERY_BASE = 0x40
+XC1_GROUP_THREE_FAN_SPEED_INDEX = 10
+XC1_GROUP_THREE_MIN_BODY_LENGTH = XC1_GROUP_THREE_FAN_SPEED_INDEX + 1
 # Minimum body length required to parse each group data response.
 XC1_GROUP_ONE_MIN_LENGTH = 15
 XC1_GROUP_TWO_MIN_LENGTH = 9
@@ -170,8 +318,31 @@ XC1_FAN_SPEED_FACTOR = 8
 # Bit 4 of group 2 byte 8 indicates the condensate water pump is running.
 XC1_WATER_PUMP_MASK = 0x10
 
-BB_FRESH_AIR_CONTROL_BODY_LENGTH = 96
-BB_FRESH_AIR_CONTROL_CURSOR = 15
+# 22396569 Lua: wind_swing_ud/lr share byte 1. The paired bits drive
+# both louvers on SET; the app reads swingLeftUDValue and swingUpLRValue.
+# https://github.com/wuwentao/midea-lua/blob/main/lua/0xAC/T_0000_AC_22396569_2025082101.lua
+BB_AIRFLOW_SWING_INDEX = 1
+BB_AIRFLOW_VERTICAL_MASK = 0x03
+BB_AIRFLOW_HORIZONTAL_MASK = 0x0C
+BB_AIRFLOW_VERTICAL_STATUS_MASK = 0x01
+BB_AIRFLOW_HORIZONTAL_STATUS_MASK = 0x04
+# Lua packs left_right_wind_direction and up_down_wind_direction in byte 29.
+BB_AIRFLOW_DIRECTION_INDEX = 29
+BB_AIRFLOW_HORIZONTAL_SHIFT = 4
+BB_AIRFLOW_DIRECTION_NIBBLE_MASK = 0x0F
+BB_AIRFLOW_DIRECTION_GRADES = {0: 0, 1: 1, 3: 25, 5: 50, 7: 75, 9: 100}
+BB_AIRFLOW_DIRECTION_CODES = {
+    grade: code for code, grade in BB_AIRFLOW_DIRECTION_GRADES.items()
+}
+
+BB_SINGLE_CONTROL_BODY_LENGTH = 96
+# The vendor single_control checksum starts at C0, excluding the BB prefix.
+BB_SINGLE_CONTROL_PREFIX = bytes.fromhex("00 01 01 00 00 00 00 00 00 00 00 01")
+BB_SINGLE_CONTROL_HEADER_START = len(BB_SINGLE_CONTROL_PREFIX)
+BB_SINGLE_CONTROL_HEADER = bytes((ListTypes.C0, 0x02, 0x54))
+BB_SINGLE_CONTROL_CURSOR = BB_SINGLE_CONTROL_HEADER_START + len(
+    BB_SINGLE_CONTROL_HEADER,
+)
 BB_FRESH_AIR_INTAKE_SWITCH_MASK = 0x04
 BB_FRESH_AIR_EXHAUST_SWITCH_MASK = 0x08
 BB_FRESH_AIR_INTAKE_CONTROL_SPEED_INDEX = 55
@@ -242,6 +413,11 @@ PROPERTIES_TIMER_SWITCH_OFF = 0x00
 # Live self-clean state is carried by the same payload (byte 8 bit 2).
 NEW_PROTOCOL_SELF_CLEAN_BYTE = 8
 NEW_PROTOCOL_SELF_CLEAN_MASK = 0x04
+NEW_PROTOCOL_COOL_POWER_SAVING_BYTE = 33
+NEW_PROTOCOL_COOL_POWER_SAVING_MASK = 0x80
+# Lua reads screenDisplayNowValue at cursor + 15. The parsed 0x7e value starts
+# four bytes after the property cursor, so that field is value index 11.
+NEW_PROTOCOL_SCREEN_DISPLAY_BYTE = 11
 # Live state bytes riding the same 0x7e new-protocol payload: power / mode /
 # fan-speed at bytes 1 / 2 / 3 (identical encoding to the C0/A0 state
 # bodies), indirect wind (prevent straight wind) at byte 14 bit 0x40 and
@@ -421,7 +597,9 @@ class CapabilityTag(IntEnum):
     rewarming_dry = 0x0068
     arom = 0x0069
     unknown_6d = 0x006D
+    indoor_co2 = 0x0073
     control_humidity = 0x007C
+    cool_power_saving = 0x0089
     has_cool_heat_amount = 0x0090
     has_icheck = 0x0091
     emergent_heat_wind = 0x0093
@@ -437,6 +615,9 @@ class CapabilityTag(IntEnum):
     one_control = 0x00C2
     # AC outdoor silent mode (PortaSplit)
     out_silent = 0x00CD
+    # 20601026 Lua: b5_fan_mode_speed_support at cursor + 3.
+    fan_mode_speed_support = 0x00CE
+    e0_query = 0x00E0
     ieco = 0x00E3
     pre_cool_hot = 0x0201
     light_sensitive = 0x0208  # queryType == "light_sensitive"
@@ -464,9 +645,15 @@ class CapabilityTag(IntEnum):
     ptc_lock = 0x0229
     offline_operating_time = 0x022B
     sound = 0x022C  # b5_sound / buzzer_all
-    twins_machine = 0x0232
+    # Inner-purifier air record. Historically named ``twins_machine`` and left
+    # unused; the 0x0232 record is the COLMO-class "purify" micro-climate
+    # function (lua KEY_INNER_PURIFIER). Renamed so the one tag drives both the
+    # capability flag and the live purify record.
+    purify = 0x0232
     fresh_air_1 = 0x0233
     body_check = 0x0234
+    # Humidification air record (lua KEY_HUMIDIFICATION).
+    humidify = 0x0235
     fresh_air_parm = 0x0250
     filter_level = 0x0409
 
@@ -504,6 +691,14 @@ class MessageACBase(MessageRequest):
         body = bytearray([self.body_type]) + self._body + bytearray([self._message_id])
         body.append(calculate(body))
         return body
+
+
+class DisplayToggleMode(IntEnum):
+    """Known AC display-toggle body layouts."""
+
+    LEGACY = 0
+    LUA_61 = 1
+    LUA_C1 = 2
 
 
 class MessageA0Query(MessageACBase):
@@ -751,6 +946,12 @@ class GroupTwoQuery(GroupDataQuery):
     _group = 2
 
 
+class GroupThreeQuery(GroupDataQuery):
+    """AC message outdoor fan query(queryType == "group_data_three")."""
+
+    _group = 3
+
+
 class PowerQuery(GroupDataQuery):
     """AC message power query(queryType == "group_data_four")."""
 
@@ -772,7 +973,12 @@ class GroupSevenQuery(GroupDataQuery):
 class ToggleDisplay(MessageACBase):
     """AC message toggle display."""
 
-    def __init__(self, protocol_version: int) -> None:
+    def __init__(
+        self,
+        protocol_version: int,
+        *,
+        mode: DisplayToggleMode = DisplayToggleMode.LEGACY,
+    ) -> None:
         """Initialize AC message toggle display."""
         super().__init__(
             protocol_version=protocol_version,
@@ -780,33 +986,29 @@ class ToggleDisplay(MessageACBase):
             body_type=ListTypes.X41,
         )
         self.prompt_tone = False
+        self.mode = mode
 
     @property
     def _body(self) -> bytearray:
-        prompt_tone = 0x40 if self.prompt_tone else 0
-        return bytearray(
-            [
-                0x02 | prompt_tone,
-                0x00,
-                0xFF,
-                0x02,
-                0x00,
-                0x02,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-            ],
+        if self.mode == DisplayToggleMode.LUA_61:
+            return bytearray(
+                [TOGGLE_DISPLAY_61_COMMAND, 0x00, 0xFF, 0x02, 0x00, 0x02],
+            ) + bytearray(TOGGLE_DISPLAY_61_RESERVED_LENGTH)
+        if self.mode == DisplayToggleMode.LUA_C1:
+            command = (
+                TOGGLE_DISPLAY_C1_COMMAND
+                if self.prompt_tone
+                else TOGGLE_DISPLAY_81_COMMAND
+            )
+            return bytearray(
+                [command, 0x00, 0xFF, 0x02, 0xFF, 0x02, 0x02],
+            ) + bytearray(TOGGLE_DISPLAY_C1_RESERVED_LENGTH)
+        command = LEGACY_TOGGLE_DISPLAY_COMMAND | (
+            LEGACY_TOGGLE_DISPLAY_TONE_MASK if self.prompt_tone else 0
         )
+        return bytearray(
+            [command, 0x00, 0xFF, 0x02, 0x00, 0x02],
+        ) + bytearray(LEGACY_TOGGLE_DISPLAY_RESERVED_LENGTH)
 
 
 # Module-level shared constants for B1 query splitting.
@@ -833,8 +1035,12 @@ COMMON_TAGS: frozenset[int] = frozenset(
         CapabilityTag.fresh_air_2,  # 0x004B
         CapabilityTag.wind_around,  # 0x0059
         CapabilityTag.jet_cool,  # 0x0067
+        CapabilityTag.indoor_co2,  # 0x0073
+        CapabilityTag.cool_power_saving,  # 0x0089
         CapabilityTag.out_silent,  # 0x00CD
+        CapabilityTag.e0_query,  # 0x00E0
         CapabilityTag.ieco,  # 0x00E3
+        CapabilityTag.pm25_value,  # 0x020B
         CapabilityTag.anion,  # 0x021E
         CapabilityTag.sound,  # 0x022C
     },
@@ -854,6 +1060,13 @@ PROPERTIES_TAGS: frozenset[int] = COMMON_TAGS | frozenset(
         CapabilityTag.light_sensitive,  # 0x0208
     },
 )
+# purify (0x0232) and humidify (0x0235) are deliberately NOT in PROPERTIES_TAGS.
+# The COLMO-class hardware answers isolated B1 queries for them but never
+# advertises them in B5, and an air tag answered with an empty list would
+# suppress the shared default properties in the same frame. They are queried
+# only through the model-gated PropertiesAirQuery below; fresh_air_1 (0x0233)
+# stays here as a plain B1 default property.
+# https://github.com/wuwentao/midea_ac_lan/issues/987
 
 # CAPABILITY_ONLY_TAGS: tags that only ever appear in B5 capability
 # advertisements, never as valid B1 query tags. Devices reply with an empty
@@ -866,7 +1079,6 @@ CAPABILITY_ONLY_TAGS: frozenset[int] = frozenset(
         CapabilityTag.parent_control,  # 0x0051
         CapabilityTag.prevent_straight_wind_lr,  # 0x0058
         CapabilityTag.temperature,  # 0x0225
-        CapabilityTag.twins_machine,  # 0x0232
         CapabilityTag.body_check,  # 0x0234
         CapabilityTag.wind_speed,  # 0x0210
         CapabilityTag.eco,  # 0x0212
@@ -898,6 +1110,14 @@ _B1_DEFAULT_PROPERTIES: tuple[int, ...] = (
     int(CapabilityTag.wind_ud_angle),
 )
 
+# Tags for the isolated PropertiesAirQuery: purify (0x0232) and humidify
+# (0x0235). fresh_air_1 (0x0233) is omitted as it is already a default B1
+# property. See the PROPERTIES_TAGS exclusion note above for why it is isolated.
+_AIR_RECORD_QUERY_TAGS: tuple[int, ...] = (
+    int(CapabilityTag.purify),
+    int(CapabilityTag.humidify),
+)
+
 # Maximum properties per B1 query batch. Verified device boundary on COLMO CA3
 # (22019053/22019061, raw B1 frames): <= 9 property IDs per query answer
 # normally, >= 10 are suppressed as a whole (only the 0x7e block survives),
@@ -905,10 +1125,8 @@ _B1_DEFAULT_PROPERTIES: tuple[int, ...] = (
 # bound reported for other families in #1031.
 _B1_MAX_PROPERTIES_PER_BATCH = 9
 
-# Number of dynamic capability-property batches (PropertiesCapsQuery + ...1).
-# Two batches cover the current collectable capability pool (PROPERTIES_TAGS
-# minus the default properties) with headroom for future property tags.
-_B1_MAX_CAPABILITY_BATCHES = 2
+# Cover all 19 non-default properties at nine tags per request.
+_B1_MAX_CAPABILITY_BATCHES = 3
 
 
 def format_property_tags(tags: "list[int] | tuple[int, ...]") -> str:
@@ -954,7 +1172,7 @@ class PropertiesDefaultQuery(MessageACBase):
 class _PropertiesCapsQueryBase(MessageACBase):
     """Base class for capability-based properties queries.
 
-    Subclasses (PropertiesCapsQuery, PropertiesCapsQuery1) query capability-based
+    Subclasses query capability-based
     properties in separate batches to prevent an unsupported property from
     suppressing default properties.
     """
@@ -1034,6 +1252,26 @@ class PropertiesCapsQuery(_PropertiesCapsQueryBase):
 
 class PropertiesCapsQuery1(_PropertiesCapsQueryBase):
     """Second dynamic capability properties query batch."""
+
+
+class PropertiesCapsQuery2(_PropertiesCapsQueryBase):
+    """Third dynamic capability properties query batch."""
+
+
+class PropertiesAirQuery(_PropertiesCapsQueryBase):
+    """Isolated B1 query for micro-climate air records (purify, humidify).
+
+    Appended by the device layer only for supports_air_records models, kept
+    separate from the dynamic batches. See the PROPERTIES_TAGS exclusion note
+    and _AIR_RECORD_QUERY_TAGS for why these tags are queried on their own.
+    """
+
+    def __init__(self, protocol_version: int) -> None:
+        """Initialize the isolated micro-climate air-record query."""
+        super().__init__(
+            protocol_version=protocol_version,
+            properties_subset=list(_AIR_RECORD_QUERY_TAGS),
+        )
 
 
 class MessageSubProtocol(MessageACBase):
@@ -1143,6 +1381,46 @@ class MessageSubProtocolSet(MessageSubProtocol):
         self.sn8_flag = False
         self.timer = False
         self.prompt_tone = False
+        self.follow_me = False
+        self.wired_follow_me = False
+        self.bb_aux_flags = 0
+        self.fresh_air_remove_odor = False
+        self.bb_airflow = False
+        self.bb_settings: bytes | None = None
+        self.bb_switch_change: tuple[str, bool] | None = None
+        self.swing_vertical: bool | None = None
+        self.swing_horizontal: bool | None = None
+        self.wind_ud_angle: int | None = None
+        self.wind_lr_angle: int | None = None
+        self.fresh_air_mode = BB_STANDARD_FRESH_AIR_ON
+        self.fresh_air_fan_speed = BB_STANDARD_FRESH_AIR_DEFAULT_SPEED
+        # A missing speed preserves the latest value when the stream writes.
+        self.requested_fresh_air_ventilation_mode: str | None = None
+        self.requested_fresh_air: tuple[bool, int | None] | None = None
+        self.bb_control_extension = b""
+
+    def _apply_bb_settings(self, body: bytearray, status: bytes) -> None:
+        """Preserve X11 settings on full X20 writes without copying status flags."""
+        # Byte 8 is dehumidityValue here, not the generic Follow Me bit.
+        body[BB_DEHUMIDITY_INDEX : BB_TARGET_HUMIDITY_INDEX + 1] = status[
+            BB_DEHUMIDITY_INDEX : BB_TARGET_HUMIDITY_INDEX + 1
+        ]
+        body[BB_OPTIMIZATION] = status[BB_OPTIMIZATION]
+        body[BB_AIR_FLAGS] |= status[BB_AIR_FLAGS] & BB_OPTIMIZATION_MASK
+        for name, (index, mask) in BB_SWITCHES.items():
+            active = bool(status[index] & mask)
+            if name in BB_WIND and (self.swing_vertical or self.swing_horizontal):
+                active = False
+            if self.bb_switch_change is not None:
+                changed, enabled = self.bb_switch_change
+                if changed == name:
+                    active = enabled
+                elif enabled and changed in BB_WIND and name in BB_WIND:
+                    active = False
+            if active:
+                body[index] |= mask
+                if name == "breezeless":
+                    body[BB_AIR_FLAGS] |= status[BB_AIR_FLAGS] & BB_WIND_LEVEL_MASK
 
     @property
     def _subprotocol_body(self) -> bytearray:
@@ -1152,35 +1430,48 @@ class MessageSubProtocolSet(MessageSubProtocol):
         aux_heating = 0x40 if self.aux_heating else 0x80
         sleep_mode = 0x80 if self.sleep_mode else 0
         try:
-            mode = 0 if self.mode == 0 else BB_AC_MODES[self.mode] - 1
+            modes = BB_EXTENDED_MODES if self.bb_settings is not None else BB_AC_MODES
+            mode = 0 if self.mode == 0 else modes[self.mode] - 1
         except IndexError:
             mode = 2  # set Auto if invalid mode
         target_temperature = int(self.target_temperature * 2 + 30)
         water_model_temperature_set = int((self.target_temperature - 1) * 2 + 50)
         fan_speed = int(self.fan_speed)
         eco = 0x40 if self.eco_mode else 0
+        follow_me = FOLLOW_ME_C0_MASK if self.follow_me else 0
 
         prompt_tone = 0x01 if self.prompt_tone else 0
         timer = 0x04 if (self.sn8_flag and self.timer) else 0
-        return bytearray(
+        # Preserve bus-shared byte-4 flags (e.g. autoHumi 0x01, manuHumi 0x02,
+        # new_wind_machine 0x08) and byte-36 fresh_air_remove_odor (0x80) from
+        # the last X11/X20 reply instead of zeroing them on regular AC writes
+        # (vendor JZ Lua T_0000_AC_22396945_2025102801.lua bodyBytes[4]/[36]).
+        aux_flags = self.bb_aux_flags & MAX_BYTE_VALUE
+        if self.wired_follow_me:
+            aux_flags |= BB_WIRED_FOLLOW_ME_MASK
+        tail_flag = BB_SET_TAIL_FLAG | (
+            BB_FRESH_AIR_REMOVE_ODOR_MASK if self.fresh_air_remove_odor else 0
+        )
+        body = bytearray(
             [
                 0x02 | boost_mode | power | dry,
                 aux_heating,
                 sleep_mode,
                 0x00,
-                0x00,
+                aux_flags,
                 mode,
                 target_temperature,
                 fan_speed,
-                0x32,
+                0x32 | follow_me,
                 0x00,
                 0x00,
                 0x00,
                 0x00,
                 0x00,
                 0x00,
-                0x01,
-                0x01,
+                # newWindModeValue/newWindSpeedValue in the full BB control.
+                self.fresh_air_mode,
+                self.fresh_air_fan_speed,
                 0x00,
                 0x01,
                 water_model_temperature_set,
@@ -1200,12 +1491,68 @@ class MessageSubProtocolSet(MessageSubProtocol):
                 0x00,
                 0x00,
                 0x00,
-                0x08,
+                tail_flag,
             ],
         )
+        if self.bb_settings is not None:
+            self._apply_bb_settings(body, self.bb_settings)
+        body.extend(self.bb_control_extension)
+        if self.bb_airflow:
+            vertical = 0 if self.swing_vertical else (self.wind_ud_angle or 0)
+            horizontal = 0 if self.swing_horizontal else (self.wind_lr_angle or 0)
+            if self.swing_vertical:
+                body[BB_AIRFLOW_SWING_INDEX] |= BB_AIRFLOW_VERTICAL_MASK
+            if self.swing_horizontal:
+                body[BB_AIRFLOW_SWING_INDEX] |= BB_AIRFLOW_HORIZONTAL_MASK
+            body[BB_AIRFLOW_DIRECTION_INDEX] = (
+                horizontal << BB_AIRFLOW_HORIZONTAL_SHIFT | vertical
+            )
+        return body
 
 
-class SubProtocolFreshAirSet(MessageSubProtocol):
+class _SubProtocolSingleControlSet(MessageSubProtocol):
+    """AC BB C0/02 single-control command."""
+
+    def __init__(self, protocol_version: int) -> None:
+        super().__init__(
+            protocol_version=protocol_version,
+            message_type=MessageType.set,
+            subprotocol_query_type=ListTypes.C0,
+        )
+
+    def _control_body(self) -> bytearray:
+        body = bytearray(BB_SINGLE_CONTROL_BODY_LENGTH)
+        body[:BB_SINGLE_CONTROL_HEADER_START] = BB_SINGLE_CONTROL_PREFIX
+        body[BB_SINGLE_CONTROL_HEADER_START:BB_SINGLE_CONTROL_CURSOR] = (
+            BB_SINGLE_CONTROL_HEADER
+        )
+        return body
+
+    @staticmethod
+    def _with_checksum(body: bytearray) -> bytearray:
+        body[-1] = (-sum(body[BB_SINGLE_CONTROL_HEADER_START:-1])) & MAX_BYTE_VALUE
+        return body
+
+
+class SubProtocolWiredFollowMeSet(_SubProtocolSingleControlSet):
+    """Set follow_body_sense alone using the model's C0/02 enable/value bits."""
+
+    def __init__(self, protocol_version: int, enabled: bool) -> None:
+        """Initialize a wired Follow Me command."""
+        super().__init__(protocol_version)
+        self.enabled = enabled
+
+    @property
+    def _subprotocol_body(self) -> bytearray:
+        body = self._control_body()
+        body[BB_SINGLE_CONTROL_CURSOR] = BB_FOLLOW_ME_CONTROL_MASK
+        body[BB_SINGLE_CONTROL_CURSOR + 1] = (
+            BB_FOLLOW_ME_CONTROL_MASK if self.enabled else 0
+        )
+        return self._with_checksum(body)
+
+
+class SubProtocolFreshAirSet(_SubProtocolSingleControlSet):
     """AC BB C0/02 single-control fresh-air command."""
 
     def __init__(
@@ -1217,26 +1564,16 @@ class SubProtocolFreshAirSet(MessageSubProtocol):
         exhaust: bool = False,
     ) -> None:
         """Initialize a fresh-air intake or exhaust command."""
-        super().__init__(
-            protocol_version=protocol_version,
-            message_type=MessageType.set,
-            subprotocol_query_type=ListTypes.C0,
-        )
+        super().__init__(protocol_version)
         self.power = power
         self.speed = max(1, min(speed, 100))
         self.exhaust = exhaust
 
     @property
     def _subprotocol_body(self) -> bytearray:
-        body = bytearray(BB_FRESH_AIR_CONTROL_BODY_LENGTH)
+        body = self._control_body()
         # BB fresh-air controls are sparse C0/02 payloads. The switch bytes are
         # relative to the control cursor; speed bytes are offsets in that block.
-        body[1] = 0x01
-        body[2] = 0x01
-        body[11] = 0x01
-        body[12] = ListTypes.C0
-        body[13] = 0x02
-        body[14] = 0x54
         switch_mask = (
             BB_FRESH_AIR_EXHAUST_SWITCH_MASK
             if self.exhaust
@@ -1247,13 +1584,12 @@ class SubProtocolFreshAirSet(MessageSubProtocol):
             if self.exhaust
             else BB_FRESH_AIR_INTAKE_CONTROL_SPEED_INDEX
         )
-        body[BB_FRESH_AIR_CONTROL_CURSOR + 6] = switch_mask
-        body[BB_FRESH_AIR_CONTROL_CURSOR + 7] = switch_mask if self.power else 0
-        body[BB_FRESH_AIR_CONTROL_CURSOR + speed_index] = (
+        body[BB_SINGLE_CONTROL_CURSOR + 6] = switch_mask
+        body[BB_SINGLE_CONTROL_CURSOR + 7] = switch_mask if self.power else 0
+        body[BB_SINGLE_CONTROL_CURSOR + speed_index] = (
             BB_FRESH_AIR_SPEED_FLAG | self.speed
         )
-        body[-1] = (-sum(body[12:-1])) & MAX_BYTE_VALUE
-        return body
+        return self._with_checksum(body)
 
 
 class StateSet(MessageACBase):
@@ -1281,6 +1617,7 @@ class StateSet(MessageACBase):
         # Single electric aux-heat (electric heat only). Vendor lua
         # keyP["independent_ptc"], distinct from aux_heating/PTCValue above.
         self.independent_ptc = False
+        self.follow_me = False
         self.eco_mode = False
         self.temp_fahrenheit = False
         self.sleep_mode = False
@@ -1355,6 +1692,7 @@ class StateSet(MessageACBase):
         # Vendor lua: bodyBytes[22] = bit.bor(keyP["independent_ptc"], ...).
         comfort_mode = 0x01 if self.comfort_mode else 0
         independent_ptc = INDEPENDENT_PTC_SET_MASK if self.independent_ptc else 0
+        follow_me = FOLLOW_ME_C0_MASK if self.follow_me else 0
         # Byte 3 timer flag, bytes 4-6 countdown timers
         timer_flag, power_on_timer, power_off_timer, timer_minutes = self._timer_bytes()
 
@@ -1367,7 +1705,7 @@ class StateSet(MessageACBase):
                 power_off_timer,
                 timer_minutes,
                 swing_mode,
-                boost_mode | power_saving,
+                boost_mode | power_saving | follow_me,
                 smart_eye | dry | aux_heating | eco_mode | anion,
                 temp_fahrenheit | sleep_mode | boost_mode_1,
                 0x00,
@@ -1399,10 +1737,12 @@ class PropertiesSet(MessageACBase):
         self.indirect_wind: bytes | None = None
         self.prompt_tone: bytes | None = None
         self.breezeless: bytes | None = None
+        self.breeze_mode: str | None = None
         self.wind_straight: bool | None = None
         self.wind_avoid: bool | None = None
         self.screen_display_alternate: bytes | None = None
         self.fresh_air_1: bytes | None = None
+        self.fresh_air_1_tail = FRESH_AIR_1_DEFAULT_TAIL
         self.fresh_air_2: bytes | None = None
         self.wind_lr_angle: bytes | None = None
         self.wind_ud_angle: bytes | None = None
@@ -1414,15 +1754,28 @@ class PropertiesSet(MessageACBase):
         self.degerming: bool | None = None
         self.light_sensitive: bool | None = None
         self.ieco: bool | None = None
+        self.cool_power_saving: bool | None = None
         self.ieco_number: int = 1
         # Countdown timers in minutes (0 = disarm).
         self.power_on_timer: int | None = None
         self.power_off_timer: int | None = None
+        # Raw air records to echo back, keyed by tag. The caller edits only the
+        # power/speed bytes and leaves every model sub-field (CO2/PM thresholds,
+        # modes) untouched, so a set never clears them.
+        self.air_records: dict[int, bytearray] | None = None
 
     @property
     def _body(self) -> bytearray:  # noqa: C901
         pack_count = 0
         payload = bytearray([0x00])
+        if self.breeze_mode is not None:
+            pack_count += 1
+            payload.extend(
+                NewProtocolMessageBody.pack(
+                    param=CapabilityTag.gentle_wind_sense,
+                    value=bytearray([BREEZE_MODE_CODES[self.breeze_mode]]),
+                ),
+            )
         if self.wind_straight is not None:
             pack_count += 1
             payload.extend(
@@ -1478,20 +1831,8 @@ class PropertiesSet(MessageACBase):
             payload.extend(
                 NewProtocolMessageBody.pack(
                     param=CapabilityTag.fresh_air_1,
-                    value=bytearray(
-                        [
-                            fresh_air_power,
-                            fresh_air_fan_speed,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                        ],
-                    ),
+                    value=bytearray([fresh_air_power, fresh_air_fan_speed])
+                    + self.fresh_air_1_tail,
                 ),
             )
         if self.fresh_air_2 is not None and len(self.fresh_air_2) == FRESH_AIR_LENGTH:
@@ -1591,6 +1932,14 @@ class PropertiesSet(MessageACBase):
                     + bytearray(IECO_SET_PADDING),
                 ),
             )
+        if self.cool_power_saving is not None:
+            pack_count += 1
+            payload.extend(
+                NewProtocolMessageBody.pack(
+                    param=CapabilityTag.cool_power_saving,
+                    value=bytearray([int(self.cool_power_saving)]),
+                ),
+            )
         if self.power_on_timer is not None:
             pack_count += 1
             payload.extend(
@@ -1607,6 +1956,16 @@ class PropertiesSet(MessageACBase):
                     value=encode_properties_timer(self.power_off_timer),
                 ),
             )
+        if self.air_records:
+            # Echo each validated record verbatim except the one changed byte.
+            for tag, record in self.air_records.items():
+                pack_count += 1
+                payload.extend(
+                    NewProtocolMessageBody.pack(
+                        param=tag,
+                        value=bytearray(record),
+                    ),
+                )
         payload[0] = pack_count
         return payload
 
@@ -1634,7 +1993,7 @@ class XA0Body(MessageBody):
         self.pmv = ((body[11] & 0xF0) >> 4) * 0.5 - 3.5  # pmv
         # screenDisplayNowValue
         self.screen_display = (
-            (body[14] >> 4 & 0x7) != SCREEN_DISPLAY_BYTE_CHECK
+            (body[14] >> 4 & SCREEN_DISPLAY_STATUS_MASK) != SCREEN_DISPLAY_OFF_VALUE
         ) and self.power
         self.smart_eye = (body[9] & SMART_EYE_A0_MASK) > 0
         self.dry = (body[9] & 0x04) > 0  # dryValue
@@ -1673,6 +2032,27 @@ class XA0Body(MessageBody):
             self.fresh_filter_time_total = body[25] * 256 + body[24]
             self.fresh_filter_time_use = body[16] * 256 + body[15]
             self.fresh_filter_timeout = (body[13] & 0x40) >> 6
+
+
+class A5Body(MessageBody):
+    """AC A5 outdoor-unit telemetry body."""
+
+    def __init__(self, body: bytearray) -> None:
+        """Initialize AC A5 message body."""
+        super().__init__(body)
+        if len(body) < A5_MIN_BODY_LENGTH:
+            return
+        self.target_compressor_frequency = body[A5_TARGET_FREQUENCY_OFFSET]
+        self.compressor_frequency = body[A5_FREQUENCY_OFFSET]
+        # Bytes 8-9 are compressor voltage/current, not power (issue #405);
+        # realtime_power is reported only by C1 group 0x44.
+        self.indoor_coil_temperature = (
+            body[A5_INDOOR_COIL_OFFSET] - A5_TEMPERATURE_BASE
+        ) / A5_TEMPERATURE_DIVISOR
+        self.outdoor_coil_temperature = (
+            body[A5_OUTDOOR_COIL_OFFSET] - A5_TEMPERATURE_BASE
+        ) / A5_TEMPERATURE_DIVISOR
+        self.discharge_pipe_temperature = body[A5_DISCHARGE_PIPE_OFFSET]
 
 
 class XMessageBody(MessageBody):
@@ -1760,8 +2140,75 @@ def encode_properties_timer(minutes: int) -> bytearray:
     return bytearray([PROPERTIES_TIMER_SWITCH_ON, hours, rest])
 
 
+def _air_reading(data: bytearray, offset: int) -> int | None:
+    """Decode a complete little-endian measurement, ignoring all-ones padding."""
+    value = int.from_bytes(data[offset : offset + AIR_READING_SIZE], "little")
+    return None if value == MAX_DOUBLE_BYTE_VALUE else value
+
+
+B1_HEADER_SIZE = 2  # Body type and record count.
+B1_RECORD_HEADER_SIZE = 4  # Tag (LE16), status, value length.
+B1_TRAILER_SIZE = 3  # Message ID, inner CRC and frame checksum.
+
+
+def is_empty_b1_reply(frame: bytes) -> bool:
+    """Recognize complete AC query replies containing only zero-length records."""
+    start = MessageResponse.HEADER_LENGTH
+    body = frame[start:-B1_TRAILER_SIZE]
+    if (
+        len(body) < B1_HEADER_SIZE
+        or frame[start - 1] != MessageType.query
+        or body[0] != ListTypes.B1
+    ):
+        return False
+    # Q13 Lua advances by four bytes for an empty record (cursor + 3 == 0).
+    # A truncated reply can also yield an empty parameter dict.
+    records = body[B1_HEADER_SIZE:]
+    return (
+        body[1] > 0
+        and len(records) == body[1] * B1_RECORD_HEADER_SIZE
+        and not any(records[B1_RECORD_HEADER_SIZE - 1 :: B1_RECORD_HEADER_SIZE])
+    )
+
+
 class PropertiesBody(NewProtocolMessageBody):
     """AC Bx message body. body[0] b0/b1, body[1] propertyNumber, cursor 2."""
+
+    def _parse_air_quality(self, params: dict[int, bytearray]) -> None:
+        """Read measured values only. A0 and 0x7e also use CO2 bytes for filter time."""
+        e0 = params.get(CapabilityTag.e0_query)
+        if e0 is not None:
+            # E0 also carries shorter iECO data. Match the known density layouts.
+            if len(e0) == E0_TVOC_OFFSET + AIR_READING_SIZE:
+                self.indoor_pm25 = _air_reading(e0, E0_PM25_OFFSET)
+                self.indoor_tvoc = _air_reading(e0, E0_TVOC_OFFSET)
+            elif (
+                self.body_type == ListTypes.B5
+                and len(e0) == E0_NOTIFY_TVOC_OFFSET + AIR_READING_SIZE
+            ):
+                self.indoor_tvoc = _air_reading(e0, E0_NOTIFY_TVOC_OFFSET)
+
+        # Dedicated Lua pm25_value and indoor_co2 records take precedence.
+        pm25 = params.get(CapabilityTag.pm25_value)
+        if pm25 is not None and len(pm25) == PM25_VALUE_OFFSET + AIR_READING_SIZE:
+            self.indoor_pm25 = _air_reading(pm25, PM25_VALUE_OFFSET)
+        co2 = params.get(CapabilityTag.indoor_co2)
+        if co2 is not None and len(co2) == AIR_READING_SIZE:
+            self.indoor_co2 = _air_reading(co2, 0)
+
+    def _parse_cool_power_saving(self, params: dict[int, bytearray]) -> None:
+        """Prefer direct B0/B1 state. B5 tag 0x0089 only advertises support."""
+        if CapabilityTag.cool_power_saving in params and self.body_type != ListTypes.B5:
+            self.cool_power_saving = params[CapabilityTag.cool_power_saving][0] > 0
+            return
+        # Model 22251649 also sends Lua cool_power_saving (cursor + 37)
+        # in 0x7e on default B1 polls and B5 notifications.
+        data = params.get(NEW_PROTOCOL_TEMPERATURE_TAG)
+        if data is not None and len(data) > NEW_PROTOCOL_COOL_POWER_SAVING_BYTE:
+            self.cool_power_saving = bool(
+                data[NEW_PROTOCOL_COOL_POWER_SAVING_BYTE]
+                & NEW_PROTOCOL_COOL_POWER_SAVING_MASK,
+            )
 
     def _parse_queried_states(self, params: dict[int, bytearray]) -> None:
         """Parse live states from queried property tags (B0/B1 bodies only).
@@ -1770,19 +2217,72 @@ class PropertiesBody(NewProtocolMessageBody):
         state, so it is filtered out here; the 0x7e payload carries the same
         states for every body type (parsed in __init__ below).
         """
-        if CapabilityTag.wind_straight in params and self.body_type != ListTypes.B5:
+        if self.body_type == ListTypes.B5:
+            return
+        breeze = params.get(CapabilityTag.gentle_wind_sense, b"")
+        if (
+            len(breeze) == 1
+            and (mode := BREEZE_MODE_BY_CODE.get(breeze[0])) is not None
+        ):
+            self.breeze_mode = mode
+        if CapabilityTag.wind_straight in params:
             self.wind_straight = (
                 params[CapabilityTag.wind_straight][0] == WIND_STRAIGHT_ON_VALUE
             )
-        if CapabilityTag.wind_avoid in params and self.body_type != ListTypes.B5:
+        if CapabilityTag.wind_avoid in params:
             self.wind_avoid = params[CapabilityTag.wind_avoid][0] > 0
-        if CapabilityTag.degerming in params and self.body_type != ListTypes.B5:
+        if CapabilityTag.degerming in params:
             # Queried degerming state (0x00 off / 0x01 on).
             self.degerming_active = params[CapabilityTag.degerming][0] > 0
-        if CapabilityTag.light_sensitive in params and self.body_type != ListTypes.B5:
+        if CapabilityTag.light_sensitive in params:
             # Queried light sensitivity level (0 = off, 1-3 = on, matching the
             # 0x7e payload byte).
             self.light_sensitive_active = params[CapabilityTag.light_sensitive][0] > 0
+
+    def _parse_air_records(self, params: dict[int, bytearray]) -> None:
+        """Decode the shared-blower air records (purify/fresh_air/humidify).
+
+        Only live B0/B1/B5-notify bodies reach here; a B5 capability-query
+        response is routed to CapabilityBody, so no body-type filter is needed.
+        Each valid record is kept raw in ``air_records`` for echo-on-set, and
+        the shared speed is published once as ``auxiliary_fan_speed``.
+        """
+        # fresh_air (0x0233) also flows through the fresh_air_1 block above;
+        # here it only contributes its raw record and the shared speed. purify
+        # and humidify have no legacy path, so their booleans are set here.
+        air_tags = (
+            (CapabilityTag.purify, "purify"),
+            (CapabilityTag.fresh_air_1, None),
+            (CapabilityTag.humidify, "humidify"),
+        )
+        speed: int | None = None
+        for tag, name in air_tags:
+            record = params.get(tag)
+            if (
+                record is None
+                or len(record) < AIR_RECORD_MIN_LENGTH
+                or record[0] not in {AIR_RECORD_POWER_OFF, AIR_RECORD_POWER_ON}
+            ):
+                continue
+            # Lua 22019023: two modes and three CO2 values follow power and
+            # speed. Keep them even at non-shared speeds such as silent.
+            if (
+                tag == CapabilityTag.fresh_air_1
+                and len(record) == FRESH_AIR_1_RECORD_LENGTH
+            ):
+                self.fresh_air_1_tail = bytes(record[FRESH_AIR_LENGTH:])
+                # Lua fresh_air_current_co2 follows the two thresholds.
+                self.indoor_co2 = _air_reading(record, CURRENT_CO2_OFFSET)
+            if record[AIR_RECORD_SPEED_INDEX] not in AIR_RECORD_SPEEDS:
+                if tag == CapabilityTag.fresh_air_1:
+                    self.fresh_air_1_power = record[0]
+                continue
+            self.air_records[tag] = bytearray(record)
+            if name is not None:
+                setattr(self, name, record[0] == AIR_RECORD_POWER_ON)
+            speed = record[AIR_RECORD_SPEED_INDEX]
+        if speed is not None:
+            self.auxiliary_fan_speed = speed
 
     def __init__(
         self,
@@ -1791,6 +2291,8 @@ class PropertiesBody(NewProtocolMessageBody):
     ) -> None:
         """Initialize AC BX message body."""
         super().__init__(body)
+        # Raw shared-blower air records, keyed by tag, for echo-on-set.
+        self.air_records: dict[int, bytearray] = {}
 
         params = self.parse()
         if CapabilityTag.indirect_wind in params:
@@ -1805,9 +2307,9 @@ class PropertiesBody(NewProtocolMessageBody):
         if CapabilityTag.screen_display in params:
             self.screen_display_alternate = params[CapabilityTag.screen_display][0] > 0
             self.screen_display_new = True
-        if CapabilityTag.fresh_air_1 in params:
+        data = params.get(CapabilityTag.fresh_air_1)
+        if data is not None and len(data) >= FRESH_AIR_LENGTH:
             self.fresh_air_1 = True
-            data = params[CapabilityTag.fresh_air_1]
             self.fresh_air_power = data[0] == INDIRECT_WIND_VALUE
             self.fresh_air_fan_speed = data[1]
         if CapabilityTag.fresh_air_2 in params:
@@ -1815,6 +2317,8 @@ class PropertiesBody(NewProtocolMessageBody):
             data = params[CapabilityTag.fresh_air_2]
             self.fresh_air_power = data[0] > 0
             self.fresh_air_fan_speed = data[1]
+        self._parse_air_records(params)
+        self._parse_air_quality(params)
         if CapabilityTag.wind_lr_angle in params:
             self.wind_lr_angle = params[CapabilityTag.wind_lr_angle][0]
         if CapabilityTag.wind_ud_angle in params:
@@ -1825,6 +2329,7 @@ class PropertiesBody(NewProtocolMessageBody):
             self.out_silent = params[CapabilityTag.out_silent][0] > 0
         if CapabilityTag.sound in params:
             self.sound = params[CapabilityTag.sound][0] > 0
+        self._parse_cool_power_saving(params)
         if CapabilityTag.error_code in params:
             self.error_code = params[CapabilityTag.error_code][0]
         if CapabilityTag.self_clean in params and self.body_type != ListTypes.B5:
@@ -1921,9 +2426,20 @@ class PropertiesBody(NewProtocolMessageBody):
         new-protocol-temperature path, where byte-1 encoding is known to
         differ.
         """
-        if new_protocol_temperature or NEW_PROTOCOL_TEMPERATURE_TAG not in params:
+        if NEW_PROTOCOL_TEMPERATURE_TAG not in params:
             return
         data = params[NEW_PROTOCOL_TEMPERATURE_TAG]
+        if (
+            not new_protocol_temperature
+            and len(data) > NEW_PROTOCOL_SCREEN_DISPLAY_BYTE
+        ):
+            self.screen_display = (
+                data[NEW_PROTOCOL_SCREEN_DISPLAY_BYTE] & SCREEN_DISPLAY_STATUS_MASK
+            ) != SCREEN_DISPLAY_OFF_VALUE and (
+                data[NEW_PROTOCOL_POWER_BYTE] & NEW_PROTOCOL_POWER_MASK
+            ) > 0
+        if new_protocol_temperature:
+            return
         if len(data) > NEW_PROTOCOL_WIND_ANGLE_BYTE:
             self.swing_vertical = (
                 data[NEW_PROTOCOL_SWING_BYTE] & NEW_PROTOCOL_SWING_VERTICAL_MASK
@@ -2299,6 +2815,8 @@ class StateBody(XMessageBody):
         # midea_ac_lan #1127. If a device is ever confirmed to use this C0 bit
         # for smart_eye, gate per model/subtype instead of reverting globally.
         self.independent_ptc = (body[8] & INDEPENDENT_PTC_C0_MASK) > 0
+        # The IR remote sets this flag when Follow Me supplies room temperature.
+        self.follow_me = (body[8] & FOLLOW_ME_C0_MASK) > 0
         self.natural_wind = (body[9] & 0x2) > 0  # naturalWind
         self.dry = (body[9] & 0x4) > 0  # dryValue
         self.eco_mode = (body[9] & 0x10) > 0  # ecoValue
@@ -2315,7 +2833,7 @@ class StateBody(XMessageBody):
         self.full_dust = ((body[13] & 0x20) >> 5) > 0  # dust_full_time
         # screenDisplayNowValue
         self.screen_display = (
-            (body[14] >> 4 & 0x7) != SCREEN_DISPLAY_BYTE_CHECK
+            (body[14] >> 4 & SCREEN_DISPLAY_STATUS_MASK) != SCREEN_DISPLAY_OFF_VALUE
         ) and self.power
         # arom
         self.frost_protect = (
@@ -2380,6 +2898,13 @@ class GroupBody(MessageBody):
             self._parse_group_one(body)
         elif group_type == XC1_SUBBODY_TYPE_42:
             self._parse_group_two(body)
+        elif group_type in (XC1_SUBBODY_TYPE_03, XC1_SUBBODY_TYPE_43):
+            if len(body) < XC1_GROUP_THREE_MIN_BODY_LENGTH:
+                return
+            # Q11 plugin outDoorIFanSpeed maps Group 3 response byte 10 in 8 RPM units.
+            self.outdoor_fan_actual_speed = (
+                body[XC1_GROUP_THREE_FAN_SPEED_INDEX] * XC1_FAN_SPEED_FACTOR
+            )
         elif group_type == XC1_SUBBODY_TYPE_47:
             self._parse_group_seven(body)
         elif group_type == XC1_SUBBODY_TYPE_40:
@@ -2538,13 +3063,30 @@ class GroupBody(MessageBody):
 class SubProtocolBody(MessageBody):
     """AC BB message body."""
 
-    def __init__(self, body: bytearray) -> None:
-        """Initializ AC BB message body."""
+    def __init__(  # noqa: C901
+        self,
+        body: bytearray,
+        *,
+        wired_follow_me: bool = False,
+        standard_fresh_air: bool = False,
+        bb_control_masks: bytes = b"",
+    ) -> None:
+        """Initialize AC BB message body."""
         super().__init__(body)
         subprotocol_head = body[:6]
         subprotocol_body = body[6:]
         data_type = subprotocol_head[-1]
         subprotocol_body_len = len(subprotocol_body)
+        # The model's Lua reports follow_body_sense in X11, X20 and F1.
+        # MessageResponse retains one BB trailer byte; it is not payload.
+        if (
+            wired_follow_me
+            and data_type in (ListTypes.X11, ListTypes.X20, ListTypes.F1)
+            and subprotocol_body_len > BB_WIRED_FOLLOW_ME_MIN_PAYLOAD
+        ):
+            self.follow_me = bool(
+                subprotocol_body[BB_WIRED_FOLLOW_ME_INDEX] & BB_WIRED_FOLLOW_ME_MASK,
+            )
         if (
             data_type in (ListTypes.X11, ListTypes.X20)
             and subprotocol_body_len > BB_BASIC_FAN_SPEED_INDEX
@@ -2554,12 +3096,46 @@ class SubProtocolBody(MessageBody):
             self.boost_mode = (subprotocol_body[0] & 0x20) > 0
             self.aux_heating = (subprotocol_body[1] & 0x40) > 0
             self.sleep_mode = (subprotocol_body[2] & 0x80) > 0
+            self._parse_aux_flags(subprotocol_body)
             try:
                 self.mode = BB_AC_MODES.index(subprotocol_body[5] + 1)
             except ValueError:
                 self.mode = 0
             self.target_temperature = (subprotocol_body[6] - 30) / 2
             self.fan_speed = subprotocol_body[7]
+            # X11/X20 newWindModeValue and newWindSpeedValue at bytes 15/16.
+            if (
+                standard_fresh_air
+                and subprotocol_body_len > BB_STANDARD_FRESH_AIR_SPEED_INDEX + 1
+            ):
+                mode = subprotocol_body[BB_STANDARD_FRESH_AIR_MODE_INDEX]
+                if bb_control_masks:
+                    # Extended X20 keeps the mode even when new_wind_machine is off.
+                    self.fresh_air_power = bool(
+                        self.bb_aux_flags & BB_NEW_WIND_MACHINE_MASK,
+                    )
+                    self.bb_fresh_air_mode = mode
+                    # Exclude the retained BB trailer and any status-only fields.
+                    self.bb_control_extension = bytes(
+                        value & mask
+                        for value, mask in zip(
+                            subprotocol_body[BB_X20_EXTENSION_START:-1],
+                            bb_control_masks,
+                            strict=False,
+                        )
+                    )
+                else:
+                    self.fresh_air_power = mode > 0
+                self.fresh_air_fan_speed = subprotocol_body[
+                    BB_STANDARD_FRESH_AIR_SPEED_INDEX
+                ]
+            # MessageResponse retains one BB trailer byte after stripping the
+            # outer frame, so byte 8 is a payload field only beyond that tail.
+            if (
+                not wired_follow_me
+                and subprotocol_body_len > BB_BASIC_FAN_SPEED_INDEX + 2
+            ):
+                self.follow_me = (subprotocol_body[8] & FOLLOW_ME_C0_MASK) > 0
             # Verified on model 22396945 (subtype 1): the X11 status frame
             # carries the humidify switch at byte 4 and the target humidity
             # percentage at byte 13. X20 shares the basic fields above but
@@ -2614,10 +3190,36 @@ class SubProtocolBody(MessageBody):
                     self.indoor_temperature = (
                         subprotocol_body[7] + subprotocol_body[8] * 256
                     ) / 100
-            if subprotocol_body_len > BB_INDOOR_HUMIDITY_INDEX:
+            # X10 includes both BB trailer bytes before the outer checksum.
+            if subprotocol_body_len > BB_INDOOR_HUMIDITY_INDEX + 1:
+                self._parse_air_quality(subprotocol_body)
+            if subprotocol_body_len > BB_INDOOR_HUMIDITY_INDEX + 2:
                 self.indoor_humidity = (
                     subprotocol_body[30] if subprotocol_body[30] != 0 else None
                 )
+            if (
+                bb_control_masks
+                and subprotocol_body_len > BB_HAS_FRESH_AIR_LINK_INDEX + 2
+            ):
+                self.has_fresh_air_link = bool(
+                    subprotocol_body[BB_HAS_FRESH_AIR_LINK_INDEX]
+                    & BB_HAS_FRESH_AIR_LINK_MASK,
+                )
+            if bb_control_masks and subprotocol_body_len > BB_INNER_CYCLE_INDEX + 2:
+                self.has_remove_odor = bool(
+                    subprotocol_body[BB_INNER_CYCLE_INDEX] & BB_HAS_REMOVE_ODOR_MASK,
+                )
+                self.has_inner_cycle = bool(
+                    subprotocol_body[BB_INNER_CYCLE_INDEX] & BB_INNER_CYCLE_MASK,
+                )
+            # Only the 66-byte X20 Lua defines X10 messageBytes[58] bits 4..6.
+            if (
+                bb_control_masks == BB_X20_EXTENSION_MASKS[66]
+                and subprotocol_body_len > BB_MACHINE_TYPE_INDEX + 2
+            ):
+                self.special_ventilation = (
+                    subprotocol_body[BB_MACHINE_TYPE_INDEX] & BB_MACHINE_TYPE_MASK
+                ) == BB_SPECIAL_VENTILATION_TYPE
             if subprotocol_body_len > BB_SN8_FLAG_INDEX:
                 self.sn8_flag = subprotocol_body[80] == XBB_SN8_BYTE_FLAG
         elif data_type == ListTypes.X12:
@@ -2643,6 +3245,100 @@ class SubProtocolBody(MessageBody):
         elif data_type in (ListTypes.X13, ListTypes.X21):
             pass
 
+    def _parse_air_quality(self, payload: bytearray) -> None:
+        """Decode BB X10 messageBytes[24..29] before indoor humidity."""
+        self.indoor_pm25 = _air_reading(payload, BB_INDOOR_PM25_INDEX)
+        self.indoor_tvoc = _air_reading(payload, BB_INDOOR_TVOC_INDEX)
+        self.indoor_co2 = _air_reading(payload, BB_INDOOR_CO2_INDEX)
+
+    def _parse_aux_flags(self, subprotocol_body: bytearray) -> None:
+        """Decode bus-shared byte-4 flags and byte-36 remove-odor state."""
+        # Byte 4 holds bus-shared peripheral flags (autoHumi 0x01, manuHumi
+        # 0x02, wind_strength 0x04, new_wind_machine 0x08, follow_body_sense
+        # 0x40, etc.; vendor JZ Lua T_0000_AC_22396945_2025102801.lua).
+        self.bb_aux_flags = subprotocol_body[BB_AUX_FLAGS_INDEX]
+        # Require one extra byte past index 36 so a short frame cannot expose
+        # its kept BB trailer byte as fresh_air_remove_odor.
+        if len(subprotocol_body) > BB_FRESH_AIR_REMOVE_ODOR_INDEX + 1:
+            self.bb_fresh_air_remove_odor = (
+                subprotocol_body[BB_FRESH_AIR_REMOVE_ODOR_INDEX]
+                & BB_FRESH_AIR_REMOVE_ODOR_MASK
+            ) > 0
+
+    def parse_bb_controls(self, known: bool) -> None:
+        """Require a complete X11 baseline before accepting X20 echoes."""
+        payload = self.data[6:-2]
+        kind = self.data[5]
+        if (
+            kind not in (ListTypes.X11, ListTypes.X20)
+            or self.data[1] != len(self.data)
+            or len(payload) <= BB_AIRFLOW_DIRECTION_INDEX
+            or (kind == ListTypes.X20 and not known)
+        ):
+            return
+        flags = payload[BB_AIRFLOW_FLAGS]
+        raw_mode = payload[BB_MODE_INDEX]
+        if raw_mode != BB_STANDBY_MODE and raw_mode + 1 not in BB_EXTENDED_MODES:
+            return
+        extended = kind == ListTypes.X11 and len(payload) > BB_DRYAUTO_INDEX
+        if not known and not (
+            flags & BB_AIRFLOW_FEATURES
+            or (
+                extended
+                and (
+                    payload[BB_DRYCONSTANT_INDEX] & BB_DRYCONSTANT_MASK
+                    or payload[BB_DRYAUTO_INDEX] & BB_DRYAUTO_MASK
+                )
+            )
+        ):
+            return
+        self.bb_settings = bytes(payload)
+        self.bb_is_status = kind == ListTypes.X11
+        if self.bb_is_status:
+            if extended:
+                self.bb_dry_modes = ["dry"]
+                if payload[BB_DRYCONSTANT_INDEX] & BB_DRYCONSTANT_MASK:
+                    self.bb_dry_modes.append("dryconstant")
+                if payload[BB_DRYAUTO_INDEX] & BB_DRYAUTO_MASK:
+                    self.bb_dry_modes.append("dryauto")
+            elif (
+                not known
+                and len(payload) == BB_SHORT_STATUS_LENGTH
+                and flags == BB_SHORT_AIRFLOW_FLAGS
+            ):
+                # The short X11 captured in issue 506 omits the option bitmap.
+                self.bb_dry_modes = list(BB_DRY_MODES.values())
+        for name, (index, mask) in BB_SWITCHES.items():
+            if extended and (
+                payload[BB_UNSUPPORTED_INDEX] & BB_UNSUPPORTED_SWITCHES.get(name, 0)
+                or (
+                    name == "self_clean"
+                    and not payload[BB_DRYAUTO_INDEX] & BB_SELF_CLEAN_SUPPORT
+                )
+            ):
+                continue
+            setattr(self, name, bool(payload[index] & mask))
+        if raw_mode != BB_STANDBY_MODE:
+            self.mode = BB_EXTENDED_MODES.index(raw_mode + 1)
+
+    def parse_airflow(self) -> None:
+        """Decode the central AC louver controls from a complete BB payload."""
+        data_type = self.data[5]
+        payload = self.data[6:]
+        if (
+            data_type not in (ListTypes.X11, ListTypes.X20, ListTypes.F1)
+            or len(payload) <= BB_AIRFLOW_DIRECTION_INDEX + 1
+        ):
+            return
+        swing = payload[BB_AIRFLOW_SWING_INDEX]
+        self.swing_vertical = bool(swing & BB_AIRFLOW_VERTICAL_STATUS_MASK)
+        self.swing_horizontal = bool(swing & BB_AIRFLOW_HORIZONTAL_STATUS_MASK)
+        direction = payload[BB_AIRFLOW_DIRECTION_INDEX]
+        self.bb_wind_ud_angle = direction & BB_AIRFLOW_DIRECTION_NIBBLE_MASK
+        self.bb_wind_lr_angle = direction >> BB_AIRFLOW_HORIZONTAL_SHIFT
+        self.wind_ud_angle = BB_AIRFLOW_DIRECTION_GRADES.get(self.bb_wind_ud_angle)
+        self.wind_lr_angle = BB_AIRFLOW_DIRECTION_GRADES.get(self.bb_wind_lr_angle)
+
 
 class MessageACResponse(MessageResponse):
     """AC message response."""
@@ -2653,18 +3349,46 @@ class MessageACResponse(MessageResponse):
     power_on_timer: int
     power_off_timer: int
     self_clean_active: bool
+    bb_settings: bytes
+    bb_is_status: bool
+    bb_dry_modes: list[str]
+    purify: bool
+    humidify: bool
+    auxiliary_fan_speed: int
+    air_records: dict[int, bytearray]
+    fresh_air_1_tail: bytes
+    fresh_air_1_power: int
+    fresh_air_ventilation_mode: str | None
+    # Compressor frequency and coil temperatures populated by A5Body for a
+    # validated notify1/A5 payload; realtime_power comes only from C1 group 0x44.
+    compressor_frequency: int
+    target_compressor_frequency: int
+    realtime_power: float
+    indoor_coil_temperature: float
+    outdoor_coil_temperature: float
+    discharge_pipe_temperature: int
     defrosting: bool
     indoor_humidity: int | None
     defrost_phase: int | None
     compressor_cumulative_hours: int | None
     outdoor_fan_target_speed: int
     compressor_current_runtime: int
+    outdoor_fan_actual_speed: int
+    fresh_air_power: bool
+    fresh_air_fan_speed: int
 
     def __init__(
         self,
         message: bytearray,
         power_analysis_method: int = 3,
         new_protocol_temperature: bool = False,
+        *,
+        wired_follow_me: bool = False,
+        bb_airflow: bool = False,
+        standard_controls: bool = True,
+        bb_settings_known: bool = False,
+        standard_fresh_air: bool = False,
+        bb_control_masks: bytes = b"",
     ) -> None:
         """Initialize AC message response."""
         super().__init__(message)
@@ -2692,6 +3416,19 @@ class MessageACResponse(MessageResponse):
                 )
             else:
                 self.set_body(XA1Body(super().body))
+        # dataType 0x04 and messageBytes[0] 0xA5
+        elif (
+            self.message_type == MessageType.notify1 and self.body_type == ListTypes.A5
+        ):
+            if len(super().body) < A5_MIN_BODY_LENGTH:
+                _LOGGER.debug(
+                    "Skipping notify1 A5 body too short to parse (%d < %d bytes): %s",
+                    len(super().body),
+                    A5_MIN_BODY_LENGTH,
+                    super().body.hex(),
+                )
+            else:
+                self.set_body(A5Body(super().body))
         # parse CapabilitiesQuery/CapabilitiesAdditionalQuery response
         # dataType 0x03 and messageBytes[0] 0xB5
         elif self.message_type == MessageType.query and self.body_type == ListTypes.B5:
@@ -2705,7 +3442,10 @@ class MessageACResponse(MessageResponse):
             MessageType.notify2,
         ] and self.body_type in [ListTypes.B0, ListTypes.B1, ListTypes.B5]:
             self.set_body(
-                PropertiesBody(super().body, new_protocol_temperature),
+                PropertiesBody(
+                    super().body,
+                    new_protocol_temperature,
+                ),
             )
         # dataType 0x02 and messageBytes[0] 0xC0
         # dataType 0x03 and messageBytes[0] 0xC0
@@ -2732,6 +3472,16 @@ class MessageACResponse(MessageResponse):
             and len(super().body) >= BB_MIN_BODY_LENGTH
         ):
             self.used_subprotocol = True
-            self.set_body(SubProtocolBody(super().body))
+            subprotocol = SubProtocolBody(
+                super().body,
+                wired_follow_me=wired_follow_me,
+                standard_fresh_air=standard_fresh_air,
+                bb_control_masks=bb_control_masks,
+            )
+            if standard_controls:
+                subprotocol.parse_bb_controls(bb_settings_known)
+            if bb_airflow or hasattr(subprotocol, "bb_settings"):
+                subprotocol.parse_airflow()
+            self.set_body(subprotocol)
 
         self.set_attr()

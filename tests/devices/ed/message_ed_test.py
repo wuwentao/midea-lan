@@ -224,6 +224,16 @@ class TestMessageNewSet:
             [0x15, 0x01, 0x01, 0x05, 0x04, 0x00, 0x00, 0x00],
         )
 
+    @pytest.mark.parametrize(("enabled", "wire_value"), [(True, 0x01), (False, 0x00)])
+    def test_message_newset_water_output(self, enabled: bool, wire_value: int) -> None:
+        """Encode the official Lua control.out_water toggle."""
+        new_set = MessageNewSet(protocol_version=ProtocolVersion.V1)
+        new_set.water_output = enabled
+
+        assert new_set.body == bytearray(
+            [0x15, 0x01, 0x01, 0x00, 0x02, wire_value, 0x00, 0x00],
+        )
+
     @pytest.mark.parametrize(
         ("enabled", "duration", "raw_enabled"),
         [(True, 6, 0x01), (False, 24, 0x00)],

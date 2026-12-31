@@ -143,6 +143,8 @@ midealan discover --host 192.0.2.121 \
   --cloud "美的美居" --username "user@example.com" --password "secret"
 ```
 
+If LAN authentication fails, add `--cloud-control` to `discover` with your own app account. Discovery still uses the LAN. Status queries go through the selected cloud without a LAN token or key. Each of the seven registered apps has a relay implementation. Availability depends on the account, service and appliance.
+
 `--get_sn` reads only the device serial number instead of the full attribute set. On 2024+
 TLS devices the LAN serial is encrypted and cannot be read this way; use the cloud serial
 shown by `info` instead.
@@ -336,6 +338,8 @@ retain a contributor fork/branch. This avoids waiting
 for a library release. Maintainers periodically publish `midea-lan` and `midea_ac_lan`
 based on merged PRs: they generate the changelog, update the integration manifest to
 the released library version containing the merged changes, and publish the integration release.
+Each generated release starts with a dedicated `⚠ BREAKING CHANGES` section for every
+breaking PR; GitHub Release notes are extracted from that same changelog section.
 
 ### Adding a new device
 

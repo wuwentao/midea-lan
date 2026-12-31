@@ -2,24 +2,27 @@
 
 import logging
 from enum import StrEnum
+from threading import RLock
 from typing import Any, ClassVar, Unpack
 
 from midealan.const import DeviceType
-from midealan.device import MideaDevice, MideaDeviceInitKwargs
+from midealan.device import MideaDevice, MideaDeviceInitKwargs, SendTracker
 from midealan.devices.toshiba import (
     TOSHIBA_WASHER_STATUS_RUNNING,
     decode_toshiba_washer_status,
 )
-from midealan.exceptions import ValueWrongType
+from midealan.exceptions import SocketException, ValueWrongType
 from midealan.message import MessageRequest, MessageType, ToshibaFrame
 
 from .message import (
-    PROGRAMS,
+    SAFE_START_ONLY_PROFILES,
     TOSHIBA_PROGRAMS,
     V33_PROFILES,
     V41_PROFILES,
     V41_PROGRAMS,
     V41_TEMPERATURES,
+    V66_PROFILES,
+    ControlAttributes,
     DBControls,
     DBProfile,
     MessageDBResponse,
@@ -27,12 +30,52 @@ from .message import (
     MessageQuery,
     MessageStart,
     V41Attributes,
+    V66Controls,
     decode_v41_consumption,
     decode_v41_status,
+    safe_start_message,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
+# Only the common DB status fields observed on the TD100. The v41
+# consumption reports and additional wash flags are not assumed here.
+V66_STANDBY_STATUS = (
+    V41Attributes.dryer,
+    V41Attributes.soak_count,
+    V41Attributes.error_code,
+    V41Attributes.lock,
+    V41Attributes.appointment_time,
+)
+
+TOSHIBA_DB24_SUBTYPE = 0x2400
+TOSHIBA_QUERY_REPLY = 0x8003
+TOSHIBA_PROCESS_DETAIL = 19
+TOSHIBA_ERROR = 20
+TOSHIBA_FLAGS = 27
+TOSHIBA_POP_UP = 0x50
+# DB24 process_detail, distinct from the Midea progress bit mask.
+TOSHIBA_PHASES = {
+    0: "idle",
+    1: "wash",
+    2: "wash",
+    3: "wash",
+    4: "rinse",
+    5: "spin",
+    6: "spin",
+    7: "finish",
+    10: "finish",
+    11: "finish",
+    12: "standby",
+    13: "standby",
+    16: "dry",
+    17: "dry",
+    18: "dry",
+    19: "finish",
+    20: "soft_keep",
+    48: "finish",
+    100: "pause",
+}
 TOSHIBA_MODE_OFFSET = 2
 TOSHIBA_PROGRAM_OFFSET = 3
 TOSHIBA_TEMPERATURE_OFFSET = 14
@@ -57,6 +100,11 @@ class DeviceAttributes(StrEnum):
     softener = "softener"
     washing_data = "washing_data"
     progress = "progress"
+    door_open = "door_open"
+    drain_filter_clean = "drain_filter_clean"
+    remain_time_adjust = "remain_time_adjust"
+    over_capacity = "over_capacity"
+    tub_water_exist = "tub_water_exist"
     time_remaining = "time_remaining"
     appointment_control_supported = "appointment_control_supported"
     appointment_controls_available = "appointment_controls_available"
@@ -69,10 +117,14 @@ class DeviceAttributes(StrEnum):
     spin_speed_control = "spin_speed_control"
     water_level_control = "water_level_control"
     detergent_control = "detergent_control"
+    softener_control = "softener_control"
+    drying_control = "drying_control"
+    stain_control = "stain_control"
     rinse_count = "rinse_count"
     wash_time_control = "wash_time_control"
     spin_time_control = "spin_time_control"
     forget_free = "forget_free"
+    fresh_air_time = "fresh_air_time"
     stains = "stains"
     dirty_degree = "dirty_degree"
     # Read-only v41 profile fields (see V41Attributes).
@@ -92,13 +144,23 @@ class DeviceAttributes(StrEnum):
     wash_count = "wash_count"
 
 
+# T_0008_DB_24 status byte 27.
+TOSHIBA_DB24_FLAGS = {
+    DeviceAttributes.door_open: 0x01,
+    DeviceAttributes.remain_time_adjust: 0x02,
+    DeviceAttributes.drain_filter_clean: 0x04,
+    DeviceAttributes.tub_water_exist: 0x20,
+    DeviceAttributes.over_capacity: 0x40,
+}
+
+
 class MideaDBDevice(MideaDevice):
     """Midea DB device."""
 
     TOSHIBA_SUPPORTED = True
 
     TOSHIBA_RESPONSE_FRAME_TYPES = frozenset(
-        (MessageType.set, MessageType.query, MessageType.notify1),
+        (MessageType.set, MessageType.query, MessageType.notify1, TOSHIBA_QUERY_REPLY),
     )
 
     _status: ClassVar[dict[int, str]] = {
@@ -306,28 +368,60 @@ class MideaDBDevice(MideaDevice):
             },
         )
 
+        # HA setters can run in a worker while the stream loop decodes status.
+        # Only synchronous validation and send scheduling hold this lock.
+        self._control_lock = RLock()
+        self._control_epoch = 0
+        self._expected_program: str | None = None
+        self._pending_writes: dict[int, SendTracker] = {}
         is_v41 = any(
             self.subtype == subtype and model in (self.model, self.sn8)
             for model, subtype in V41_PROFILES
         )
+        is_v66_write = not self.toshiba_protocol and any(
+            self.subtype == subtype and model in (self.model, self.sn8)
+            for model, subtype in V66_PROFILES
+        )
         self._is_v41_profile = is_v41
+        self._safe_start_only_profile = not self.toshiba_protocol and any(
+            self.subtype == subtype and model in (self.model, self.sn8)
+            for model, subtype in SAFE_START_ONLY_PROFILES
+        )
         self._profile_programs = V41_PROGRAMS if is_v41 else {}
-        self._profile_temperatures = V41_TEMPERATURES if is_v41 else {}
-        if is_v41:
+        self._profile_temperatures = V41_TEMPERATURES if is_v41 or is_v66_write else {}
+        if self._is_v41_profile:
             self._attributes.update(dict.fromkeys(V41Attributes))
-        # Verified v33 write identities live in V33_PROFILES (same (model/sn8,
-        # subtype) shape as V41_PROFILES). Both profiles are matched by explicit
-        # identity only: v33 enables writes and the v41 frame is indistinguishable
-        # from legacy, so neither is ever auto-detected from a response.
+        # Frame shape alone is insufficient to authorize writes.
         is_v33_write = not self.toshiba_protocol and any(
             self.subtype == subtype and model in (self.model, self.sn8)
             for model, subtype in V33_PROFILES
         )
-        self._controls = DBControls() if is_v33_write else None
+        self._is_db24 = self.subtype == TOSHIBA_DB24_SUBTYPE or "0000000C" in (
+            self.sn8,
+            self.model,
+        )
+        if self.toshiba_protocol and self._is_db24:
+            # Expose read-only capabilities before the first cloud refresh.
+            self._attributes.update(
+                dict.fromkeys((*TOSHIBA_DB24_FLAGS, DeviceAttributes.error_code)),
+            )
+        self._controls: DBControls | None = DBControls() if is_v33_write else None
+        if is_v66_write:
+            self._controls = V66Controls()
+            self._attributes.update(dict.fromkeys(V66_STANDBY_STATUS))
         if self._controls is not None:
             self._attributes.update(self._controls.attributes)
+            self._profile_programs = self._controls.fields[
+                ControlAttributes.program_control
+            ].options
         if is_v41:
-            profile = DBProfile.v41_readonly
+            profile = (
+                DBProfile.v41_basic
+                if self._safe_start_only_profile
+                else DBProfile.v41_readonly
+            )
+        elif is_v66_write:
+            profile = DBProfile.v66_write
         elif is_v33_write:
             profile = DBProfile.v33_write
         else:
@@ -344,7 +438,13 @@ class MideaDBDevice(MideaDevice):
 
     def get_parameter_options(self, attr: str) -> list[str]:
         """Return verified model options, including actual-minute time choices."""
-        return self._controls.options(attr) if self._controls is not None else []
+        with self._control_lock:
+            if (
+                self._expected_program is not None
+                and attr != ControlAttributes.program_control
+            ):
+                return []
+            return self._controls.options(attr) if self._controls is not None else []
 
     def build_query(self) -> list[MessageRequest]:
         """Midea DB device build query."""
@@ -354,13 +454,18 @@ class MideaDBDevice(MideaDevice):
 
     def process_message(self, msg: bytes) -> dict[str, Any]:
         """Midea DB device process message."""
+        with self._control_lock:
+            self._control_epoch += 1
+            return self._process_db_message(msg)
+
+    def _process_db_message(self, msg: bytes) -> dict[str, Any]:
+        """Decode and publish one report as a single operation."""
         status = self.process_toshiba_message(msg)
         if status is not None:
             return status
         message = MessageDBResponse(msg)
         _LOGGER.debug("[%s] Received: %s", self.device_id, message)
         new_status = {}
-
         for attr in self._attributes:
             if hasattr(message, str(attr)):
                 value = getattr(message, str(attr))
@@ -388,9 +493,7 @@ class MideaDBDevice(MideaDevice):
                 # parse program
                 elif attr == DeviceAttributes.program:
                     self._attributes[DeviceAttributes.program] = (
-                        self._program
-                        | self._profile_programs
-                        | (PROGRAMS if self._controls is not None else {})
+                        self._program | self._profile_programs
                     ).get(value, value)
                 # parse temperature
                 elif attr == DeviceAttributes.temperature:
@@ -407,9 +510,33 @@ class MideaDBDevice(MideaDevice):
                     self._attributes[attr] = value
                 new_status[str(attr)] = self._attributes[attr]
         if self._controls is not None and hasattr(message, "washing_data"):
+            if self._pending_writes:
+                # The transport drops callbacks for replaced connections. A
+                # report on the current stream must follow all its writes.
+                self._pending_writes = {
+                    epoch: tracker
+                    for epoch, tracker in self._pending_writes.items()
+                    if tracker.writer is None or tracker.writer is self._writer
+                }
+                if self._pending_writes:
+                    return new_status
             controls = self._controls.update(message.body)
             self._attributes.update(controls)
             new_status.update({str(attr): value for attr, value in controls.items()})
+            if ControlAttributes.program_control in controls and isinstance(
+                self._controls,
+                V66Controls,
+            ):
+                if (
+                    not self._attributes[DeviceAttributes.power]
+                    or controls[ControlAttributes.program_control]
+                    == self._expected_program
+                ):
+                    self._expected_program = None
+                report = decode_v41_status(message.body)
+                for field in V66_STANDBY_STATUS:
+                    self._attributes[field] = report[field]
+                    new_status[str(field)] = report[field]
         if self._is_v41_profile:
             v41_status = (
                 decode_v41_status(message.body)
@@ -451,11 +578,34 @@ class MideaDBDevice(MideaDevice):
         }
         removed: dict[str, Any] = {}
         if self._controls is not None:
+            self._expected_program = None
+            self._profile_programs = {}
+            if isinstance(self._controls, V66Controls):
+                for field in V66_STANDBY_STATUS:
+                    self._attributes.pop(field, None)
+                    removed[str(field)] = None
             for attr in self._controls.attributes:
                 self._attributes.pop(attr, None)
                 removed[str(attr)] = None
             self._controls = None
-        if self._attributes[DeviceAttributes.progress] is not None:
+        if self._is_db24:
+            # T_0008_DB_24: process_detail[19], error[20:22], flags[27].
+            phase = TOSHIBA_PHASES.get(body[TOSHIBA_PROCESS_DETAIL])
+            flags = body[TOSHIBA_FLAGS]
+            values[DeviceAttributes.progress] = phase
+            values[DeviceAttributes.error_code] = int.from_bytes(
+                body[TOSHIBA_ERROR : TOSHIBA_ERROR + 2],
+                "little",
+            )
+            values.update(
+                {attr: bool(flags & mask) for attr, mask in TOSHIBA_DB24_FLAGS.items()},
+            )
+            # machine_status can stay at 0x50 across an entire cycle.
+            if base_status.machine_status == TOSHIBA_POP_UP and phase:
+                running = phase in {"wash", "rinse", "spin", "dry", "soft_keep"}
+                values[DeviceAttributes.start] = running
+                values[DeviceAttributes.status] = "running" if running else phase
+        elif self._attributes[DeviceAttributes.progress] is not None:
             self._attributes[DeviceAttributes.progress] = None
             removed[str(DeviceAttributes.progress)] = None
         self._attributes.update(values)
@@ -464,19 +614,80 @@ class MideaDBDevice(MideaDevice):
 
     def set_attribute(self, attr: str, value: bool | float | str) -> None:
         """Midea DB device set attribute."""
-        if self._is_v41_profile and attr in (
-            DeviceAttributes.power,
-            DeviceAttributes.start,
+        with self._control_lock:
+            self._set_db_attribute(attr, value)
+
+    def _dispatch_control(
+        self,
+        command: MessageRequest,
+        *,
+        program: str | None = None,
+    ) -> None:
+        """Invalidate v66 standby state for edits and operational transitions."""
+        controls = self._controls
+        if not isinstance(controls, V66Controls):
+            self.build_send(command)
+            return
+        key = ControlAttributes.parameter_controls_available
+        previous = controls.body
+        available = controls.attributes[key]
+        self._control_epoch += 1
+        epoch = self._control_epoch
+        self._attributes.update(controls.suspend_edits())
+
+        def sent(success: bool) -> None:
+            with self._control_lock:
+                # A pause on the stream loop can finish before an earlier
+                # queued edit. Only require a program that reached the wire.
+                if (
+                    self._pending_writes.pop(epoch, None) is not None
+                    and success
+                    and program is not None
+                ):
+                    self._expected_program = program
+
+        tracker = SendTracker(sent)
+        self._pending_writes[epoch] = tracker
+        try:
+            self.build_send(command, on_sent=tracker)
+        except Exception as exc:
+            self._pending_writes.pop(epoch, None)
+            # A synchronous missing-stream error precedes the write. A failed
+            # follow-up query or a newer callback must never roll back a send.
+            if isinstance(exc, SocketException) and self._control_epoch == epoch:
+                controls.body = previous
+                controls.attributes[key] = available
+                self._attributes[key] = available
+            raise
+
+    def _set_db_attribute(self, attr: str, value: bool | float | str) -> None:
+        """Validate and schedule a command against the locked snapshot."""
+        if (
+            self._is_v41_profile
+            and not self._safe_start_only_profile
+            and attr in (DeviceAttributes.power, DeviceAttributes.start)
         ):
             raise ValueWrongType("[db] v41 profile is read-only")
         self.reject_toshiba_write()
         if self._controls is not None and self._controls.supports(attr):
+            # A queued status can still describe the previous cycle. Let the
+            # caller retry selection, but never derive edits from that report.
+            if (
+                self._expected_program is not None
+                and attr != ControlAttributes.program_control
+            ):
+                raise ValueError("Wait for standby on the selected program")
             message_set = self._controls.make_message(
                 attr,
                 value,
                 self._message_protocol_version,
             )
-            self.build_send(message_set)
+            self._dispatch_control(
+                message_set,
+                program=str(value)
+                if attr == ControlAttributes.program_control
+                else None,
+            )
             self.build_send(MessageQuery(self._message_protocol_version))
             return
         if not isinstance(value, bool):
@@ -485,9 +696,12 @@ class MideaDBDevice(MideaDevice):
         if attr == DeviceAttributes.power:
             message = MessagePower(self._message_protocol_version)
             message.power = value
-            self.build_send(message)
+            self._dispatch_control(message)
         elif attr == DeviceAttributes.start:
-            if self._controls is not None:
+            if self._controls is not None and not isinstance(
+                self._controls,
+                V66Controls,
+            ):
                 # Verified v33 profile: preserve the confirmed parameters
                 # instead of replaying a stale start snapshot.
                 self.build_send(
@@ -498,10 +712,28 @@ class MideaDBDevice(MideaDevice):
                 )
                 self.build_send(MessageQuery(self._message_protocol_version))
                 return
+            if self._safe_start_only_profile:
+                # This identity is verified only for the Start/Pause workaround;
+                # leave every reported parameter at the protocol's no-change
+                # sentinel rather than replaying a possibly stale status byte.
+                self.build_send(
+                    safe_start_message(
+                        start=value,
+                        protocol_version=self._message_protocol_version,
+                    ),
+                )
+                self.build_send(MessageQuery(self._message_protocol_version))
+                return
+            if (
+                value
+                and isinstance(self._controls, V66Controls)
+                and (not self._controls.body or self._expected_program is not None)
+            ):
+                raise ValueError("Wait for a confirmed washer status before start")
             message = MessageStart(self._message_protocol_version)
             message.start = value
             message.washing_data = self._attributes[DeviceAttributes.washing_data]
-            self.build_send(message)
+            self._dispatch_control(message)
 
 
 class MideaAppliance(MideaDBDevice):

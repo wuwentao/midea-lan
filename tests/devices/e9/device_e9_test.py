@@ -11,7 +11,6 @@ from midealan.devices.e9.message import (
     INNER_HEAD,
     QUERY_CMD_INFO,
     REPORT_BASE_PUSH,
-    MessageQueryInfo,
 )
 from midealan.exceptions import ValueOutOfRange, ValueWrongType
 from midealan.message import MessageType
@@ -87,7 +86,7 @@ class TestMideaE9Device:
             patch.object(
                 device,
                 "_await_query_reply",
-                side_effect=[None, TimeoutError()],
+                side_effect=[None, TimeoutError(), None],
             ),
         ):
             await device.refresh_status(check_protocol=True)
@@ -95,8 +94,9 @@ class TestMideaE9Device:
         assert [call.args[0].body[6] for call in initial_send.call_args_list] == [
             0x52,
             0x51,
+            0x51,
         ]
-        assert device._unsupported_protocol == [MessageQueryInfo.__name__]
+        assert device._unsupported_protocol == []
 
         with (
             patch.object(device, "build_send") as periodic_send,
@@ -104,8 +104,10 @@ class TestMideaE9Device:
         ):
             await device.refresh_status()
 
-        periodic_send.assert_called_once()
-        assert periodic_send.call_args.args[0].body[6] == 0x52
+        assert [call.args[0].body[6] for call in periodic_send.call_args_list] == [
+            0x52,
+            0x51,
+        ]
 
     def test_process_message(self, device: MideaE9Device) -> None:
         """A notify report updates every decoded attribute."""

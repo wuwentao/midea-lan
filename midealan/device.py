@@ -1769,6 +1769,13 @@ class MideaDevice:
                 return 1 if cmd in real_cmds else 0, False
             return 0, False
 
+    @property
+    def _needs_appliance_query(self) -> bool:
+        """Skip the AA probe for Toshiba cloud relays without disarming it for LAN."""
+        return self._appliance_query and not (
+            self._cloud_only and self.toshiba_protocol and self.TOSHIBA_SUPPORTED
+        )
+
     def _advance_query_stage(
         self,
         cmds: list,
@@ -1796,7 +1803,7 @@ class MideaDevice:
         # and status queries with the default protocol version 0, so a recorded
         # appliance-query timeout must not block capability probes forever.
         appliance_query_resolved = (
-            not self._appliance_query
+            not self._needs_appliance_query
             or "MessageQueryAppliance" in self._unsupported_protocol
         )
         new_init = (
@@ -1900,7 +1907,7 @@ class MideaDevice:
         # Stage 1: the appliance query. When its reply will be awaited (checked
         # pass), later stages are appended only after it, so they see the
         # protocol version it reports. Otherwise they are seeded below.
-        if self._appliance_query:
+        if self._needs_appliance_query:
             cmds.append(MessageQueryAppliance(self.device_type))
             queued.add("MessageQueryAppliance")
         if check_protocol:
@@ -2154,7 +2161,7 @@ class MideaDevice:
     def _dispatch_decoded_message(self, decrypted: bytes) -> None:
         """Pre-process and dispatch one decrypted appliance frame."""
         cont = True
-        if self._appliance_query:
+        if self._needs_appliance_query:
             cont = self.pre_process_message(bytearray(decrypted))
         if not cont:
             return
@@ -2278,7 +2285,7 @@ class MideaDevice:
     def _dispatch_appliance_frame(self, decrypted: bytearray) -> None:
         try:
             cont = True
-            if self._appliance_query:
+            if self._needs_appliance_query:
                 cont = self.pre_process_message(decrypted)
             if cont:
                 _LOGGER.debug(

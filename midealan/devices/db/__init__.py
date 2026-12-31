@@ -48,6 +48,34 @@ V66_STANDBY_STATUS = (
     V41Attributes.appointment_time,
 )
 
+TOSHIBA_DB24_SUBTYPE = 0x2400
+TOSHIBA_QUERY_REPLY = 0x8003
+TOSHIBA_PROCESS_DETAIL = 19
+TOSHIBA_ERROR = 20
+TOSHIBA_FLAGS = 27
+TOSHIBA_POP_UP = 0x50
+# DB24 process_detail, distinct from the Midea progress bit mask.
+TOSHIBA_PHASES = {
+    0: "idle",
+    1: "wash",
+    2: "wash",
+    3: "wash",
+    4: "rinse",
+    5: "spin",
+    6: "spin",
+    7: "finish",
+    10: "finish",
+    11: "finish",
+    12: "standby",
+    13: "standby",
+    16: "dry",
+    17: "dry",
+    18: "dry",
+    19: "finish",
+    20: "soft_keep",
+    48: "finish",
+    100: "pause",
+}
 TOSHIBA_MODE_OFFSET = 2
 TOSHIBA_PROGRAM_OFFSET = 3
 TOSHIBA_TEMPERATURE_OFFSET = 14
@@ -72,6 +100,11 @@ class DeviceAttributes(StrEnum):
     softener = "softener"
     washing_data = "washing_data"
     progress = "progress"
+    door_open = "door_open"
+    drain_filter_clean = "drain_filter_clean"
+    remain_time_adjust = "remain_time_adjust"
+    over_capacity = "over_capacity"
+    tub_water_exist = "tub_water_exist"
     time_remaining = "time_remaining"
     appointment_control_supported = "appointment_control_supported"
     appointment_controls_available = "appointment_controls_available"
@@ -111,13 +144,23 @@ class DeviceAttributes(StrEnum):
     wash_count = "wash_count"
 
 
+# T_0008_DB_24 status byte 27.
+TOSHIBA_DB24_FLAGS = {
+    DeviceAttributes.door_open: 0x01,
+    DeviceAttributes.remain_time_adjust: 0x02,
+    DeviceAttributes.drain_filter_clean: 0x04,
+    DeviceAttributes.tub_water_exist: 0x20,
+    DeviceAttributes.over_capacity: 0x40,
+}
+
+
 class MideaDBDevice(MideaDevice):
     """Midea DB device."""
 
     TOSHIBA_SUPPORTED = True
 
     TOSHIBA_RESPONSE_FRAME_TYPES = frozenset(
-        (MessageType.set, MessageType.query, MessageType.notify1),
+        (MessageType.set, MessageType.query, MessageType.notify1, TOSHIBA_QUERY_REPLY),
     )
 
     _status: ClassVar[dict[int, str]] = {
@@ -353,6 +396,15 @@ class MideaDBDevice(MideaDevice):
             self.subtype == subtype and model in (self.model, self.sn8)
             for model, subtype in V33_PROFILES
         )
+        self._is_db24 = self.subtype == TOSHIBA_DB24_SUBTYPE or "0000000C" in (
+            self.sn8,
+            self.model,
+        )
+        if self.toshiba_protocol and self._is_db24:
+            # Expose read-only capabilities before the first cloud refresh.
+            self._attributes.update(
+                dict.fromkeys((*TOSHIBA_DB24_FLAGS, DeviceAttributes.error_code)),
+            )
         self._controls: DBControls | None = DBControls() if is_v33_write else None
         if is_v66_write:
             self._controls = V66Controls()
@@ -536,7 +588,24 @@ class MideaDBDevice(MideaDevice):
                 self._attributes.pop(attr, None)
                 removed[str(attr)] = None
             self._controls = None
-        if self._attributes[DeviceAttributes.progress] is not None:
+        if self._is_db24:
+            # T_0008_DB_24: process_detail[19], error[20:22], flags[27].
+            phase = TOSHIBA_PHASES.get(body[TOSHIBA_PROCESS_DETAIL])
+            flags = body[TOSHIBA_FLAGS]
+            values[DeviceAttributes.progress] = phase
+            values[DeviceAttributes.error_code] = int.from_bytes(
+                body[TOSHIBA_ERROR : TOSHIBA_ERROR + 2],
+                "little",
+            )
+            values.update(
+                {attr: bool(flags & mask) for attr, mask in TOSHIBA_DB24_FLAGS.items()},
+            )
+            # machine_status can stay at 0x50 across an entire cycle.
+            if base_status.machine_status == TOSHIBA_POP_UP and phase:
+                running = phase in {"wash", "rinse", "spin", "dry", "soft_keep"}
+                values[DeviceAttributes.start] = running
+                values[DeviceAttributes.status] = "running" if running else phase
+        elif self._attributes[DeviceAttributes.progress] is not None:
             self._attributes[DeviceAttributes.progress] = None
             removed[str(DeviceAttributes.progress)] = None
         self._attributes.update(values)

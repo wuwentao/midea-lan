@@ -1467,6 +1467,38 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         assert exit_code == 0
         mock_run.assert_called_once()
 
+        assert mock_run.call_args.args[0].country_code is None
+
+    def test_country_override(self) -> None:
+        """Explicit Auto clears the saved region and manual codes take priority."""
+        with TemporaryDirectory() as tmpdir:
+            config = Path(tmpdir) / "config.json"
+            config.write_text('{"country_code":"TR"}', encoding="utf-8")
+            for code, expected, status in (
+                ("auto", None, 0),
+                ("at", "AT", 0),
+                ("ZZ", None, 2),
+            ):
+                with (
+                    patch.object(
+                        sys,
+                        "argv",
+                        ["midealan", "save", "--country-code", code],
+                    ),
+                    patch("midealan.cli.get_config_file_path", return_value=config),
+                    patch.object(MideaCLI, "run") as run,
+                ):
+                    exit_code: int | str | None = None
+                    try:
+                        main()
+                    except SystemExit as exc:
+                        exit_code = exc.code
+                assert exit_code == status
+                if status:
+                    run.assert_not_called()
+                else:
+                    assert run.call_args.args[0].country_code == expected
+
     def test_download_identity_argument_aliases(self) -> None:
         """Short options and compatibility aliases populate the same fields."""
         argument_sets = [

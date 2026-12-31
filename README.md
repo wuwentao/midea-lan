@@ -115,10 +115,16 @@ When complete user credentials are not supplied, the CLI uses its preset account
 `SmartHome` as the default cloud. Pass or save all three credential fields to select another
 cloud.
 
+SmartHome and TSmartLife use automatic account routing by default. If both account
+lookups fail to find a server, `--country-code TR` tries the country selected under
+**Region** in the app (Turkey in this example). Use the two-letter country code,
+not a phone prefix or server region. `--country-code auto` ignores a saved country
+for one command. Use it with `save` to clear the saved selection.
+
 `save` writes the credentials to a `midea-lan.json` config file so later commands can omit
 them. Without `--user` it writes `midea-lan.json` in the current directory; with `--user` it
 writes to the per-user config folder. Any command auto-loads this file and fills in only the
-username, password, and cloud name you did not pass on the command line.
+username, password, cloud name, and country code you did not pass on the command line.
 
 ```bash
 # store credentials in the current directory (./midea-lan.json)

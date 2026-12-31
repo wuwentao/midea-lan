@@ -69,20 +69,25 @@ _LOGIN_LOCKS: WeakKeyDictionary[
     WeakValueDictionary[tuple[str, str, str], Lock],
 ] = WeakKeyDictionary()
 
-# Country choices accepted by the SmartHome-family country router. Keep the
-# display names alongside the ISO-like codes so integrations can expose the
-# same readable selector without maintaining a second list.
+# SmartHome and TSmartLife setting/region.js use countryCode and area from
+# /v1/support/areas/retrive. English labels for offline use.  # codespell:ignore
 COUNTRY_CODES: tuple[tuple[str, str], ...] = (
     ("AF", "Afghanistan"),
+    ("AX", "Aland Islands"),
     ("AL", "Albania"),
     ("DZ", "Algeria"),
+    ("AS", "American Samoa"),
     ("AD", "Andorra"),
     ("AO", "Angola"),
+    ("AI", "Anguilla"),
+    ("AQ", "Antarctica"),
     ("AG", "Antigua and Barbuda"),
-    ("AE", "United Arab Emirates"),
     ("AR", "Argentina"),
     ("AM", "Armenia"),
+    ("AW", "Aruba"),
+    ("AC", "Ascension Island"),
     ("AU", "Australia"),
+    ("AT", "Austria"),
     ("AZ", "Azerbaijan"),
     ("BS", "Bahamas"),
     ("BH", "Bahrain"),
@@ -91,39 +96,85 @@ COUNTRY_CODES: tuple[tuple[str, str], ...] = (
     ("BY", "Belarus"),
     ("BE", "Belgium"),
     ("BZ", "Belize"),
+    ("BJ", "Benin"),
+    ("BM", "Bermuda"),
     ("BT", "Bhutan"),
     ("BO", "Bolivia"),
     ("BA", "Bosnia and Herzegovina"),
+    ("BW", "Botswana"),
+    ("BV", "Bouvet Island"),
     ("BR", "Brazil"),
+    ("IO", "British Indian Ocean Territory"),
+    ("BN", "Brunei"),
     ("BG", "Bulgaria"),
-    ("MM", "Myanmar"),
+    ("BF", "Burkina Faso"),
+    ("BI", "Burundi"),
+    ("KH", "Cambodia"),
+    ("CM", "Cameroon"),
     ("CA", "Canada"),
+    ("IC", "Canary Islands"),
+    ("CV", "Cape Verde"),
+    ("KY", "Cayman Islands"),
+    ("EA", "Ceuta and Melilla"),
+    ("TD", "Chad"),
     ("CL", "Chile"),
+    ("CX", "Christmas Island"),
+    ("CP", "Clipperton Island"),
+    ("CC", "Cocos (Keeling) Islands"),
     ("CO", "Colombia"),
+    ("KM", "Comoros"),
+    ("CG", "Congo-Brazzaville"),
+    ("CD", "Congo-Kinshasa"),
+    ("CK", "Cook Islands"),
     ("CR", "Costa Rica"),
     ("HR", "Croatia"),
     ("CU", "Cuba"),
+    ("CW", "Curacao"),
     ("CY", "Cyprus"),
     ("CZ", "Czech Republic"),
+    ("CI", "Côte d'Ivoire"),
     ("DK", "Denmark"),
+    ("DG", "Diego Garcia"),
+    ("DJ", "Djibouti"),
+    ("DM", "Dominica"),
     ("DO", "Dominican Republic"),
+    ("BQ", "Dutch Caribbean"),
     ("EC", "Ecuador"),
     ("EG", "Egypt"),
     ("SV", "El Salvador"),
+    ("GQ", "Equatorial Guinea"),
+    ("ER", "Eritrea"),
     ("EE", "Estonia"),
+    ("SZ", "Eswatini"),
+    ("ET", "Ethiopia"),
+    ("FK", "Falkland Islands"),
+    ("FO", "Faroe Islands"),  # codespell:ignore
     ("FJ", "Fiji"),
     ("FI", "Finland"),
     ("FR", "France"),
+    ("GF", "French Guiana"),
+    ("PF", "French Polynesia"),
+    ("TF", "French Southern Territories"),
+    ("GA", "Gabon"),
+    ("GM", "Gambia"),
     ("GE", "Georgia"),
     ("DE", "Germany"),
     ("GH", "Ghana"),
+    ("GI", "Gibraltar"),
     ("GR", "Greece"),
+    ("GL", "Greenland"),
     ("GD", "Grenada"),
+    ("GP", "Guadeloupe"),
+    ("GU", "Guam"),
     ("GT", "Guatemala"),
+    ("GG", "Guernsey"),
+    ("GN", "Guinea"),
+    ("GW", "Guinea-Bissau"),
     ("GY", "Guyana"),
     ("HT", "Haiti"),
+    ("HM", "Heard Island and McDonald Islands"),
     ("HN", "Honduras"),
-    ("HK", "Hong Kong"),
+    ("HK", "Hong Kong (China)"),
     ("HU", "Hungary"),
     ("IS", "Iceland"),
     ("IN", "India"),
@@ -131,85 +182,136 @@ COUNTRY_CODES: tuple[tuple[str, str], ...] = (
     ("IR", "Iran"),
     ("IQ", "Iraq"),
     ("IE", "Ireland"),
+    ("IM", "Isle of Man"),
     ("IL", "Israel"),
     ("IT", "Italy"),
     ("JM", "Jamaica"),
     ("JP", "Japan"),
+    ("JE", "Jersey"),
     ("JO", "Jordan"),
-    ("KH", "Cambodia"),
     ("KZ", "Kazakhstan"),
+    ("KE", "Kenya"),
     ("KI", "Kiribati"),
-    ("KR", "South Korea"),
+    ("XK", "Kosovo"),
     ("KW", "Kuwait"),
     ("KG", "Kyrgyzstan"),
     ("LA", "Laos"),
     ("LV", "Latvia"),
     ("LB", "Lebanon"),
+    ("LS", "Lesotho"),
+    ("LR", "Liberia"),
+    ("LY", "Libya"),
     ("LI", "Liechtenstein"),
     ("LT", "Lithuania"),
     ("LU", "Luxembourg"),
-    ("MO", "Macao"),
-    ("MK", "North Macedonia"),
+    ("MO", "Macao (China)"),
+    ("MG", "Madagascar"),
+    ("MW", "Malawi"),
     ("MY", "Malaysia"),
     ("MV", "Maldives"),
+    ("ML", "Mali"),
     ("MT", "Malta"),
     ("MH", "Marshall Islands"),
+    ("MQ", "Martinique"),
+    ("MR", "Mauritania"),
     ("MU", "Mauritius"),
+    ("YT", "Mayotte"),
     ("MX", "Mexico"),
+    ("FM", "Micronesia"),
     ("MD", "Moldova"),
     ("MC", "Monaco"),
     ("MN", "Mongolia"),
     ("ME", "Montenegro"),
+    ("MS", "Montserrat"),
     ("MA", "Morocco"),
+    ("MZ", "Mozambique"),
+    ("MM", "Myanmar"),
+    ("NA", "Namibia"),
     ("NR", "Nauru"),
     ("NP", "Nepal"),
     ("NL", "Netherlands"),
+    ("NC", "New Caledonia"),
     ("NZ", "New Zealand"),
     ("NI", "Nicaragua"),
+    ("NE", "Niger"),
     ("NG", "Nigeria"),
+    ("NU", "Niue"),
+    ("NF", "Norfolk Island"),
     ("KP", "North Korea"),
+    ("MK", "North Macedonia"),
+    ("MP", "Northern Mariana Islands"),
     ("NO", "Norway"),
     ("OM", "Oman"),
     ("PK", "Pakistan"),
     ("PW", "Palau"),
+    ("PS", "Palestine"),
     ("PA", "Panama"),
+    ("PG", "Papua New Guinea"),
     ("PY", "Paraguay"),
     ("PE", "Peru"),
     ("PH", "Philippines"),
+    ("PN", "Pitcairn Islands"),
     ("PL", "Poland"),
     ("PT", "Portugal"),
     ("PR", "Puerto Rico"),
     ("QA", "Qatar"),
+    ("RE", "Reunion"),
     ("RO", "Romania"),
     ("RU", "Russia"),
-    ("SW", "Samoa"),
+    ("RW", "Rwanda"),
+    ("BL", "Saint Barthelemy"),
+    ("SH", "Saint Helena"),
+    ("KN", "Saint Kitts and Nevis"),
+    ("LC", "Saint Lucia"),
+    ("SX", "Saint Martin (Dutch part)"),
+    ("MF", "Saint Martin (French part)"),
+    ("PM", "Saint Pierre and Miquelon"),
+    ("VC", "Saint Vincent and the Grenadines"),
+    ("WS", "Samoa"),
     ("SM", "San Marino"),
+    ("ST", "Sao Tome and Principe"),
     ("SA", "Saudi Arabia"),
+    ("SN", "Senegal"),
     ("RS", "Serbia"),
+    ("SC", "Seychelles"),
+    ("SL", "Sierra Leone"),
     ("SG", "Singapore"),
     ("SK", "Slovakia"),
     ("SI", "Slovenia"),
     ("SB", "Solomon Islands"),
+    ("SO", "Somalia"),
     ("ZA", "South Africa"),
+    ("GS", "South Georgia and the South Sandwich Islands"),
+    ("KR", "South Korea"),
+    ("SS", "South Sudan"),
     ("ES", "Spain"),
     ("LK", "Sri Lanka"),
-    ("PS", "Palestine"),
     ("SD", "Sudan"),
     ("SR", "Suriname"),
+    ("SJ", "Svalbard and Jan Mayen"),
     ("SE", "Sweden"),
     ("CH", "Switzerland"),
     ("SY", "Syria"),
-    ("TW", "Taiwan"),
+    ("TW", "Taiwan (China)"),
     ("TJ", "Tajikistan"),
+    ("TZ", "Tanzania"),
     ("TH", "Thailand"),
-    ("FM", "Micronesia"),
+    ("CF", "The Central African Republic"),
+    ("TL", "Timor-Leste"),
+    ("TG", "Togo"),
+    ("TK", "Tokelau"),
     ("TO", "Tonga"),
     ("TT", "Trinidad and Tobago"),
+    ("TA", "Tristan da Cunha"),
     ("TN", "Tunisia"),
     ("TR", "Turkey"),
     ("TM", "Turkmenistan"),
+    ("TC", "Turks and Caicos Islands"),
     ("TV", "Tuvalu"),
+    ("UM", "US Minor Outlying Islands"),
+    ("UG", "Uganda"),
     ("UA", "Ukraine"),
+    ("AE", "United Arab Emirates"),
     ("GB", "United Kingdom"),
     ("US", "United States"),
     ("UY", "Uruguay"),
@@ -218,6 +320,10 @@ COUNTRY_CODES: tuple[tuple[str, str], ...] = (
     ("VA", "Vatican City"),
     ("VE", "Venezuela"),
     ("VN", "Vietnam"),
+    ("VG", "Virgin Islands (British)"),
+    ("VI", "Virgin Islands (U.S.)"),
+    ("WF", "Wallis and Futuna"),
+    ("EH", "Western Sahara"),
     ("YE", "Yemen"),
     ("ZM", "Zambia"),
     ("ZW", "Zimbabwe"),
@@ -227,9 +333,9 @@ COUNTRY_CODE_VALUES = frozenset(code for code, _ in COUNTRY_CODES)
 
 def normalize_country_code(value: str | None) -> str | None:
     """Normalize and validate an optional country-router code."""
-    if not value or not value.strip():
+    country_code = (value or "").strip().upper()
+    if country_code in {"", "AUTO"}:
         return None
-    country_code = value.strip().upper()
     if country_code not in COUNTRY_CODE_VALUES:
         raise ValueError(f"Unsupported country code: {country_code}")
     return country_code
@@ -1817,7 +1923,6 @@ class SmartHomeCloud(MideaCloud):
         # Always resolve from the configured host. ``login`` retains the last
         # region separately and uses it only as the final login-ID candidate.
         self._api_url = self._configured_api_url
-        routed = False
         # Resolve the account's regional server first. The default host can
         # only report a route for accounts it hosts, so an account homed on
         # another cluster must be looked up through the account router, which
@@ -1838,26 +1943,23 @@ class SmartHomeCloud(MideaCloud):
             )
         ) and (api_url := response.get("masUrl")):
             self._api_url = api_url
-            routed = True
-        else:
-            # Fall back to the legacy route endpoint for accounts the router
-            # does not resolve (preserves prior behavior).
-            data = self._make_general_data()
-            data.update({"userType": "0", "userName": f"{self._account}"})
-            if (
-                response := await self._api_request(
-                    endpoint="/v1/multicloud/platform/user/route",
-                    data=data,
-                )
-            ) and (api_url := response.get("masUrl")):
-                self._api_url = api_url
-                routed = True
+            return
 
-        # Some country deployments are not indexed by the account router. If
-        # the caller supplied the account's country, use the official country
-        # router instead of guessing among unrelated production clusters.
-        if self._country_code and not routed:
-            self._api_url = self._configured_api_url
+        # Fall back to the legacy route endpoint for accounts the router does
+        # not resolve (preserves prior behavior).
+        data = self._make_general_data()
+        data.update({"userType": "0", "userName": f"{self._account}"})
+        if (
+            response := await self._api_request(
+                endpoint="/v1/multicloud/platform/user/route",
+                data=data,
+            )
+        ) and (api_url := response.get("masUrl")):
+            self._api_url = api_url
+            return
+
+        # Use the app's account country only if both account lookups miss.
+        if self._country_code:
             response = await self._api_request(
                 endpoint="/v1/unitcenter/router/country",
                 data={

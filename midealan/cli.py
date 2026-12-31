@@ -16,13 +16,13 @@ import platformdirs
 from colorlog import ColoredFormatter
 
 from midealan.cloud import (
-    COUNTRY_CODE_VALUES,
     SUPPORTED_CLOUDS,
     MideaAirCloud,
     MideaCloud,
     get_default_cloud,
     get_midea_cloud,
     get_preset_account_cloud,
+    normalize_country_code,
 )
 from midealan.const import ProtocolVersion
 from midealan.device import (
@@ -1061,9 +1061,9 @@ def main() -> NoReturn:
     )
     common_parser.add_argument(
         "--country-code",
-        type=str.upper,
-        choices=COUNTRY_CODE_VALUES,
-        help="Set the two-letter country code for SmartHome cloud routing",
+        metavar="CODE",
+        help="SmartHome/TSmartLife account region fallback: two-letter app country "
+        "code (e.g. TR) or auto (default, overrides a saved country)",
     )
 
     # Setup discover parser
@@ -1224,6 +1224,14 @@ def main() -> NoReturn:
             for key, value in config_data.items():
                 if not getattr(namespace, key):
                     setattr(namespace, key, value)
+
+    # Resolve explicit "auto" after merging so it overrides a saved country.
+    try:
+        namespace.country_code = normalize_country_code(namespace.country_code)
+    except (AttributeError, ValueError):
+        parser.error(
+            "--country-code expects auto or a supported two-letter app country code",
+        )
 
     # Run with args
     cli.run(namespace)

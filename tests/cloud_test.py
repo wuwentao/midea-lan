@@ -72,9 +72,13 @@ _TOSHIBA_EXPECTED_SN = "0008AC0000000000000000000000BEEF"
 
 def test_country_codes_match_router_choices() -> None:
     """Keep the public country selector complete and internally consistent."""
-    assert len(COUNTRY_CODES) == 148
+    assert len(COUNTRY_CODES) == 255
     assert len(COUNTRY_CODE_VALUES) == len(COUNTRY_CODES)
     assert ("TR", "Turkey") in COUNTRY_CODES
+    assert ("AT", "Austria") in COUNTRY_CODES
+    assert ("WS", "Samoa") in COUNTRY_CODES
+    assert "SW" not in COUNTRY_CODE_VALUES
+    assert normalize_country_code("Auto") is None
     assert normalize_country_code(" tr ") == "TR"
     assert normalize_country_code("") is None
     with pytest.raises(ValueError, match="Unsupported country code"):
@@ -1689,6 +1693,45 @@ class CloudTest(IsolatedAsyncioTestCase):
         ]
         assert request_urls[0].endswith("/v1/unitcenter/router/user/name")
         assert request_urls[1].endswith("/v1/multicloud/platform/user/route")
+
+    async def test_auto_routing_skips_country(self) -> None:
+        """Auto retains both account lookups and the configured host on misses."""
+        cloud = get_midea_cloud("SmartHome", Mock(), "account", "password")
+        assert isinstance(cloud, SmartHomeCloud)
+        configured_url = cloud._api_url
+        with patch.object(
+            cloud,
+            "_api_request",
+            AsyncMock(return_value=None),
+        ) as request:
+            await cloud._re_route()
+
+        assert [call.kwargs["endpoint"] for call in request.await_args_list] == [
+            "/v1/unitcenter/router/user/name",
+            "/v1/multicloud/platform/user/route",
+        ]
+        assert cloud._api_url == configured_url
+
+    async def test_account_route_precedes_country(self) -> None:
+        """A selected country cannot replace a successful account route."""
+        cloud = get_midea_cloud(
+            "SmartHome",
+            Mock(),
+            "account",
+            "password",
+            country_code="TR",
+        )
+        assert isinstance(cloud, SmartHomeCloud)
+        route = {"masUrl": "https://account.example/"}
+        for replies in ([route], [None, route]):
+            with patch.object(
+                cloud,
+                "_api_request",
+                AsyncMock(side_effect=replies),
+            ) as request:
+                await cloud._re_route()
+            assert request.await_count == len(replies)
+            assert cloud._api_url == route["masUrl"]
 
     async def test_msmartcloud_country_routing_falls_back(self) -> None:
         """Use an explicit country when both account routers miss."""

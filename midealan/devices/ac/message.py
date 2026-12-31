@@ -67,6 +67,19 @@ BB_FRESH_AIR_EXHAUST_STATUS_MASK = 0x02
 BB_FRESH_AIR_INTAKE_SPEED_INDEX = 46
 BB_FRESH_AIR_EXHAUST_SPEED_INDEX = 47
 BB_NEW_WIND_MACHINE_MASK = 0x08
+BB_INNER_CYCLE_INDEX = 87
+BB_INNER_CYCLE_MASK = 0x10
+# FreshAirPage.js combines Lua fresh_air_mode (byte 15) with byte 4
+# wind_strength / exhaust_strength. Each entry is (mode, mask, bits).
+BB_VENTILATION_MODES = {
+    "heat_exchange": (1, 0, 0),
+    "gentle_intake": (2, 0x04, 0),
+    "rapid_intake": (2, 0x04, 0x04),
+    "gentle_exhaust": (3, 0x80, 0),
+    "rapid_exhaust": (3, 0x80, 0x80),
+    "recirculation": (5, 0, 0),
+    "auto": (4, 0, 0),
+}
 BB_X20_EXTENSION_START = 37
 BB_X20_FRESH_AIR_MAX_SPEED = 103
 # X20 echo masks from Lua bodyBytes[37..50] and [37..65]. Byte 45 bit 7
@@ -1337,6 +1350,7 @@ class MessageSubProtocolSet(MessageSubProtocol):
         self.fresh_air_mode = BB_STANDARD_FRESH_AIR_ON
         self.fresh_air_fan_speed = BB_STANDARD_FRESH_AIR_DEFAULT_SPEED
         # A missing speed preserves the latest value when the stream writes.
+        self.requested_ventilation_mode: str | None = None
         self.requested_fresh_air: tuple[bool, int | None] | None = None
         self.bb_control_extension = b""
 
@@ -2983,6 +2997,14 @@ class SubProtocolBody(MessageBody):
                         self.bb_aux_flags & BB_NEW_WIND_MACHINE_MASK,
                     )
                     self.bb_fresh_air_mode = mode
+                    self.ventilation_mode = next(
+                        (
+                            name
+                            for name, (code, mask, bits) in BB_VENTILATION_MODES.items()
+                            if code == mode and self.bb_aux_flags & mask == bits
+                        ),
+                        None,
+                    )
                     # Exclude the retained BB trailer and any status-only fields.
                     self.bb_control_extension = bytes(
                         value & mask
@@ -3064,6 +3086,10 @@ class SubProtocolBody(MessageBody):
             if subprotocol_body_len > BB_INDOOR_HUMIDITY_INDEX + 2:
                 self.indoor_humidity = (
                     subprotocol_body[30] if subprotocol_body[30] != 0 else None
+                )
+            if bb_control_masks and subprotocol_body_len > BB_INNER_CYCLE_INDEX + 1:
+                self.has_inner_cycle = bool(
+                    subprotocol_body[BB_INNER_CYCLE_INDEX] & BB_INNER_CYCLE_MASK,
                 )
             if subprotocol_body_len > BB_SN8_FLAG_INDEX:
                 self.sn8_flag = subprotocol_body[80] == XBB_SN8_BYTE_FLAG

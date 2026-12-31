@@ -2911,6 +2911,51 @@ class TestMideaACDevice:
             send.assert_not_called()
 
     @patch.object(MessageACBase, "_message_serial", 0)
+    def test_bb_ventilation_modes(self) -> None:
+        """Round-trip the plugin modes while preserving power, speed and other flags."""
+        device = self._make_device("24296529", 1)
+        assert not self._make_device("test", 1).ventilation_modes
+        attr = DeviceAttributes.ventilation_mode
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(attr, "recirculation")
+            send.assert_not_called()
+        info = bytearray(96)
+        info[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X10])
+        info[93] = 0x10
+        device.process_message(self._response(info))
+        body = bytearray(30)
+        body[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[10] = 0x18
+        body[21:23] = bytes((0, 80))
+        device.process_message(self._response(body))
+        modes = {
+            "heat_exchange": (1, 0x18),
+            "rapid_intake": (2, 0x1C),
+            "rapid_exhaust": (3, 0x9C),
+            "gentle_intake": (2, 0x98),
+            "gentle_exhaust": (3, 0x18),
+            "recirculation": (5, 0x18),
+            "auto": (4, 0x18),
+        }
+        assert set(device.ventilation_modes) == set(modes)
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as send:
+            for name, (code, flags) in modes.items():
+                device.set_attribute(attr, name)
+                command = send.call_args.args[0].body
+                assert command[10] == flags
+                assert command[21:23] == bytes((code, 80))
+                device.process_message(self._response(body))
+                device.set_attribute(DeviceAttributes.fresh_air_fan_speed, 80)
+                assert send.call_args.args[0].body[21] == code
+                assert send.call_args.args[0].body[10] == flags
+                body[10] = flags
+                body[21] = code
+                assert device.process_message(self._response(body))[attr] == name
+
     def test_extended_bb_pending_speed_survives_power_toggle(self) -> None:
         """Queue speed and power before either command reaches the stream loop."""
         device = self._make_device("24296693", 1)
@@ -2962,7 +3007,7 @@ class TestMideaACDevice:
         body[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
         body[21:23] = bytes((1, 80))
         device.process_message(self._response(body))
-        device._pending_standard_fresh_air = (False, 20, 0)
+        device._pending_standard_fresh_air = (False, 20, 0, None)
 
         with patch.object(MideaDevice, "build_send") as base_send:
             device.set_target_temperature(23, None)

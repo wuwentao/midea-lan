@@ -3130,6 +3130,64 @@ class TestMideaACDevice:
         assert device.get_attribute(DeviceAttributes.fresh_air_fan_speed) == speed
         assert device.make_subprotocol_message_set().body[22] == max(1, speed)
 
+    @pytest.mark.parametrize("capabilities_first", [False, True])
+    def test_special_fresh_air_menu(self, *, capabilities_first: bool) -> None:
+        """Select the four-mode menu by X10 type, even after the first X11."""
+        device = self._make_device("24296693", 1)
+        attr = DeviceAttributes.fresh_air_ventilation_mode
+        info = bytearray(67)
+        info[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X10])
+        info[64] = 0x9F
+        body = bytearray(30)
+        body[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[10] = 0x8C
+        body[21:23] = bytes((7, 60))
+        if capabilities_first:
+            device.process_message(self._response(info))
+            device.process_message(self._response(body))
+        else:
+            device.process_message(self._response(body))
+            assert device.get_attribute(attr) is None
+            device.process_message(self._response(info))
+        assert device.get_attribute(attr) == "boost"
+        device.process_message(self._response(info[:66]))
+        assert device.fresh_air_ventilation_modes == [
+            "heat_exchange",
+            "boost",
+            "holiday",
+            "auto",
+        ]
+        with patch.object(MideaDevice, "build_send", autospec=True) as send:
+            device.set_attribute(attr, "rapid_intake")
+            send.assert_not_called()
+            for name, code in (
+                ("holiday", 8),
+                ("boost", 7),
+                ("auto", 4),
+                ("heat_exchange", 1),
+            ):
+                device.set_attribute(attr, name)
+                command = send.call_args.args[1].body
+                assert command[10] == 0x8C
+                assert command[21:23] == bytes((code, 60))
+                body[21] = code
+                assert device.process_message(self._response(body))[attr] == name
+        info[64] = 0x20
+        device.process_message(self._response(info))
+        assert "boost" not in device.fresh_air_ventilation_modes
+        assert "rapid_intake" in device.fresh_air_ventilation_modes
+
+    def test_short_x20_ignores_special_type(self) -> None:
+        """The 51-byte control Lua only accepts modes 0 through 6."""
+        device = self._make_device("24296529", 1)
+        info = bytearray(96)
+        info[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X10])
+        info[64] = 0x10
+        device.process_message(self._response(info))
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.fresh_air_ventilation_mode, "holiday")
+            send.assert_not_called()
+
     def test_reported_recirculation_before_capabilities(self) -> None:
         """Show active recirculation without granting writes from X11 alone."""
         device = self._make_device("24296529", 1)

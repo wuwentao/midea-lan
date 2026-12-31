@@ -1,3 +1,11 @@
+<!--
+Use type(scope): summary for the PR title and every commit subject.
+For breaking changes use type(scope)!: summary. Use the lowercase device package
+for one appliance type, e.g. feat(ac): expose indoor CO₂. For shared work use the
+component, e.g. fix(cloud): handle login timeouts. List affected device types and
+any model or subtype limits in the summary.
+-->
+
 ## Summary
 
 <!-- What changed, and why? Include the affected device type/model when relevant. -->
@@ -53,6 +61,7 @@ comment, reply with the fix and test evidence, and resolve each conversation
 before merge.
 -->
 
+- [ ] The PR title and every commit subject include the device or component scope. I will preserve it when squashing for the changelog and release notes.
 - [ ] I linked the device Lua protocol in [`midea-lua`](https://github.com/wuwentao/midea-lua), or explained why no protocol source applies.
 - [ ] I linked the related [`midea_ac_lan`](https://github.com/wuwentao/midea_ac_lan) issue, or explained why none applies.
 - [ ] I opened and linked the matching [`midea_ac_lan`](https://github.com/wuwentao/midea_ac_lan) PR, or explained why none applies.

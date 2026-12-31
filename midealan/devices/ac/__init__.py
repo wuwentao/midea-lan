@@ -30,6 +30,8 @@ from .message import (
     B5_BREEZE_MODE_SUPPORTED,
     BB_AIRFLOW_DIRECTION_CODES,
     BB_DRY_MODES,
+    BB_FRESH_AIR_LINK_MASK,
+    BB_FRESH_AIR_LINK_MODES,
     BB_FRESH_AIR_VENTILATION_MODES,
     BB_NEW_WIND_MACHINE_MASK,
     BB_STANDARD_FRESH_AIR_DEFAULT_SPEED,
@@ -183,6 +185,8 @@ class DeviceAttributes(StrEnum):
     auxiliary_fan_mode = "auxiliary_fan_mode"
     breezeless = "breezeless"
     breeze_mode = "breeze_mode"
+    fresh_air_link = "fresh_air_link"
+    fresh_air_remove_odor = "fresh_air_remove_odor"
     fresh_air_power = "fresh_air_power"
     fresh_air_fan_speed = "fresh_air_fan_speed"
     fresh_air_mode = "fresh_air_mode"
@@ -239,6 +243,10 @@ class DeviceAttributes(StrEnum):
     compressor_power = "compressor_power"
 
 
+BB_FRESH_AIR_SWITCHES = {
+    DeviceAttributes.fresh_air_link: "has_fresh_air_link",
+    DeviceAttributes.fresh_air_remove_odor: "has_remove_odor",
+}
 BB_FRESH_AIR_SILENT_SPEED = 20
 BB_FRESH_AIR_DEFAULT_SPEED = 60
 # The BB exhaust preset map has no "medium" (60) entry; use the first
@@ -805,7 +813,8 @@ class MideaACDevice(MideaDevice):
         self._bb_sn8_flag: bool = False
         self._bb_timer: bool = False
         self._bb_aux_flags: int = 0
-        self._bb_fresh_air_remove_odor: bool = False
+        self._bb_fresh_air_remove_odor: bool | None = None
+        self._pending_fresh_switches: dict[str, tuple[bool, float]] = {}
         # decoded B5 capability flags (accumulated across B5 frames). Values are
         # mostly booleans, but some are ints (e.g. rate_select level count) or a
         # nested per-mode setpoint-limit map (the "temperature" key).
@@ -1639,6 +1648,9 @@ class MideaACDevice(MideaDevice):
             new_status[DeviceAttributes.light_sensitive.value] = (
                 message.light_sensitive_active
             )
+        if self._model_capabilities.bb_control_masks:
+            with self._pending_mode_state_lock:
+                new_status.update(self._update_fresh_air_switches(message))
         new_status.update(self._refresh_temperature_limits())
         new_status.update(self._process_air_records(message))
         return new_status
@@ -2270,7 +2282,24 @@ class MideaACDevice(MideaDevice):
         message.bb_aux_flags = self._bb_aux_flags
         if self._model_capabilities.has_bb_wired_follow_me:
             message.bb_aux_flags &= ~BB_WIRED_FOLLOW_ME_MASK
-        message.fresh_air_remove_odor = self._bb_fresh_air_remove_odor
+        message.fresh_air_remove_odor = bool(self._bb_fresh_air_remove_odor)
+        for attr, (enabled, deadline) in self._pending_fresh_switches.copy().items():
+            if time.monotonic() < deadline:
+                self._apply_fresh_air_switch(message, attr, enabled)
+
+    @staticmethod
+    def _apply_fresh_air_switch(
+        message: MessageSubProtocolSet,
+        attr: str,
+        enabled: bool,
+    ) -> None:
+        """Change only the requested X20 bit, preserving all other peripheral flags."""
+        if attr == DeviceAttributes.fresh_air_link:
+            message.bb_aux_flags &= ~BB_FRESH_AIR_LINK_MASK
+            if enabled:
+                message.bb_aux_flags |= BB_FRESH_AIR_LINK_MASK
+        else:
+            message.fresh_air_remove_odor = enabled
 
     def build_send(
         self,
@@ -2330,10 +2359,21 @@ class MideaACDevice(MideaDevice):
         mode = cmd.requested_fresh_air_ventilation_mode or (
             current[2] if current else None
         )
+        change = cmd.bb_switch_change
+        if change is not None:
+            attr, enabled = change
+            if not power or self._attributes.get(attr) is None:
+                return
+            self._apply_fresh_air_switch(cmd, attr, enabled)
         self._apply_standard_fresh_air(cmd, power, speed, mode)
 
         def confirm_write() -> None:
             with self._pending_mode_state_lock:
+                if change is not None:
+                    self._pending_fresh_switches[change[0]] = (
+                        change[1],
+                        time.monotonic() + BB_STANDARD_FRESH_AIR_WRITE_GRACE_PERIOD,
+                    )
                 self._pending_standard_fresh_air = (
                     power,
                     speed,
@@ -2347,7 +2387,7 @@ class MideaACDevice(MideaDevice):
             cmd,
             query,
             confirm_write
-            if requested or cmd.requested_fresh_air_ventilation_mode
+            if requested or cmd.requested_fresh_air_ventilation_mode or change
             else on_sent,
         )
 
@@ -2494,6 +2534,43 @@ class MideaACDevice(MideaDevice):
             bool(self._attributes[swing_attr]),
             self._bb_airflow_raw_angles.get(angle_attr, 0),
         )
+
+    def _update_fresh_air_switches(self, message: MessageACResponse) -> dict[str, Any]:
+        """Combine X10 capabilities with X11/X20 state in either reply order."""
+        status: dict[str, Any] = {}
+        for attr, flag in BB_FRESH_AIR_SWITCHES.items():
+            supported = getattr(message, flag, None)
+            if supported is False:
+                if attr in self._attributes:
+                    del self._attributes[attr]
+                    status[attr.value] = None
+                self._pending_fresh_switches.pop(attr, None)
+                continue
+            if supported:
+                self._attributes.setdefault(attr, None)
+            if attr not in self._attributes or not self._standard_fresh_air_state_known:
+                continue
+            raw: bool | None
+            active: bool | None
+            if attr == DeviceAttributes.fresh_air_link:
+                raw = bool(self._bb_aux_flags & BB_FRESH_AIR_LINK_MASK)
+                # Meiju shows linkage only in Auto and the linked mode (6).
+                active = raw and self._bb_fresh_air_mode in BB_FRESH_AIR_LINK_MODES
+            else:
+                raw = self._bb_fresh_air_remove_odor
+                active = raw
+            pending = self._pending_fresh_switches.get(attr)
+            if pending is not None:
+                if pending[0] != raw and time.monotonic() < pending[1]:
+                    continue
+                self._pending_fresh_switches.pop(attr)
+            if active is not None:
+                active = active and bool(
+                    self._attributes[DeviceAttributes.fresh_air_power],
+                )
+            self._attributes[attr] = active
+            status[attr.value] = active
+        return status
 
     def _update_bb_airflow(self, message: MessageACResponse) -> None:
         """Keep raw grades for full writes and retire confirmed or expired axes."""
@@ -3167,6 +3244,13 @@ class MideaACDevice(MideaDevice):
             if attr == DeviceAttributes.prompt_tone:
                 self._attributes[DeviceAttributes.prompt_tone] = value
                 self.update_all({DeviceAttributes.prompt_tone.value: value})
+            elif attr in BB_FRESH_AIR_SWITCHES:
+                if self._attributes.get(attr) is not None and isinstance(value, bool):
+                    message = self.make_subprotocol_message_set()
+                    message.bb_switch_change = (attr, value)
+                    if attr == DeviceAttributes.fresh_air_link:
+                        # Meiju selects Auto on both edges of the link switch.
+                        message.requested_fresh_air_ventilation_mode = "auto"
             elif attr == DeviceAttributes.screen_display:
                 # The AC firmware only exposes a toggle command for the
                 # display, so make the switch idempotent: toggle only when the

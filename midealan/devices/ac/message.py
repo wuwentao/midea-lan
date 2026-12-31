@@ -104,6 +104,12 @@ BB_WIRED_FOLLOW_ME_INDEX = 4
 BB_WIRED_FOLLOW_ME_MASK = 0x40
 BB_WIRED_FOLLOW_ME_MIN_PAYLOAD = 16
 BB_AUX_FLAGS_INDEX = 4
+# Extended BB X10 advertises the two optional controls independently.
+BB_HAS_REMOVE_ODOR_MASK = 0x20
+BB_HAS_FRESH_AIR_LINK_INDEX = 90
+BB_HAS_FRESH_AIR_LINK_MASK = 0x10
+BB_FRESH_AIR_LINK_MASK = 0x10
+BB_FRESH_AIR_LINK_MODES = (4, 6)
 BB_FRESH_AIR_REMOVE_ODOR_INDEX = 36
 BB_FRESH_AIR_REMOVE_ODOR_MASK = 0x80
 BB_SET_TAIL_FLAG = 0x08
@@ -3166,7 +3172,18 @@ class SubProtocolBody(MessageBody):
                 self.indoor_humidity = (
                     subprotocol_body[30] if subprotocol_body[30] != 0 else None
                 )
-            if bb_control_masks and subprotocol_body_len > BB_INNER_CYCLE_INDEX + 1:
+            if (
+                bb_control_masks
+                and subprotocol_body_len > BB_HAS_FRESH_AIR_LINK_INDEX + 2
+            ):
+                self.has_fresh_air_link = bool(
+                    subprotocol_body[BB_HAS_FRESH_AIR_LINK_INDEX]
+                    & BB_HAS_FRESH_AIR_LINK_MASK,
+                )
+            if bb_control_masks and subprotocol_body_len > BB_INNER_CYCLE_INDEX + 2:
+                self.has_remove_odor = bool(
+                    subprotocol_body[BB_INNER_CYCLE_INDEX] & BB_HAS_REMOVE_ODOR_MASK,
+                )
                 self.has_inner_cycle = bool(
                     subprotocol_body[BB_INNER_CYCLE_INDEX] & BB_INNER_CYCLE_MASK,
                 )

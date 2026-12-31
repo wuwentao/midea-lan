@@ -3048,6 +3048,113 @@ class TestMideaACDevice:
         )
         assert unknown._subprotocol_body[15:17] == bytes((0, 1))
 
+    @pytest.mark.parametrize("model", ["24296529", "24296693"])
+    @pytest.mark.parametrize("info_first", [False, True])
+    def test_fresh_air_switches(self, model: str, *, info_first: bool) -> None:
+        """X10 capability order, independent control bits and delayed state reports."""
+        device = self._make_device(model, 1)
+        link = DeviceAttributes.fresh_air_link
+        odor = DeviceAttributes.fresh_air_remove_odor
+        info = bytearray(99)
+        info[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X10])
+        info[93] = 0x20
+        info[96] = 0x10
+        status = bytearray(58)
+        status[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        status[10] = 0x8C
+        status[21:23] = bytes((2, 73))
+        if info_first:
+            device.process_message(self._response(info))
+            assert device.attributes[link] is None
+            device.process_message(self._response(status))
+        else:
+            device.process_message(self._response(status))
+            assert link not in device.attributes
+            device.process_message(self._response(info))
+        assert device.attributes[link] is False
+        assert device.attributes[odor] is False
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as send:
+            device.set_attribute(link, True)
+            command = send.call_args.args[0].body
+            assert command[10] == 0x9C
+            assert command[21:23] == bytes((4, 73))
+            assert command[42] == 0x08
+            device.process_message(self._response(status))
+            device.set_attribute(odor, True)
+            command = send.call_args.args[0].body
+            assert command[10] == 0x9C
+            assert command[21:23] == bytes((4, 73))
+            assert command[42] == 0x88
+            device.process_message(self._response(status))
+            device.set_attribute(DeviceAttributes.fresh_air_fan_speed, 60)
+            assert send.call_args.args[0].body[42] == 0x88
+            status[10] = 0x9C
+            status[21:23] = bytes((4, 60))
+            status[42] = 0x80
+            update = device.process_message(self._response(status))
+            assert update[link] is True
+            assert update[odor] is True
+            assert not device._pending_fresh_switches
+            device.set_attribute(odor, False)
+            assert send.call_args.args[0].body[42] == 0x08
+            device.set_attribute(link, False)
+            command = send.call_args.args[0].body
+            assert command[10] == 0x8C
+            assert command[21:23] == bytes((4, 60))
+            assert command[42] == 0x08
+        with patch("midealan.devices.ac.time.monotonic", return_value=float("inf")):
+            assert device.make_subprotocol_message_set().body[10] == 0x9C
+            device.process_message(self._response(status))
+            assert not device._pending_fresh_switches
+        info[93] = info[96] = 0
+        device.process_message(self._response(info))
+        assert link not in device.attributes
+        assert odor not in device.attributes
+
+    def test_fresh_air_switch_guards(self) -> None:
+        """Short frames, unavailable power and unrelated models cannot enable writes."""
+        device = self._make_device("24296693", 1)
+        info = bytearray(99)
+        info[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X10])
+        info[93] = 0x20
+        info[96] = 0x10
+        link = DeviceAttributes.fresh_air_link
+        odor = DeviceAttributes.fresh_air_remove_odor
+        other = self._make_device("22396713", 1)
+        other.process_message(self._response(info))
+        assert link not in other.attributes
+        assert odor not in other.attributes
+        device.process_message(self._response(info[:98]))
+        assert link not in device.attributes
+        assert device.attributes[odor] is None
+        status = bytearray(30)
+        status[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        status[21:23] = bytes((6, 40))
+        status[10] = 0x10
+        device.process_message(self._response(status))
+        assert device.attributes[odor] is None
+        info[93] = 0
+        device.process_message(self._response(info))
+        assert odor not in device.attributes
+        with patch.object(MideaDevice, "build_send") as send:
+            device.set_attribute(odor, True)
+            device.set_attribute(link, "on")
+            device.set_attribute(link, True)
+            send.assert_not_called()
+        status[10] = 0x18
+        device.process_message(self._response(status))
+        assert device.attributes[link] is True
+        status[21] = 1
+        device.process_message(self._response(status))
+        assert device.attributes[link] is False
+        with patch.object(MideaDevice, "build_send"):
+            device.set_attribute(link, False)
+            assert not device._pending_fresh_switches
+
     def test_standard_bb_fresh_air_requires_initial_status(self) -> None:
         """Reject unrelated full writes until fresh-air state is known."""
         device = self._make_device("22396713", 1)

@@ -117,6 +117,10 @@ class TestMideaACDevice:
         assert not self.device.attributes[DeviceAttributes.follow_me]
         assert not self.device.attributes[DeviceAttributes.power_saving]
         assert not self.device.attributes[DeviceAttributes.out_silent]
+        # Optional B1-only switches must remain unknown until their fields
+        # are actually reported; False would incorrectly imply support.
+        assert self.device.attributes[DeviceAttributes.screen_display_alternate] is None
+        assert self.device.attributes[DeviceAttributes.degerming] is None
         assert self.device.temperature_step == 1
         assert self.device.fresh_air_fan_speeds is not None
         assert DeviceAttributes.compressor_frequency in self.device.attributes
@@ -4038,6 +4042,28 @@ class TestMideaACDevice:
             assert DeviceAttributes.indoor_temperature.value not in second
             assert self.device.attributes[DeviceAttributes.target_temperature] == 27.0
             assert self.device.attributes[DeviceAttributes.indoor_temperature] == 28.8
+
+    def test_optional_b1_switch_states_become_known_only_when_reported(self) -> None:
+        """Distinguish absent B1 fields from an explicitly reported off state."""
+        device = self._make_device("test_model", 1)
+        assert device.get_attribute(DeviceAttributes.screen_display_alternate) is None
+        assert device.get_attribute(DeviceAttributes.degerming) is None
+
+        b1_message = SimpleNamespace(
+            body_type=ListTypes.B1,
+            screen_display_alternate=False,
+            degerming_active=False,
+        )
+        with patch(
+            "midealan.devices.ac.MessageACResponse",
+            return_value=b1_message,
+        ):
+            status = device.process_message(b"")
+
+        assert status[DeviceAttributes.screen_display_alternate.value] is False
+        assert status[DeviceAttributes.degerming.value] is False
+        assert device.get_attribute(DeviceAttributes.screen_display_alternate) is False
+        assert device.get_attribute(DeviceAttributes.degerming) is False
 
     @pytest.mark.parametrize("model", ["00000Q1B", "00000Q1F"])
     def test_process_message_ignores_stale_a0_screen_display(

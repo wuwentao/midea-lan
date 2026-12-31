@@ -599,6 +599,8 @@ class CapabilityTag(IntEnum):
     one_control = 0x00C2
     # AC outdoor silent mode (PortaSplit)
     out_silent = 0x00CD
+    # 20601026 Lua: b5_fan_mode_speed_support at cursor + 3.
+    fan_mode_speed_support = 0x00CE
     e0_query = 0x00E0
     ieco = 0x00E3
     pre_cool_hot = 0x0201

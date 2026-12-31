@@ -161,7 +161,6 @@ class DeviceAttributes(StrEnum):
     wind_avoid = "wind_avoid"
     indoor_humidity = "indoor_humidity"
     humidify = "humidify"
-    humidify_control_supported = "humidify_control_supported"
     target_humidity = "target_humidity"
     purify = "purify"
     auxiliary_fan_mode = "auxiliary_fan_mode"
@@ -657,7 +656,6 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.wind_avoid: None,
                 DeviceAttributes.indoor_humidity: None,
                 DeviceAttributes.humidify: False,
-                DeviceAttributes.humidify_control_supported: None,
                 DeviceAttributes.target_humidity: None,
                 DeviceAttributes.breezeless: False,
                 DeviceAttributes.total_energy_consumption: None,
@@ -1523,11 +1521,6 @@ class MideaACDevice(MideaDevice):
         elif not records:
             return new_status
         self._air_records.update(records)
-        # BB X11 reports humidify state too. Only a validated 0x0235 record
-        # gives _make_air_record_set the fields needed for a control write.
-        if CapabilityTag.humidify in records:
-            self._attributes[DeviceAttributes.humidify_control_supported] = True
-            new_status[DeviceAttributes.humidify_control_supported.value] = True
         # Only an active record in this reply can change the shared gear.
         for record in records.values():
             if record[0] == AIR_RECORD_POWER_ON:
@@ -2842,7 +2835,6 @@ class MideaACDevice(MideaDevice):
             # the humidify record through the air dispatch below, so it is not
             # excluded here; _make_air_record_set is a no-op (returns None) when
             # no humidify record was ever reported, keeping plain ACs unchanged.
-            DeviceAttributes.humidify_control_supported,
             DeviceAttributes.target_humidity,
             DeviceAttributes.full_dust,
             DeviceAttributes.total_energy_consumption,

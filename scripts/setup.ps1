@@ -2,10 +2,6 @@
 #
 # Prerequisite: install uv first (https://docs.astral.sh/uv/getting-started/installation/):
 #   powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
-#
-# China Mainland users can point uv at a mirror before running this script, e.g.:
-#   $env:UV_DEFAULT_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
-#   $env:UV_PYTHON_INSTALL_MIRROR = "https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone/"
 
 $ErrorActionPreference = "Stop"
 

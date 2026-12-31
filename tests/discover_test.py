@@ -940,12 +940,18 @@ class TestGetDeviceInfo:
         with (
             patch("midealan.discover.time.monotonic", return_value=10),
             patch(
-                "midealan.discover.get_device_info",
+                "midealan.discover._request_device_info",
                 return_value=bytearray(reply),
             ) as info,
         ):
             assert probe_legacy_login(DEVICE_IP, DEVICE_PORT) is expected
-        info.assert_called_once_with(DEVICE_IP, DEVICE_PORT, deadline=12)
+        info.assert_called_once_with(
+            DEVICE_IP,
+            DEVICE_PORT,
+            bytes(DEVICE_INFO_MSG),
+            deadline=12,
+            failure_level=logging.DEBUG,
+        )
 
     def test_get_device_info_sk101(self) -> None:
         """If the module rejects DEVICE_INFO_MSG, the serial number login follows."""
@@ -1067,14 +1073,27 @@ class TestGetDeviceInfo:
         sock.sendall.assert_called_once_with(bytes(DEVICE_INFO_MSG))
 
     @pytest.mark.parametrize("exception", [TimeoutError, OSError])
-    def test_get_device_info_errors(self, exception: type[Exception]) -> None:
+    def test_get_device_info_errors(
+        self,
+        exception: type[Exception],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
         """Test timeout and socket errors return an empty response."""
         sock = MagicMock()
         sock.connect.side_effect = exception
         mock_socket = MagicMock()
         mock_socket.__enter__.return_value = sock
-        with patch("midealan.discover.socket.socket", return_value=mock_socket):
+        with (
+            patch("midealan.discover.socket.socket", return_value=mock_socket),
+            caplog.at_level(logging.DEBUG, logger="midealan.discover"),
+        ):
             assert get_device_info(DEVICE_IP, DEVICE_PORT, "SN") == bytearray(0)
+            assert caplog.records[0].levelno == logging.WARNING
+            failure = caplog.messages[0]
+            caplog.clear()
+            assert not probe_legacy_login(DEVICE_IP, DEVICE_PORT)
+            assert failure in caplog.messages
+            assert all(record.levelno == logging.DEBUG for record in caplog.records)
 
 
 def _mock_ip(

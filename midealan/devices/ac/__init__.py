@@ -953,6 +953,37 @@ class MideaACDevice(MideaDevice):
         return list(MideaACDevice._fresh_air_fan_speeds.values())
 
     @property
+    def supports_fresh_air(self) -> bool:
+        """Whether this AC has a confirmed fresh-air control path.
+
+        Fresh air is implemented by three distinct protocol paths: model-gated
+        BB controls, standard BB controls, and B1 properties (fresh_air_1 or
+        fresh_air_2). The B1 version is learned from device status, while a B5
+        capability advertisement can confirm support before that status arrives.
+        """
+        return (
+            self._model_capabilities.has_bb_fresh_air
+            or self._model_capabilities.has_standard_bb_fresh_air
+            or self._fresh_air_property is not None
+        )
+
+    @property
+    def _fresh_air_property(self) -> DeviceAttributes | None:
+        """Use the same effective B1 property for discovery and writes."""
+        selected = self._fresh_air_version
+        if selected and self._customize_capabilities.get(selected, True):
+            return selected
+        capabilities = self.capabilities
+        return next(
+            (
+                tag
+                for tag in (DeviceAttributes.fresh_air_1, DeviceAttributes.fresh_air_2)
+                if capabilities.get(tag)
+            ),
+            None,
+        )
+
+    @property
     def auxiliary_fan_modes(self) -> list[str]:
         """Shared blower speeds, offered when any air capability is truthy.
 
@@ -1589,10 +1620,20 @@ class MideaACDevice(MideaDevice):
         if not self._attributes[DeviceAttributes.power]:
             self._attributes[DeviceAttributes.screen_display] = False
             new_status[DeviceAttributes.screen_display.value] = False
-        if self._attributes[DeviceAttributes.fresh_air_1] is not None:
-            self._fresh_air_version = DeviceAttributes.fresh_air_1
-        elif self._attributes[DeviceAttributes.fresh_air_2] is not None:
-            self._fresh_air_version = DeviceAttributes.fresh_air_2
+        # Select the property from this status frame, not retained attributes.
+        # B1 replies can be partial; an older value must not mask a different
+        # property reported by a later frame. If both tags are present, keep the
+        # version already identified by B5 (or a previous unambiguous B1 frame).
+        reported = [
+            tag
+            for tag in (DeviceAttributes.fresh_air_1, DeviceAttributes.fresh_air_2)
+            if getattr(message, tag, None) is not None
+            and self._customize_capabilities.get(tag, True)
+        ]
+        if reported:
+            # Cache live evidence even when it matches the current B5 page.
+            selected = self._fresh_air_property
+            self._fresh_air_version = selected if selected in reported else reported[0]
         # Derive the tri-state aux_heat_mode from the two independent electric
         # aux-heat flags the status body carries (aux_heating / PTCValue and
         # independent_ptc). independent_ptc ("single" electric heat) takes
@@ -2127,14 +2168,16 @@ class MideaACDevice(MideaDevice):
             )
         # fresh_air_power
         elif attr == DeviceAttributes.fresh_air_power:
-            if self._fresh_air_version is not None:
+            if (tag := self._fresh_air_property) is not None:
                 setattr(
                     message,
-                    str(self._fresh_air_version),
+                    tag,
                     [value, self._attributes[DeviceAttributes.fresh_air_fan_speed]],
                 )
         # fresh_air_mode
         elif attr == DeviceAttributes.fresh_air_mode:
+            if (tag := self._fresh_air_property) is None:
+                return message
             if value in MideaACDevice._fresh_air_fan_speeds.values():
                 speed = list(MideaACDevice._fresh_air_fan_speeds.keys())[
                     list(MideaACDevice._fresh_air_fan_speeds.values()).index(
@@ -2149,16 +2192,16 @@ class MideaACDevice(MideaDevice):
                         self._attributes[DeviceAttributes.fresh_air_fan_speed],
                     ]
                 )
-                setattr(message, str(self._fresh_air_version), fresh_air)
+                setattr(message, tag, fresh_air)
             elif not value:
                 setattr(
                     message,
-                    str(self._fresh_air_version),
+                    tag,
                     [False, self._attributes[DeviceAttributes.fresh_air_fan_speed]],
                 )
         # fresh_air_fan_speed
         elif attr == DeviceAttributes.fresh_air_fan_speed:
-            if self._fresh_air_version is not None:
+            if (tag := self._fresh_air_property) is not None:
                 fresh_air = (
                     [True, int(value)]
                     if int(value) > 0
@@ -2167,7 +2210,7 @@ class MideaACDevice(MideaDevice):
                         self._attributes[DeviceAttributes.fresh_air_fan_speed],
                     ]
                 )
-                setattr(message, str(self._fresh_air_version), fresh_air)
+                setattr(message, tag, fresh_air)
         # rate_select
         elif attr == DeviceAttributes.rate_select:
             rate_map = self._rate_select_map()

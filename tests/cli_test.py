@@ -21,11 +21,12 @@ from midealan.cli import (
     get_config_file_path,
     main,
 )
-from midealan.cloud import SmartHomeCloud
+from midealan.cloud import MideaAirCloud, SmartHomeCloud, get_midea_cloud
 from midealan.const import ProtocolVersion
 from midealan.device import AuthException, NoSupportedProtocol
 from midealan.discover import _extract_mac
 from midealan.exceptions import SocketException
+from midealan.message import encode_toshiba_frame
 
 
 class TestMideaCLI(IsolatedAsyncioTestCase):
@@ -551,10 +552,65 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
         # Probed exactly once (single empty-credential entry), told cloud_only.
         device_selector_mock.assert_called_once()
         assert device_selector_mock.call_args.kwargs["cloud_only"] is True
+        assert device_selector_mock.call_args.kwargs["manufacturer_code"] == "0000"
         # No LAN socket is opened; the cloud probe stands in for connect().
         mock_device_instance.connect.assert_not_called()
         mock_device_instance.refresh_status.assert_awaited_once_with(True)
         assert result == [mock_device_instance]
+
+    async def test_discover_toshiba_iolife_cloud_only(self) -> None:
+        """Route manufacturer 8 to the Toshiba washer query without LAN auth."""
+        self.namespace.cloud_control = True
+        self.namespace.cloud_name = "Toshiba Iolife"
+        washer = {
+            "device_id": 2,
+            "protocol": ProtocolVersion.V3,
+            "type": 0xDB,
+            "ip_address": "192.0.2.3",
+            "port": 6444,
+            "model": "0000000C",
+            "device_subtype": 9216,
+            "manufacturer_code": 8,
+            "sn": "",
+            "mac": None,
+        }
+        cloud = get_midea_cloud(self.namespace.cloud_name, MagicMock(), "test", "test")
+        query = bytes.fromhex("55aacc330f0001db000000000000030000e687")
+        body = bytearray(47)
+        body[22] = 2
+
+        async def relay(_device_id: int, frame: bytes) -> bytes | None:
+            if frame != query:
+                return None
+            return bytes(encode_toshiba_frame(0xDB, 3, body))
+
+        with (
+            patch("midealan.cli.discover", return_value={2: washer}),
+            patch.object(self.cli, "_get_cloud", return_value=cloud),
+            patch.object(cloud, "login", return_value=True),
+            patch.object(cloud, "get_cloud_keys") as keys,
+            patch.object(cloud, "send_transparent", side_effect=relay) as send,
+            patch("midealan.device.MideaDevice.connect") as connect,
+        ):
+            devices = await self.cli.discover()
+        keys.assert_not_called()
+        connect.assert_not_called()
+        send.assert_any_await(2, query)
+        assert len(devices) == 1
+        assert devices[0].manufacturer_code == "0008"
+        assert devices[0].cloud_only
+        assert devices[0].attributes["status"] == "running"
+
+    async def test_direct_cloud_control_login(self) -> None:
+        """Choose the direct relay endpoint before authenticating."""
+        self.namespace.cloud_control = True
+        cloud = MagicMock(spec=MideaAirCloud)
+        cloud.login = AsyncMock(return_value=True)
+        with patch.object(self.cli, "_get_cloud", return_value=cloud):
+            assert await self.cli._ensure_cloud_for_control()
+        cloud.enable_cloud_control.assert_called_once_with()
+        self.namespace.password = ""
+        assert not await self.cli._ensure_cloud_for_control()
 
     async def test_discover_cloud_control_without_login_aborts(self) -> None:
         """--cloud-control aborts (no LAN fallback) when the cloud login fails.

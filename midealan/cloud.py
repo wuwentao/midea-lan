@@ -22,6 +22,7 @@ from aiohttp import ClientConnectionError, ClientError, ClientSession, ClientTim
 
 from midealan.exceptions import CloudAuthError, CloudError, ElementMissing
 
+from .packet_builder import build_relay_packet, parse_relay_packet
 from .security import (
     CloudSecurity,
     MeijuCloudSecurity,
@@ -126,6 +127,9 @@ SENSITIVE_AUTH_ENDPOINTS = frozenset(
     {
         "/v1/user/login/id/get",
         "/v1/user/login",
+        "/v1/user/login/new",
+        "/v1/appliance/transparent/send",
+        "/v1/appliance/transparent/send/new",
         "/mj/user/login",
         "/v1/iot/secure/getToken",
         "/v2/iot/secure/getToken",
@@ -1806,6 +1810,59 @@ class MideaAirCloud(MideaCloud):
             api_url=cloud_data["api_url"],
         )
         self._session_id: str | None = None
+        self._random_data: str | None = None
+        self._modern_relay = False
+        self._iolife_relay = False
+
+    def enable_cloud_control(self) -> None:
+        """Select paired login and relay endpoints before a cloud-only login."""
+        self._iolife_relay = isinstance(self, ToshibaIOLife)
+        self._modern_relay = not self._iolife_relay
+
+    async def send_transparent(
+        self,
+        appliance_code: int | str,
+        data: bytes,
+    ) -> bytes | None:
+        """Send a full unsigned datagram through the direct cloud API."""
+        if not self._access_token:
+            msg = "No relay session"
+            raise CloudAuthError(msg)
+        try:
+            key, iv = cast("MideaAirSecurity", self._security).relay_keys(
+                self._access_token,
+                self._random_data,
+                modern=self._modern_relay,
+            )
+        except (ValueError, TypeError) as exc:
+            msg = "Invalid relay session"
+            raise CloudAuthError(msg) from exc
+        device_id = int(appliance_code)
+        packet = build_relay_packet(device_id, data)
+        body = self._make_general_data()
+        body.update(
+            {
+                "applianceId": str(device_id),
+                "funId": "0008",
+                "order": self._security.aes_encrypt(
+                    bytes_to_dec_string(packet),
+                    key,
+                    iv,
+                ).hex(),
+            },
+        )
+        result = await self._api_request(
+            endpoint=TRANSPARENT_SEND_ALIAS + ("/new" if self._modern_relay else ""),
+            data=body,
+        )
+        if not isinstance(result, dict) or not (reply := result.get("reply")):
+            return None
+        try:
+            plain = self._security.aes_decrypt(reply, key, iv)
+            return parse_relay_packet(device_id, dec_string_to_bytes(plain))
+        except (ValueError, TypeError) as exc:
+            msg = "Invalid direct cloud reply"
+            raise CloudError(msg) from exc
 
     def _make_general_data(self) -> dict[str, Any]:
         data = {
@@ -1817,6 +1874,11 @@ class MideaAirCloud(MideaCloud):
             "clientType": "1",
             "appId": self._app_id,
         }
+        # Direct relay clients send the service source separately from appId.
+        if self._iolife_relay:
+            data.update({"src": "203", "language": "ja_JP"})
+        elif self._modern_relay:
+            data["src"] = "17"
         if self._session_id is not None:
             data.update({"sessionId": self._session_id})
         return data
@@ -1827,6 +1889,7 @@ class MideaAirCloud(MideaCloud):
         data: dict[str, Any],
         header: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
+        self._last_api_code = None
         header = header or {}
         url = self._api_url + endpoint
 
@@ -1840,7 +1903,9 @@ class MideaAirCloud(MideaCloud):
         # confused with a cloud that genuinely returns errorCode -1, so use None
         # for the absent-reply case rather than a cloud-controlled sentinel code.
         response: dict | None = None
-        for _ in range(3):
+        # A timed-out command may already have reached the appliance.
+        attempts = 1 if endpoint.startswith(TRANSPARENT_SEND_ALIAS) else 3
+        for _ in range(attempts):
             try:
                 async with self._api_lock:
                     r = await self._session.request(
@@ -1879,6 +1944,7 @@ class MideaAirCloud(MideaCloud):
             error_code = int(raw_code)
         except ValueError:
             return None
+        self._last_api_code = error_code
         if error_code == 0:
             if "result" in response:
                 return cast("dict[str, Any]", response["result"])
@@ -1915,13 +1981,31 @@ class MideaAirCloud(MideaCloud):
                     ),
                 },
             )
+            if self._iolife_relay:
+                data.update(
+                    {
+                        "pushType": "4",
+                        "pushToken": "false",
+                        "iampwd": self._security.encrypt_iam_password(
+                            self._login_id,
+                            self._password,
+                        ),
+                    },
+                )
+            if self._modern_relay:
+                data.update(
+                    {"encryptVersion": "1", "pushToken": "false", "pushType": "5"},
+                )
             if response := await self._api_request(
-                endpoint="/v1/user/login",
+                endpoint="/v1/user/login/new"
+                if self._modern_relay
+                else "/v1/user/login",
                 data=data,
             ):
                 self._access_token = response["accessToken"]
                 self._uid = response["userId"]
                 self._session_id = response["sessionId"]
+                self._random_data = response.get("randomData")
                 return True
         _LOGGER.warning("Midea Air Cloud login failed for device %s", self._device_id)
         return False

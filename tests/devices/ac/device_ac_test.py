@@ -497,6 +497,21 @@ class TestMideaACDevice:
         assert body.count(bytes.fromhex("33020a")) == 1
         assert bytes.fromhex(f"33020a{prefix}{tail}") in body
 
+    def test_colmo_fresh_air_waits_for_full_record(self) -> None:
+        """Seeded support and short status cannot supply the mode and CO2 bytes."""
+        device = self._make_device("22019023", 44204)
+        with patch.object(device, "build_send") as send:
+            for short_report in (False, True):
+                if short_report:
+                    device.process_message(
+                        self._response(bytearray.fromhex("b50133020202280100"), 5),
+                    )
+                assert device.supports_fresh_air
+                device.set_attribute("fresh_air_power", True)
+                device.set_attribute("fresh_air_mode", "high")
+                device.set_attribute("fresh_air_fan_speed", 60)
+                send.assert_not_called()
+
     def test_fresh_air_tail_tracks_latest_full_record(self) -> None:
         """Silent speed still reports settings, while short reports omit them."""
         device = self._make_device("22019023", 44204)
@@ -642,8 +657,11 @@ class TestMideaACDevice:
         assert "humidify" in device.attributes
         assert "purify" in device.attributes
         assert "auxiliary_fan_mode" in device.attributes
-        # An ungated model with no advertisement offers no shared-blower options.
+        # An ungated model with no advertisement offers no shared-blower options
+        # and must not expose the optional Fresh Air control.
         assert device.auxiliary_fan_modes == []
+        initially_supported = device.supports_fresh_air
+        assert not initially_supported
         device.process_message(
             self._b5_capability_response(
                 CapabilityTag.purify,
@@ -653,7 +671,99 @@ class TestMideaACDevice:
         )
         assert device.capabilities.get("purify")
         assert device.capabilities.get("humidify")
+        assert device.supports_fresh_air
         assert device.auxiliary_fan_modes == ["low", "medium", "high", "full"]
+
+    @pytest.mark.parametrize(
+        ("tag", "expected_property"),
+        [
+            (CapabilityTag.fresh_air_1, DeviceAttributes.fresh_air_1),
+            (CapabilityTag.fresh_air_2, DeviceAttributes.fresh_air_2),
+        ],
+    )
+    def test_b5_fresh_air_capability_selects_writable_b1_property(
+        self,
+        tag: int,
+        expected_property: DeviceAttributes,
+    ) -> None:
+        """A B5 flag must select the B1 field used by subsequent Fresh Air writes."""
+        device = self._make_device("test_model", 1)
+        device.process_message(self._b5_capability_response(tag))
+
+        assert device.supports_fresh_air
+        assert device._fresh_air_property == expected_property
+
+        # Before the B5-to-B1 mapping, this call built no message because
+        # _fresh_air_version was still None despite supports_fresh_air=True.
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.fresh_air_power, True)
+
+        send.assert_called_once()
+        message = send.call_args.args[0]
+        assert getattr(message, str(expected_property)) == [True, 0]
+
+    def test_effective_fresh_air_property(self) -> None:
+        """Customization applies to both support and the emitted property."""
+        device = self._make_device("test", 1)
+        device.process_message(self._b5_capability_response(CapabilityTag.fresh_air_1))
+        device.set_customize('{"capabilities":{"fresh_air_1":false}}')
+        device.process_message(
+            self._response(bytearray.fromhex("b1013302000202280100")),
+        )
+        disabled = device.supports_fresh_air
+        assert not disabled
+        ignored = device.make_newprotocol_message_set(
+            DeviceAttributes.fresh_air_mode,
+            "high",
+        )
+        assert ignored.fresh_air_1 is ignored.fresh_air_2 is None
+        device.set_customize(
+            '{"capabilities":{"fresh_air_1":false,"fresh_air_2":true}}',
+        )
+        device.process_message(self._b5_capability_response())
+        assert device.supports_fresh_air
+        command = device.make_newprotocol_message_set(
+            DeviceAttributes.fresh_air_power,
+            True,
+        )
+        assert bytes.fromhex("4b00030128ff") in command.body
+        assert command.fresh_air_1 is None
+
+    def test_b1_fresh_air_selection_survives_later_b5_page(self) -> None:
+        """A live 0x004B report takes priority over a later 0x0233 flag."""
+        device = self._make_device("test", 1)
+        device.process_message(self._b5_capability_response(CapabilityTag.fresh_air_2))
+        device.process_message(
+            self._response(bytearray.fromhex("b1014b000004002815000100")),
+        )
+        device.process_message(self._b5_capability_response(CapabilityTag.fresh_air_1))
+
+        command = device.make_newprotocol_message_set(
+            DeviceAttributes.fresh_air_fan_speed,
+            60,
+        )
+        assert command.fresh_air_1 is None
+        assert bytes.fromhex("4b0003013cff") in command.body
+
+    def test_first_dual_tag_fresh_air_status(self) -> None:
+        """Prefer 0x0233 unless B5 selected 0x004B before the first status."""
+        frame = self._response(
+            bytearray.fromhex("b1023302000202284b000004002815000100"),
+        )
+        for advertised in (False, True):
+            device = self._make_device("test", 1)
+            if advertised:
+                device.process_message(
+                    self._b5_capability_response(CapabilityTag.fresh_air_2),
+                )
+            device.process_message(frame)
+            assert device.supports_fresh_air
+            command = device.make_newprotocol_message_set(
+                DeviceAttributes.fresh_air_fan_speed,
+                60,
+            )
+            assert (bytes.fromhex("33020a023c") in command.body) is not advertised
+            assert (bytes.fromhex("4b0003013cff") in command.body) is advertised
 
     def test_air_capabilities_seeded_for_colmo_model(self) -> None:
         """Force-enable the air flags for the verified model without any B5.
@@ -666,6 +776,33 @@ class TestMideaACDevice:
         assert device.capabilities.get("fresh_air_1")
         assert device.capabilities.get("humidify")
         assert device.auxiliary_fan_modes == ["low", "medium", "high", "full"]
+
+    def test_fresh_air_support_includes_all_confirmed_protocol_paths(self) -> None:
+        """Recognize BB variants and B1 properties without guessing from defaults."""
+        bb_device = self._make_device("23096633", 1)
+        standard_bb_device = self._make_device("22396713", 1)
+        b1_device = self._make_device("test_model", 1)
+
+        assert bb_device.supports_fresh_air
+        assert standard_bb_device.supports_fresh_air
+        # A partial B1 reply can select a different tag despite a cached 0x0233.
+        b1_device.process_message(
+            self._response(bytearray.fromhex("b1013302000202280100")),
+        )
+        assert b1_device.supports_fresh_air
+        first_version = b1_device._fresh_air_version
+        assert first_version == DeviceAttributes.fresh_air_1
+        b1_device.process_message(
+            self._response(bytearray.fromhex("b1014b000004002815000100")),
+        )
+        assert b1_device._fresh_air_version == DeviceAttributes.fresh_air_2
+        with patch.object(b1_device, "build_send") as send:
+            b1_device.set_attribute(DeviceAttributes.fresh_air_mode, "medium")
+        send.assert_called_once()
+        message = send.call_args.args[0]
+        assert message.fresh_air_1 is None
+        assert message.fresh_air_2 == [True, 60]
+        assert bytes.fromhex("4b0003013cff") in message.body
 
     def test_air_isolated_query_appended_for_colmo(self) -> None:
         """Append the isolated air query only for the gated model."""
@@ -1006,9 +1143,8 @@ class TestMideaACDevice:
         step with the command until the next device report arrives.
         """
         device = self._make_device("22019023", 44204)
-        device._fresh_air_version = DeviceAttributes.fresh_air_1
-        device._air_records[CapabilityTag.fresh_air_1] = bytearray(
-            bytes.fromhex("0228000058028a022a02"),  # on, speed 0x28 (40)
+        device.process_message(
+            self._response(bytearray.fromhex("b50133020a0228000058028a022a020100"), 5),
         )
         # Raising the shared speed mirrors on/80 into the cached record,
         # preserving the trailing sensor bytes.
@@ -3647,7 +3783,11 @@ class TestMideaACDevice:
             mock_message.fresh_air_2 = 1
             mock_message.out_silent = True
 
+            # A previously selected Fresh Air 2 path must survive a B1 response
+            # that includes both property tags, regardless of their ordering.
+            self.device._fresh_air_version = DeviceAttributes.fresh_air_2
             result = self.device.process_message(b"")
+            assert self.device._fresh_air_version == DeviceAttributes.fresh_air_2
             assert result[DeviceAttributes.power.value]
             assert not result[DeviceAttributes.prompt_tone.value]
             assert result[DeviceAttributes.mode.value] == 1

@@ -732,6 +732,32 @@ class TestMideaACDevice:
         assert send.call_args.args[0].fresh_air_1 == [False, 80]
         assert device._air_records[CapabilityTag.fresh_air_1][0] == AIR_RECORD_POWER_OFF
 
+    @pytest.mark.parametrize("subtype", [0, 8, 44204])
+    def test_q18_unusable_c1_power_attributes_are_not_exposed(
+        self,
+        subtype: int,
+    ) -> None:
+        """Do not expose Q18 C1/0x44 counters or its always-zero input power."""
+        device = self._make_device("00000Q18", subtype)
+        unsupported = {
+            DeviceAttributes.total_energy_consumption,
+            DeviceAttributes.total_operating_consumption,
+            DeviceAttributes.current_energy_consumption,
+            DeviceAttributes.realtime_power,
+        }
+        assert unsupported.isdisjoint(device.attributes)
+
+        # Captured while the compressor was running: energy/session fields
+        # changed implausibly and the C1/0x44 realtime-power bytes were zero.
+        body = bytearray.fromhex(
+            "c121014400520902670000000002c5000000000000011c60",
+        )
+        status = device.process_message(self._response(body))
+        assert unsupported.isdisjoint(status)
+        assert unsupported.isdisjoint(device.attributes)
+        # Compressor power is reported separately by C1/0x47 and remains usable.
+        assert DeviceAttributes.compressor_power in device.attributes
+
     def test_customize_accepts_bcd_energy_binary_power_format(self) -> None:
         """Test customize can select BCD energy with binary realtime power."""
         device = MideaACDevice(

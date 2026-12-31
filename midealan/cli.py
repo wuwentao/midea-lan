@@ -162,15 +162,15 @@ class MideaCLI:
         self,
         device_id: int,
         udp_id: str | None = None,
+        *,
+        validate: bool = False,
     ) -> AsyncIterator[tuple[int, dict[str, Any]]]:
+        """Keep raw bulk lookups compatible. Discovery requests decodable keys."""
         cloud = await self._get_cloud()
         default_keys = await cloud.get_default_keys()
         if not await cloud.login():
             record_connection_error(
-                cloud.request_failure(
-                    SetupStage.CLOUD_LOGIN,
-                    CloudErrorCode.CLOUD_LOGIN_FAILED,
-                ),
+                cloud.login_failure,
             )
             _LOGGER.warning(
                 "Failed to authenticate to the cloud. Using only default keys.",
@@ -181,9 +181,12 @@ class MideaCLI:
                 async for candidate in cloud.iter_cloud_keys(device_id, udp_id):
                     yield candidate
             else:
-                for candidate in (
+                keys = (
                     await cloud.get_cloud_keys(device_id, validate=True)
-                ).items():
+                    if validate
+                    else await cloud.get_cloud_keys(device_id)
+                )
+                for candidate in keys.items():
                     yield candidate
         for candidate in default_keys.items():
             yield candidate
@@ -206,10 +209,7 @@ class MideaCLI:
         cloud = await self._get_cloud()
         if not await cloud.login():
             record_connection_error(
-                cloud.request_failure(
-                    SetupStage.CLOUD_LOGIN,
-                    CloudErrorCode.CLOUD_LOGIN_FAILED,
-                ),
+                cloud.login_failure,
             )
             _LOGGER.warning("Failed to authenticate to the cloud for cert apply.")
             return None
@@ -241,10 +241,7 @@ class MideaCLI:
         if isinstance(cloud, MideaAirCloud):
             cloud.enable_cloud_control()
         if not await cloud.login():
-            failure = cloud.request_failure(
-                SetupStage.CLOUD_LOGIN,
-                CloudErrorCode.CLOUD_LOGIN_FAILED,
-            )
+            failure = cloud.login_failure
             _LOGGER.error(
                 "error=%s Cloud control requires a cloud login, but authentication "
                 "failed. Not falling back to LAN control.",
@@ -289,6 +286,7 @@ class MideaCLI:
             async for method, pair in self._get_keys(
                 device["device_id"],
                 device.get("udp_id"),
+                validate=True,
             ):
                 yield None, method, pair
         else:

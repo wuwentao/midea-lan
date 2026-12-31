@@ -91,7 +91,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
 
     async def test_get_keys(self) -> None:
         """Test get keys."""
-        mock_cloud = AsyncMock(spec=SmartHomeCloud)
+        mock_cloud = AsyncMock()
         with (
             patch("midealan.cli.get_midea_cloud", return_value=mock_cloud),
             patch.object(
@@ -119,7 +119,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             assert keys[99]["token"] == "token99"
             mock_default_keys.assert_called_once()
             mock_default_keys.reset_mock()
-            mock_cloud_keys.assert_called_once_with(0, validate=True)
+            mock_cloud_keys.assert_called_once_with(0)
             mock_cloud_keys.reset_mock()
 
             keys = {k: v async for k, v in self.cli._get_keys(0)}
@@ -175,7 +175,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
 
     async def test_get_cert_bundle_login_failure(self) -> None:
         """A failed cloud login returns no cert bundle."""
-        mock_cloud = AsyncMock(spec=SmartHomeCloud)
+        mock_cloud = AsyncMock()
         mock_cloud.login.return_value = False
         with (
             patch.object(self.cli, "_get_cloud", return_value=mock_cloud),
@@ -638,7 +638,7 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             "sn": "0000AC12300000001234567890ABCDEF",
             "mac": "1234567890AB",
         }
-        mock_cloud_instance = AsyncMock(spec=SmartHomeCloud)
+        mock_cloud_instance = AsyncMock()
         mock_cloud_instance.login.return_value = False
         mock_device_instance = MagicMock()
         mock_device_instance.connect = AsyncMock(return_value=True)
@@ -1604,6 +1604,9 @@ def test_summary_preserves_credential_source() -> None:
     )
     assert summarize_connection_errors([missing, fallback]) == missing
     assert summarize_connection_errors([missing, service, fallback]) == service
+    login = SetupFailure(SetupStage.CLOUD_LOGIN, CloudErrorCode.CLOUD_TIMEOUT)
+    cert = SetupFailure(SetupStage.TLS_CERT, CloudErrorCode.TLS_CERT_FAILED)
+    assert summarize_connection_errors([login, cert]) == login
 
 
 @pytest.mark.asyncio

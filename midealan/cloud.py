@@ -496,6 +496,14 @@ class MideaCloud:
     def _make_general_data(self) -> dict[Any, Any]:
         return {}
 
+    @property
+    def login_failure(self) -> SetupFailure:
+        """Describe a failed login without issuing another request."""
+        return self.request_failure(
+            SetupStage.CLOUD_LOGIN,
+            CloudErrorCode.CLOUD_LOGIN_FAILED,
+        )
+
     def request_failure(
         self,
         stage: SetupStage,

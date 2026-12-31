@@ -110,6 +110,7 @@ def summarize_connection_errors(
         if error.stage not in {
             SetupStage.TOKEN_LOOKUP,
             SetupStage.CLOUD_LOGIN,
+            SetupStage.TLS_CERT,
         }:
             return 4
         if error.code == CloudErrorCode.TOKEN_UNAVAILABLE:

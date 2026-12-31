@@ -4331,6 +4331,7 @@ async def test_lookup_diagnostics(
     assert [error.method for error in attempts] == [1, 2, 0]
     assert all(error.code == expected for error in attempts)
     if expected == "cloud_timeout":
+        assert cloud.login_failure.code == "cloud_timeout"
         failure = cloud.request_failure(
             SetupStage.CLOUD_QUERY,
             CloudErrorCode.CLOUD_QUERY_FAILED,

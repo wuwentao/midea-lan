@@ -41,6 +41,11 @@ from midealan.cloud import (
 )
 from midealan.exceptions import CloudAuthError, CloudError, ElementMissing
 from midealan.security import MeijuCloudSecurity, ToshibaIOLifeSecurity
+from midealan.setup_diagnostics import (
+    CloudErrorCode,
+    SetupStage,
+    capture_connection_errors,
+)
 
 # ``CloudSecurity.get_udp_id(100, method)``. Hard-coded on purpose: deriving them
 # with the same helper the implementation calls would not catch a request that
@@ -4189,3 +4194,189 @@ async def test_bulk_meiju_preserves_last_v2_match() -> None:
         ),
     ):
         assert await cloud.get_cloud_keys(100) == {0: {"token": "cc", "key": "bb"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name",
+    ["Toshiba Iolife", "NetHome Plus", "Midea Air", "Ariston Clima"],
+)
+@pytest.mark.parametrize("with_iv", [False, True])
+async def test_direct_cloud_relay(name: str, *, with_iv: bool) -> None:
+    """Check each direct backend against independently wrapped session data."""
+    cloud = get_midea_cloud(name, Mock(), "test", "test")
+    assert isinstance(cloud, MideaAirCloud)
+    cloud.enable_cloud_control()
+    with pytest.raises(CloudAuthError):
+        await cloud.send_transparent(123, b"test")
+    modern = name != "Toshiba Iolife"
+    suffix = "/new" if modern else ""
+    app = cloud._app_key.encode()
+    digest = (
+        (sha256(app) if modern else md5(app, usedforsecurity=False))
+        .hexdigest()
+        .encode()
+    )
+    key, iv = b"k" * 16, b"i" * 16 if with_iv else None
+
+    def wrap(value: bytes) -> str:
+        cipher = (
+            AES.new(digest[:16], AES.MODE_CBC, digest[16:32])
+            if modern
+            else AES.new(digest[:16], AES.MODE_ECB)
+        )
+        return cipher.encrypt(pad(value, 16)).hex()
+
+    login = {
+        "accessToken": wrap(key),
+        "sessionId": "test",
+        "userId": "test",
+        "randomData": wrap(iv) if iv else None,
+    }
+    with patch.object(
+        cloud,
+        "_api_request",
+        side_effect=[{"loginId": "test"}, login],
+    ) as api:
+        assert await cloud.login()
+        assert api.await_args is not None
+        assert api.await_args.kwargs["endpoint"] == "/v1/user/login" + suffix
+        fields = api.await_args.kwargs["data"]
+        assert fields["src"] == ("17" if modern else "203")
+        assert fields["appId"] == cloud._app_id
+        if modern:
+            assert fields["encryptVersion"] == "1"
+            assert "iampwd" not in fields
+        else:
+            assert fields["language"] == "ja_JP"
+            first = md5(b"test", usedforsecurity=False).hexdigest().encode()
+            second = md5(first, usedforsecurity=False).hexdigest().encode()
+            assert fields["iampwd"] == sha256(b"test" + second + app).hexdigest()
+    with patch.object(cloud, "_api_request", return_value=None) as api:
+        assert await cloud.send_transparent(123, b"test") is None
+        assert api.await_args is not None
+        call = api.await_args.kwargs
+        assert call["endpoint"] == TRANSPARENT_SEND_ALIAS + suffix
+        data = call["data"]
+        assert data["applianceId"] == "123"
+        assert data["funId"] == "0008"
+        assert data["src"] == ("17" if modern else "203")
+        packet = dec_string_to_bytes(
+            cloud._security.aes_decrypt(data["order"], key, iv),
+        )
+        assert packet[:8] == bytes.fromhex("5a5a01003c002000")
+        assert packet[20:40] == bytes([123]) + bytes(19)
+        assert packet[40:] == b"test" + bytes(16)
+        api.return_value = {"reply": data["order"]}
+        assert await cloud.send_transparent(123, b"test") == b"test"
+        for bad in (b"short", packet[:-1], packet[:20] + bytes(20) + packet[40:]):
+            api.return_value = {
+                "reply": cloud._security.aes_encrypt(
+                    bytes_to_dec_string(bad),
+                    key,
+                    iv,
+                ).hex(),
+            }
+            with pytest.raises(CloudError, match="Invalid direct"):
+                await cloud.send_transparent(123, b"test")
+        cloud.set_access_token(wrap(b"short"))
+        with pytest.raises(CloudAuthError):
+            await cloud.send_transparent(123, b"test")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["", "/new"])
+async def test_direct_relay_timeout_is_not_replayed(suffix: str) -> None:
+    """A missing response does not imply the appliance missed the command."""
+    session = Mock()
+    session.request = AsyncMock(side_effect=TimeoutError)
+    cloud = get_midea_cloud("Midea Air", session, "test", "test")
+    assert isinstance(cloud, MideaAirCloud)
+    assert (
+        await cloud._api_request(TRANSPARENT_SEND_ALIAS + suffix, {"order": "test"})
+        is None
+    )
+    session.request.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("app", ["SmartHome", "Midea Air"])
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (TimeoutError(), "cloud_timeout"),
+        (ClientConnectionError(), "cloud_unavailable"),
+        (b"not-json", "cloud_invalid_response"),
+        (b'{"code":9999,"errorCode":9999}', "cloud_api_error"),
+        (b'{"code":0,"errorCode":0,"data":{"tokenlist":[]}}', "token_unavailable"),
+    ],
+)
+async def test_lookup_diagnostics(
+    app: str,
+    result: bytes | Exception,
+    expected: str,
+) -> None:
+    """Keep cloud transport, business and empty lookup results separate."""
+    response = Mock()
+    response.read = AsyncMock(return_value=result)
+    session = Mock()
+    session.request = AsyncMock(
+        return_value=response,
+        side_effect=result if isinstance(result, Exception) else None,
+    )
+    cloud = get_midea_cloud(app, session, "account", "password")
+    assert cloud is not None
+    with capture_connection_errors() as attempts:
+        assert await cloud.get_cloud_keys(100) == {}
+    assert [error.method for error in attempts] == [1, 2, 0]
+    assert all(error.code == expected for error in attempts)
+    if expected == "cloud_timeout":
+        assert cloud.login_failure.code == "cloud_timeout"
+        failure = cloud.request_failure(
+            SetupStage.CLOUD_QUERY,
+            CloudErrorCode.CLOUD_QUERY_FAILED,
+        )
+        assert failure.code == "cloud_query_timeout"
+    if expected == "cloud_api_error":
+        assert attempts[0].cloud_error_code == 9999
+    if isinstance(result, Exception):
+        assert (
+            cloud.request_failure(
+                SetupStage.CLOUD_LOGIN,
+                CloudErrorCode.CLOUD_LOGIN_FAILED,
+            ).code
+            == expected
+        )
+
+
+@pytest.mark.asyncio
+async def test_validate_bulk_lookup() -> None:
+    """Malformed credentials cannot abort the rest of a scan."""
+    cloud = get_midea_cloud("SmartHome", Mock(), "account", "password")
+    assert cloud is not None
+    entries = [
+        {"udpId": UDP_IDS[1], "token": "malformed", "key": "aa"},
+        {"udpId": UDP_IDS[0], "token": "bb", "key": "aa"},
+    ]
+    with (
+        patch.object(cloud, "_api_request", return_value={"tokenlist": entries}),
+        capture_connection_errors() as attempts,
+    ):
+        assert await cloud.get_cloud_keys(100, validate=True) == {
+            0: {"token": "bb", "key": "aa"},
+        }
+    assert attempts[0].code == "token_invalid"
+
+
+@pytest.mark.asyncio
+async def test_bulk_validation_is_opt_in() -> None:
+    """Existing bulk callers keep their results before and after a strict scan."""
+    cloud = get_midea_cloud("SmartHome", Mock(), "account", "password")
+    original = {"token": "legacy-token", "key": "legacy-key"}
+    response = {"tokenlist": [{"udpId": UDP_IDS[1], **original}]}
+    with patch.object(cloud, "_api_request", return_value=response):
+        assert await cloud.get_cloud_keys(100) == {1: original}
+        with capture_connection_errors() as attempts:
+            assert await cloud.get_cloud_keys(100, validate=True) == {}
+        assert attempts[0].code == "token_invalid"
+        assert await cloud.get_cloud_keys(100) == {1: original}

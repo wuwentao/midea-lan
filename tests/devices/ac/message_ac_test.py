@@ -479,7 +479,7 @@ class TestNewProtocolQuery:
     def test_max_properties_constants(self) -> None:
         """Test max properties constants are correctly defined."""
         assert _B1_MAX_PROPERTIES_PER_BATCH == 9
-        assert _B1_MAX_CAPABILITY_BATCHES == 2
+        assert _B1_MAX_CAPABILITY_BATCHES == 3
 
     def test_batch_capacity_covers_collectable_pool(self) -> None:
         """Test batch capacity covers the collectable capability pool."""
@@ -493,11 +493,11 @@ class TestTagDatasets:
 
     def test_dataset_sizes(self) -> None:
         """Test each dataset has the expected number of tags."""
-        assert len(COMMON_TAGS) == 17
+        assert len(COMMON_TAGS) == 20
         # purify (0x0232) and humidify (0x0235) are intentionally excluded from
         # PROPERTIES_TAGS; they are queried only via the isolated,
         # model-gated PropertiesAirQuery (see test_air_record_query_tags).
-        assert len(PROPERTIES_TAGS) == 24
+        assert len(PROPERTIES_TAGS) == 27
         assert len(CAPABILITY_ONLY_TAGS) == 19
 
     def test_common_tags_included_in_properties(self) -> None:

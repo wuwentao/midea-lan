@@ -813,10 +813,13 @@ def get_device_info(
 
 def probe_legacy_login(device_ip: str, device_port: int) -> bool:
     """Check a V1 endpoint on a short-lived connection, without sending a serial."""
-    response = get_device_info(
+    # The reconnect loop already warns on the first failure of an outage.
+    response = _request_device_info(
         device_ip,
         device_port,
+        bytes(DEVICE_INFO_MSG),
         deadline=time.monotonic() + _V1_PROBE_TIMEOUT,
+        failure_level=logging.DEBUG,
     )
     if _module_rejected_login(response):
         return True
@@ -854,6 +857,8 @@ def _request_device_info(
     device_port: int,
     request: bytes,
     deadline: float,
+    *,
+    failure_level: int = logging.WARNING,
 ) -> bytearray:
     response = bytearray(0)
     try:
@@ -896,13 +901,19 @@ def _request_device_info(
                 if declared_length <= len(response):
                     break
     except TimeoutError:
-        _LOGGER.warning(
+        _LOGGER.log(
+            failure_level,
             "Device info request to %s:%s timed out",
             device_ip,
             device_port,
         )
     except OSError:
-        _LOGGER.warning("Can't connect to Device %s:%s", device_ip, device_port)
+        _LOGGER.log(
+            failure_level,
+            "Can't connect to Device %s:%s",
+            device_ip,
+            device_port,
+        )
     return response
 
 

@@ -22,12 +22,19 @@ from aiohttp import ClientConnectionError, ClientError, ClientSession, ClientTim
 
 from midealan.exceptions import CloudAuthError, CloudError, ElementMissing
 
+from .packet_builder import build_relay_packet, parse_relay_packet
 from .security import (
     CloudSecurity,
     MeijuCloudSecurity,
     MideaAirSecurity,
     MSmartCloudSecurity,
     ToshibaIOLifeSecurity,
+)
+from .setup_diagnostics import (
+    CloudErrorCode,
+    SetupFailure,
+    SetupStage,
+    record_connection_error,
 )
 from .tls import CertBundle, build_csr, generate_ec_keypair
 
@@ -126,6 +133,9 @@ SENSITIVE_AUTH_ENDPOINTS = frozenset(
     {
         "/v1/user/login/id/get",
         "/v1/user/login",
+        "/v1/user/login/new",
+        "/v1/appliance/transparent/send",
+        "/v1/appliance/transparent/send/new",
         "/mj/user/login",
         "/v1/iot/secure/getToken",
         "/v2/iot/secure/getToken",
@@ -379,6 +389,20 @@ def _day_report_error(code: object, message: object) -> CloudError:
     return CloudError(text)
 
 
+def _request_failure(error: Exception) -> CloudErrorCode:
+    """Separate an unreachable service from a malformed reply."""
+    if isinstance(error, TimeoutError):
+        return CloudErrorCode.CLOUD_TIMEOUT
+    if isinstance(error, ClientConnectionError):
+        return CloudErrorCode.CLOUD_UNAVAILABLE
+    return CloudErrorCode.CLOUD_INVALID_RESPONSE
+
+
+def _hex_pair(token: str, key: str) -> bool:
+    """Check that both fields decode to nonempty byte strings."""
+    return all(re.fullmatch(r"(?:[a-fA-F0-9]{2})+", value) for value in (token, key))
+
+
 def _parse_token_list(
     response: dict[str, Any] | None,
     udp_id: str | None,
@@ -400,9 +424,7 @@ def _parse_token_list(
         if isinstance(token, str) and isinstance(key, str):
             # A malformed primary pair cannot be probed and must not suppress
             # later homes or the v1 fallback during discovery.
-            if require_hex and not all(
-                re.fullmatch(r"(?:[a-fA-F0-9]{2})+", value) for value in (token, key)
-            ):
+            if require_hex and not _hex_pair(token, key):
                 continue
             result = {"token": token.lower(), "key": key.lower()}
     return result
@@ -469,9 +491,69 @@ class MideaCloud:
         self._login_valid = False
         self._session_generation = 0
         self._last_api_code: int | None = None
+        self._request_error: CloudErrorCode | None = None
 
     def _make_general_data(self) -> dict[Any, Any]:
         return {}
+
+    @property
+    def login_failure(self) -> SetupFailure:
+        """Describe a failed login without issuing another request."""
+        return self.request_failure(
+            SetupStage.CLOUD_LOGIN,
+            CloudErrorCode.CLOUD_LOGIN_FAILED,
+        )
+
+    def request_failure(
+        self,
+        stage: SetupStage,
+        fallback: CloudErrorCode,
+    ) -> SetupFailure:
+        """Describe a failed operation without exposing the response body."""
+        code = self._request_error or fallback
+        if stage == SetupStage.CLOUD_QUERY and code == CloudErrorCode.CLOUD_TIMEOUT:
+            code = CloudErrorCode.CLOUD_QUERY_TIMEOUT
+        return SetupFailure(stage, code, cloud_error_code=self._last_api_code)
+
+    def _token_result(
+        self,
+        response: dict[str, Any] | None,
+        udp_id: str,
+        method: int,
+        *,
+        bulk: bool,
+    ) -> dict[str, str] | None:
+        """Keep failed lookups distinct from a later default-key LAN probe."""
+        pair = _parse_token_list(response, udp_id, require_hex=not bulk)
+        if pair:
+            return pair
+        if response is None:
+            code = self._request_error or (
+                CloudErrorCode.CLOUD_API_ERROR
+                if self._last_api_code
+                else CloudErrorCode.CLOUD_INVALID_RESPONSE
+            )
+        elif not isinstance(response, Mapping) or not isinstance(
+            response.get("tokenlist"),
+            list,
+        ):
+            code = CloudErrorCode.CLOUD_INVALID_RESPONSE
+        elif any(
+            isinstance(item, Mapping) and item.get("udpId") == udp_id
+            for item in response["tokenlist"]
+        ):
+            code = CloudErrorCode.TOKEN_INVALID
+        else:
+            code = CloudErrorCode.TOKEN_UNAVAILABLE
+        record_connection_error(
+            SetupFailure(
+                SetupStage.TOKEN_LOOKUP,
+                code,
+                method,
+                self._last_api_code,
+            ),
+        )
+        return None
 
     @property
     def last_api_code(self) -> int | None:
@@ -490,6 +572,7 @@ class MideaCloud:
         header: dict[str, Any] | None = None,
     ) -> dict | None:
         self._last_api_code = None
+        self._request_error = None
         header = header or {}
         if not data.get("reqId"):
             data.update({"reqId": token_hex(16)})
@@ -525,12 +608,14 @@ class MideaCloud:
                     )
                     raw = await r.read()
                     response = json.loads(raw)
+                    self._request_error = None
                     break
             except (TimeoutError, ClientConnectionError, json.JSONDecodeError) as e:
+                self._request_error = _request_failure(e)
                 _LOGGER.warning(
-                    "Midea cloud API error, url: %s, error: %s",
-                    url,
-                    repr(e),
+                    "Cloud request failed endpoint=%s error=%s",
+                    endpoint,
+                    self._request_error,
                 )
         else:
             return None
@@ -647,7 +732,12 @@ class MideaCloud:
         """Get default cloud keys."""
         return DEFAULT_KEYS
 
-    async def get_cloud_keys(self, appliance_id: int) -> dict[int, dict[str, Any]]:
+    async def get_cloud_keys(
+        self,
+        appliance_id: int,
+        *,
+        validate: bool = False,
+    ) -> dict[int, dict[str, Any]]:
         """Collect all derived candidates in the original compatibility order."""
         keys: dict[int, dict[str, Any]] = {}
         methods = self._udp_id_methods(appliance_id)
@@ -656,6 +746,16 @@ class MideaCloud:
             methods,
             bulk=True,
         ):
+            # Keep the historical bulk API permissive for existing callers.
+            if validate and not _hex_pair(pair["token"], pair["key"]):
+                record_connection_error(
+                    SetupFailure(
+                        SetupStage.TOKEN_LOOKUP,
+                        CloudErrorCode.TOKEN_INVALID,
+                        method,
+                    ),
+                )
+                continue
             keys.setdefault(method, pair)
         return {method: keys[method] for method in UDP_ID_METHODS if method in keys}
 
@@ -718,7 +818,7 @@ class MideaCloud:
                 endpoint="/v1/iot/secure/getToken",
                 data=data,
             )
-            if keys := _parse_token_list(response, udp_id, require_hex=not bulk):
+            if keys := self._token_result(response, udp_id, method, bulk=bulk):
                 yield method, keys
 
     @property
@@ -1224,7 +1324,7 @@ class MeijuCloud(MideaCloud):
                     endpoint="/v2/iot/secure/getToken",
                     data=data,
                 )
-                if keys := _parse_token_list(response, udp_id, require_hex=not bulk):
+                if keys := self._token_result(response, udp_id, method, bulk=bulk):
                     primary |= method in PRIMARY_UDP_ID_METHODS
                     if bulk:
                         # Keep the last v2 result per method across homes.
@@ -1806,6 +1906,59 @@ class MideaAirCloud(MideaCloud):
             api_url=cloud_data["api_url"],
         )
         self._session_id: str | None = None
+        self._random_data: str | None = None
+        self._modern_relay = False
+        self._iolife_relay = False
+
+    def enable_cloud_control(self) -> None:
+        """Select paired login and relay endpoints before a cloud-only login."""
+        self._iolife_relay = isinstance(self, ToshibaIOLife)
+        self._modern_relay = not self._iolife_relay
+
+    async def send_transparent(
+        self,
+        appliance_code: int | str,
+        data: bytes,
+    ) -> bytes | None:
+        """Send a full unsigned datagram through the direct cloud API."""
+        if not self._access_token:
+            msg = "No relay session"
+            raise CloudAuthError(msg)
+        try:
+            key, iv = cast("MideaAirSecurity", self._security).relay_keys(
+                self._access_token,
+                self._random_data,
+                modern=self._modern_relay,
+            )
+        except (ValueError, TypeError) as exc:
+            msg = "Invalid relay session"
+            raise CloudAuthError(msg) from exc
+        device_id = int(appliance_code)
+        packet = build_relay_packet(device_id, data)
+        body = self._make_general_data()
+        body.update(
+            {
+                "applianceId": str(device_id),
+                "funId": "0008",
+                "order": self._security.aes_encrypt(
+                    bytes_to_dec_string(packet),
+                    key,
+                    iv,
+                ).hex(),
+            },
+        )
+        result = await self._api_request(
+            endpoint=TRANSPARENT_SEND_ALIAS + ("/new" if self._modern_relay else ""),
+            data=body,
+        )
+        if not isinstance(result, dict) or not (reply := result.get("reply")):
+            return None
+        try:
+            plain = self._security.aes_decrypt(reply, key, iv)
+            return parse_relay_packet(device_id, dec_string_to_bytes(plain))
+        except (ValueError, TypeError) as exc:
+            msg = "Invalid direct cloud reply"
+            raise CloudError(msg) from exc
 
     def _make_general_data(self) -> dict[str, Any]:
         data = {
@@ -1817,6 +1970,11 @@ class MideaAirCloud(MideaCloud):
             "clientType": "1",
             "appId": self._app_id,
         }
+        # Direct relay clients send the service source separately from appId.
+        if self._iolife_relay:
+            data.update({"src": "203", "language": "ja_JP"})
+        elif self._modern_relay:
+            data["src"] = "17"
         if self._session_id is not None:
             data.update({"sessionId": self._session_id})
         return data
@@ -1827,6 +1985,8 @@ class MideaAirCloud(MideaCloud):
         data: dict[str, Any],
         header: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
+        self._last_api_code = None
+        self._request_error = None
         header = header or {}
         url = self._api_url + endpoint
 
@@ -1840,7 +2000,9 @@ class MideaAirCloud(MideaCloud):
         # confused with a cloud that genuinely returns errorCode -1, so use None
         # for the absent-reply case rather than a cloud-controlled sentinel code.
         response: dict | None = None
-        for _ in range(3):
+        # A timed-out command may already have reached the appliance.
+        attempts = 1 if endpoint.startswith(TRANSPARENT_SEND_ALIAS) else 3
+        for _ in range(attempts):
             try:
                 async with self._api_lock:
                     r = await self._session.request(
@@ -1861,12 +2023,14 @@ class MideaAirCloud(MideaCloud):
                             _redact_data(str(raw)),
                         )
                     response = json.loads(raw)
+                    self._request_error = None
                     break
             except (TimeoutError, ClientConnectionError, json.JSONDecodeError) as e:
+                self._request_error = _request_failure(e)
                 _LOGGER.warning(
-                    "Midea cloud API error, url: %s, error: %s",
-                    url,
-                    repr(e),
+                    "Cloud request failed endpoint=%s error=%s",
+                    endpoint,
+                    self._request_error,
                 )
         if response is None:
             # No reply arrived after all retries; already logged above.
@@ -1879,6 +2043,7 @@ class MideaAirCloud(MideaCloud):
             error_code = int(raw_code)
         except ValueError:
             return None
+        self._last_api_code = error_code
         if error_code == 0:
             if "result" in response:
                 return cast("dict[str, Any]", response["result"])
@@ -1915,13 +2080,31 @@ class MideaAirCloud(MideaCloud):
                     ),
                 },
             )
+            if self._iolife_relay:
+                data.update(
+                    {
+                        "pushType": "4",
+                        "pushToken": "false",
+                        "iampwd": self._security.encrypt_iam_password(
+                            self._login_id,
+                            self._password,
+                        ),
+                    },
+                )
+            if self._modern_relay:
+                data.update(
+                    {"encryptVersion": "1", "pushToken": "false", "pushType": "5"},
+                )
             if response := await self._api_request(
-                endpoint="/v1/user/login",
+                endpoint="/v1/user/login/new"
+                if self._modern_relay
+                else "/v1/user/login",
                 data=data,
             ):
                 self._access_token = response["accessToken"]
                 self._uid = response["userId"]
                 self._session_id = response["sessionId"]
+                self._random_data = response.get("randomData")
                 return True
         _LOGGER.warning("Midea Air Cloud login failed for device %s", self._device_id)
         return False
@@ -2166,7 +2349,7 @@ class TSmartLifeCloud(SmartHomeCloud):
                 )
             except (KeyError, TypeError, ValueError):
                 response = None
-            if keys := _parse_token_list(response, udp_id, require_hex=not bulk):
+            if keys := self._token_result(response, udp_id, method, bulk=bulk):
                 primary |= method in PRIMARY_UDP_ID_METHODS
                 yield method, keys
         if not primary:

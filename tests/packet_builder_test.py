@@ -1,6 +1,15 @@
 """Midea lan packet builder test."""
 
-from midealan.packet_builder import PacketBuilder
+from datetime import UTC, datetime
+from unittest.mock import patch
+
+import pytest
+
+from midealan.packet_builder import (
+    PacketBuilder,
+    build_relay_packet,
+    parse_relay_packet,
+)
 from midealan.security import LocalSecurity
 
 
@@ -48,3 +57,36 @@ class TestPacketBuilder:
         packet_time = PacketBuilder.packet_time()
         assert len(packet_time) == 8
         assert all(0 <= value <= 99 for value in packet_time)
+
+
+def test_direct_relay_datagram() -> None:
+    """Check time, sequence and wire ID against a fixed datagram layout."""
+    device_id = 0x01020304050607
+    with patch("midealan.packet_builder.datetime") as clock:
+        clock.now.return_value.astimezone.return_value = datetime(
+            2026,
+            12,
+            30,
+            13,
+            2,
+            3,
+            513000,
+            tzinfo=UTC,
+        )
+        packet = build_relay_packet(device_id, b"abc")
+        next_packet = build_relay_packet(device_id, b"abc")
+    assert packet[:8] == bytes.fromhex("5a5a01003b002000")
+    assert (
+        int.from_bytes(next_packet[8:12], "little")
+        == int.from_bytes(packet[8:12], "little") + 1
+    )
+    assert packet[12:20] == bytes([1, 3, 2, 1, 30, 11, 26, 20])
+    assert packet[20:40] == bytes.fromhex("070605040302") + bytes(14)
+    assert packet[40:] == b"abc" + bytes(16)
+    reply = bytes.fromhex("5a5a01003b002080") + packet[8:40] + b"xyz" + bytes(16)
+    assert parse_relay_packet(device_id, reply) == b"xyz"
+    for index in (0, 2, 3, 4, 20):
+        bad = bytearray(reply)
+        bad[index] ^= 1
+        with pytest.raises(ValueError, match="Invalid relay reply"):
+            parse_relay_packet(device_id, bytes(bad))

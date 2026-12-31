@@ -2,8 +2,8 @@
 
 import asyncio
 import contextlib
+import errno
 import logging
-import re
 import threading
 import time
 from collections.abc import Iterator
@@ -17,7 +17,6 @@ from midealan.cloud import DEFAULT_KEYS
 from midealan.const import DeviceType, ProtocolVersion
 from midealan.device import (
     CLOUD_QUERY_TIMEOUT,
-    MAX_RECONNECT_SLEEP,
     MESSAGE_TYPE_INDEX,
     QUERY_TIMEOUT,
     RESPONSE_TIMEOUT,
@@ -25,7 +24,9 @@ from midealan.device import (
     MessageResult,
     MideaDevice,
     NoSupportedProtocol,
+    QueryTimeout,
 )
+from midealan.diagnostics import ConnectionStage, lan_error_code
 from midealan.exceptions import MessageWrongFormat, SocketException
 from midealan.legacy import LEGACY_QUERY_TIMEOUT, LegacySession
 from midealan.message import (
@@ -522,6 +523,7 @@ class TestMideaDevice:
             (None, None, OSError, False),
             (None, None, SocketException, False),
             (None, None, NoSupportedProtocol, False),
+            (None, None, QueryTimeout, False),
             # Full success keeps the stream open.
             (None, None, None, True),
         ],
@@ -574,16 +576,129 @@ class TestMideaDevice:
                 # close_socket() must have closed it.
                 writer.close.assert_called_once()
 
+    @pytest.mark.parametrize(
+        ("reply", "code"),
+        [
+            (_AUTH_ERROR_RESPONSE, "token_auth_failed"),
+            (_AUTH_RESPONSE[:40], "token_auth_invalid_response"),
+            (
+                _AUTH_RESPONSE[:-1] + bytes([_AUTH_RESPONSE[-1] ^ 1]),
+                "token_auth_verification_failed",
+            ),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_connect_generic_exception(self) -> None:
+    async def test_connection_diagnostics(
+        self,
+        reply: bytes,
+        code: str,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Keep the handshake reason without retaining frame contents."""
+        caplog.set_level(logging.DEBUG)
+        for response in (reply, _AUTH_RESPONSE):
+            reader = asyncio.StreamReader()
+            reader.feed_data(response)
+            reader.feed_eof()
+            with patch(
+                "asyncio.open_connection",
+                return_value=(reader, self._stream_mocks()[1]),
+            ):
+                connected = await self.device.connect()
+            error = self.device.last_connection_error
+            assert response.hex() not in caplog.text
+            if response == reply:
+                assert not connected
+                assert error is not None
+                assert error.code == code
+                assert error.stage == ConnectionStage.TOKEN_AUTH
+            else:
+                assert connected
+                assert error is None
+
+    @pytest.mark.parametrize(
+        ("stage", "exception", "code"),
+        [
+            (
+                ConnectionStage.TCP_CONNECT,
+                ConnectionRefusedError(),
+                "lan_connection_refused",
+            ),
+            (
+                ConnectionStage.TOKEN_AUTH,
+                ConnectionResetError(),
+                "lan_connection_reset",
+            ),
+            (
+                ConnectionStage.TCP_CONNECT,
+                OSError(errno.ENETUNREACH, "unreachable"),
+                "lan_unreachable",
+            ),
+            (ConnectionStage.TLS_HANDSHAKE, TimeoutError(), "tls_handshake_timeout"),
+            (
+                ConnectionStage.TLS_HANDSHAKE,
+                MessageWrongFormat(),
+                "tls_handshake_failed",
+            ),
+            (ConnectionStage.TOKEN_AUTH, TimeoutError(), "token_auth_timeout"),
+            (ConnectionStage.STATUS_QUERY, TimeoutError(), "lan_query_timeout"),
+        ],
+    )
+    def test_connection_error_stage(
+        self,
+        stage: ConnectionStage,
+        exception: Exception,
+        code: str,
+    ) -> None:
+        """Distinguish timeouts and socket failures by stage."""
+        assert lan_error_code(stage, exception) == code
+
+    @pytest.mark.asyncio
+    async def test_connect_generic_exception(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
         """Test connect with generic exception."""
         self.device._buffer = b"stale"
-        open_connection = AsyncMock(side_effect=Exception())
+        open_connection = AsyncMock(side_effect=ValueError("sensitive-placeholder"))
         with patch("asyncio.open_connection", open_connection):
             assert await self.device.connect() is False
             assert self.device.available is False
             assert self.device._writer is None
             assert self.device._buffer == b""
+
+        assert "exception=ValueError" in caplog.text
+        assert "device.py:" in caplog.text
+        assert "sensitive-placeholder" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_overlapping_dial_owns_availability(self) -> None:
+        """A newer timeout has diagnostics, but the live stream is available."""
+        started = asyncio.Event()
+        resume = asyncio.Event()
+        reader, writer = self._stream_mocks()
+
+        async def dial(
+            *_args: object,
+        ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+            started.set()
+            await resume.wait()
+            return reader, writer
+
+        with (
+            patch("asyncio.open_connection", side_effect=dial),
+            patch.object(self.device, "authenticate"),
+            patch.object(self.device, "refresh_status"),
+        ):
+            first = asyncio.create_task(self.device.connect(check_protocol=True))
+            await started.wait()
+            with patch("asyncio.open_connection", side_effect=TimeoutError):
+                assert not await self.device.connect(check_protocol=True)
+            resume.set()
+            assert await first
+        assert self.device.available
+        assert self.device.last_connection_error is not None
+        assert self.device.last_connection_error.code == "lan_timeout"
 
     @pytest.mark.asyncio
     async def test_failed_dial_does_not_close_replacement_stream(self) -> None:
@@ -593,6 +708,8 @@ class TestMideaDevice:
         with patch("asyncio.open_connection", AsyncMock(side_effect=TimeoutError)):
             assert await self.device.connect() is False
         assert self.device._writer is replacement
+        assert self.device.last_connection_error is not None
+        assert self.device.last_connection_error.code == "lan_timeout"
         replacement.close.assert_not_called()
 
     @pytest.mark.asyncio
@@ -3813,44 +3930,70 @@ class TestMideaDevice:
 
         assert sleep_calls == [1, 1, 1, 1, 1]
 
+    @pytest.mark.parametrize(
+        ("dial_failures", "probe_failures", "expected"),
+        [
+            (0, 0, []),
+            (9, 0, [5, 10, 20, 40, 80, 160, 320, 600, 600]),
+            (0, 6, [5, 10, 20, 40, 60, 60]),
+            (5, 1, [5, 10, 20, 40, 80, 60]),
+        ],
+    )
     @pytest.mark.asyncio
     async def test_connect_loop_caps_reconnect_backoff(
         self,
         caplog: pytest.LogCaptureFixture,
+        dial_failures: int,
+        probe_failures: int,
+        expected: list[int],
     ) -> None:
-        """Test the reconnect backoff stops growing at MAX_RECONNECT_SLEEP.
-
-        issue #658: this loop is also entered when the appliance is reachable
-        and only missed the protocol probe, so the old 600 s ceiling kept the
-        entities unavailable for up to ten minutes after the device answered
-        again and the integration had to be reloaded by hand.
-        """
+        """Back off offline devices but retry reachable appliances promptly."""
         self.device._is_run = True
         self.device._writer = None
-        sleeps = 0
+        delays: list[int] = []
+        elapsed = 0
 
-        async def stop_mid_backoff(_seconds: float) -> None:
-            nonlocal sleeps
-            sleeps += 1
-            # Stop once the ramp has saturated, without sleeping for real.
-            if sleeps == 150:
-                self.device._is_run = False
+        async def tick(seconds: int) -> None:
+            nonlocal elapsed
+            elapsed += seconds
+
+        async def dial(*_args: object) -> tuple[Any, Any]:
+            nonlocal elapsed
+            delays.append(elapsed)
+            elapsed = 0
+            if len(delays) <= dial_failures:
+                raise TimeoutError
+            return self._stream_mocks()
 
         with (
-            caplog.at_level(logging.WARNING, logger="midealan.device"),
-            patch.object(self.device, "connect", return_value=False),
-            patch("midealan.device.asyncio.sleep", side_effect=stop_mid_backoff),
+            caplog.at_level(logging.DEBUG, logger="midealan.device"),
+            patch("asyncio.open_connection", side_effect=dial),
+            patch.object(self.device, "authenticate"),
+            patch.object(
+                self.device,
+                "refresh_status",
+                side_effect=[TimeoutError] * probe_failures + [None],
+            ),
+            patch("midealan.device.asyncio.sleep", new=tick),
         ):
             await self.device._connect_loop()
 
-        backoff = [
-            int(match.group(1))
+        assert delays == [0, *expected]
+        retries = [
+            record.levelno
             for record in caplog.records
-            if (match := re.search(r"sleep (\d+) seconds and retry", record.message))
+            if "Unable to connect" in record.message
         ]
-        # Exponential until the cap, then flat: a device that comes back waits
-        # at most MAX_RECONNECT_SLEEP for the next attempt.
-        assert backoff == [5, 10, 20, 40, MAX_RECONNECT_SLEEP, MAX_RECONNECT_SLEEP]
+        assert retries == [
+            logging.DEBUG if index else logging.WARNING
+            for index in range(len(expected))
+        ]
+        restored = [
+            record.levelno
+            for record in caplog.records
+            if "Connection restored" in record.message
+        ]
+        assert restored == ([logging.INFO] if expected else [])
 
     @pytest.mark.asyncio
     async def test_run_breaks_when_stopped_during_connect_loop(self) -> None:
@@ -4919,8 +5062,14 @@ class TestMideaDeviceLegacy:
         """A login that can leave bytes in the stream raises AuthException."""
         reader, _ = self._install_login_streams(b"")
         reader.readexactly = AsyncMock(side_effect=read_result)
-        with caplog.at_level(logging.DEBUG), pytest.raises(AuthException):
+        with caplog.at_level(logging.DEBUG), pytest.raises(AuthException) as caught:
             await self.device.authenticate_legacy()
+        code = lan_error_code(ConnectionStage.LEGACY_LOGIN, caught.value)
+        assert code == (
+            "lan_timeout"
+            if read_result is TimeoutError
+            else "legacy_login_invalid_response"
+        )
         assert "V1 legacy login failed" in caplog.text
         assert _LOGIN[-16:].hex() not in caplog.text
         assert self.device._legacy_session is None
@@ -5072,7 +5221,7 @@ class TestMideaDeviceLegacy:
         with (
             patch("asyncio.open_connection", return_value=(reader, writer)),
             patch(
-                "midealan.discover.get_device_info",
+                "midealan.discover._request_device_info",
                 return_value=bytearray.fromhex("5a5a011108002000"),
             ),
         ):
@@ -5096,7 +5245,7 @@ class TestMideaDeviceLegacy:
         with (
             patch("asyncio.open_connection", return_value=(reader, writer)),
             patch(
-                "midealan.discover.get_device_info",
+                "midealan.discover._request_device_info",
                 return_value=bytearray(_login_reply(11)),
             ),
         ):

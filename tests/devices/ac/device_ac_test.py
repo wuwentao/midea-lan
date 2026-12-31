@@ -543,9 +543,11 @@ class TestMideaACDevice:
             5,
         )
         device.process_message(purify)
-        device.process_message(
-            self._response(bytearray.fromhex("b501350202ff280100"), 5),
-        )
+        # Invalid power and a fresh-air-only speed both rule out a write.
+        for record in ("ff28", "0214"):
+            device.process_message(
+                self._response(bytearray.fromhex(f"b501350202{record}0100"), 5),
+            )
         assert device.get_attribute("auxiliary_fan_mode") == "low"
         assert device.get_attribute(support) is None
         with patch.object(device, "build_send") as send:

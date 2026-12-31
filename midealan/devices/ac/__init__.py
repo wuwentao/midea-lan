@@ -3279,7 +3279,15 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.degerming,
                 DeviceAttributes.light_sensitive,
             ]:
+                # COLMO 0x0233 must echo the device's mode and CO2 bytes.
+                # Seeded support alone cannot supply the eight-byte tail.
+                missing_tail = (
+                    self._model_capabilities.supports_air_records
+                    and self._fresh_air_1_tail is None
+                )
                 message = self.make_newprotocol_message_set(attr=attr, value=value)
+                if missing_tail and message.fresh_air_1 is not None:
+                    message = None
                 if attr == DeviceAttributes.self_clean:
                     optimistic_self_clean = bool(value)
             elif attr in {

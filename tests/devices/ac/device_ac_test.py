@@ -497,6 +497,21 @@ class TestMideaACDevice:
         assert body.count(bytes.fromhex("33020a")) == 1
         assert bytes.fromhex(f"33020a{prefix}{tail}") in body
 
+    def test_colmo_fresh_air_waits_for_full_record(self) -> None:
+        """Seeded support and short status cannot supply the mode and CO2 bytes."""
+        device = self._make_device("22019023", 44204)
+        with patch.object(device, "build_send") as send:
+            for short_report in (False, True):
+                if short_report:
+                    device.process_message(
+                        self._response(bytearray.fromhex("b50133020202280100"), 5),
+                    )
+                assert device.supports_fresh_air
+                device.set_attribute("fresh_air_power", True)
+                device.set_attribute("fresh_air_mode", "high")
+                device.set_attribute("fresh_air_fan_speed", 60)
+                send.assert_not_called()
+
     def test_fresh_air_tail_tracks_latest_full_record(self) -> None:
         """Silent speed still reports settings, while short reports omit them."""
         device = self._make_device("22019023", 44204)
@@ -1128,9 +1143,8 @@ class TestMideaACDevice:
         step with the command until the next device report arrives.
         """
         device = self._make_device("22019023", 44204)
-        device._fresh_air_version = DeviceAttributes.fresh_air_1
-        device._air_records[CapabilityTag.fresh_air_1] = bytearray(
-            bytes.fromhex("0228000058028a022a02"),  # on, speed 0x28 (40)
+        device.process_message(
+            self._response(bytearray.fromhex("b50133020a0228000058028a022a020100"), 5),
         )
         # Raising the shared speed mirrors on/80 into the cached record,
         # preserving the trailing sensor bytes.

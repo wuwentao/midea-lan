@@ -3,7 +3,6 @@
 import asyncio
 import contextlib
 import logging
-import re
 import threading
 import time
 from collections.abc import Iterator
@@ -17,7 +16,6 @@ from midealan.cloud import DEFAULT_KEYS
 from midealan.const import DeviceType, ProtocolVersion
 from midealan.device import (
     CLOUD_QUERY_TIMEOUT,
-    MAX_RECONNECT_SLEEP,
     MESSAGE_TYPE_INDEX,
     QUERY_TIMEOUT,
     RESPONSE_TIMEOUT,
@@ -3813,44 +3811,70 @@ class TestMideaDevice:
 
         assert sleep_calls == [1, 1, 1, 1, 1]
 
+    @pytest.mark.parametrize(
+        ("dial_failures", "probe_failures", "expected"),
+        [
+            (0, 0, []),
+            (9, 0, [5, 10, 20, 40, 80, 160, 320, 600, 600]),
+            (0, 6, [5, 10, 20, 40, 60, 60]),
+            (5, 1, [5, 10, 20, 40, 80, 60]),
+        ],
+    )
     @pytest.mark.asyncio
     async def test_connect_loop_caps_reconnect_backoff(
         self,
         caplog: pytest.LogCaptureFixture,
+        dial_failures: int,
+        probe_failures: int,
+        expected: list[int],
     ) -> None:
-        """Test the reconnect backoff stops growing at MAX_RECONNECT_SLEEP.
-
-        issue #658: this loop is also entered when the appliance is reachable
-        and only missed the protocol probe, so the old 600 s ceiling kept the
-        entities unavailable for up to ten minutes after the device answered
-        again and the integration had to be reloaded by hand.
-        """
+        """Back off offline devices but retry reachable appliances promptly."""
         self.device._is_run = True
         self.device._writer = None
-        sleeps = 0
+        delays: list[int] = []
+        elapsed = 0
 
-        async def stop_mid_backoff(_seconds: float) -> None:
-            nonlocal sleeps
-            sleeps += 1
-            # Stop once the ramp has saturated, without sleeping for real.
-            if sleeps == 150:
-                self.device._is_run = False
+        async def tick(seconds: int) -> None:
+            nonlocal elapsed
+            elapsed += seconds
+
+        async def dial(*_args: object) -> tuple[Any, Any]:
+            nonlocal elapsed
+            delays.append(elapsed)
+            elapsed = 0
+            if len(delays) <= dial_failures:
+                raise TimeoutError
+            return self._stream_mocks()
 
         with (
-            caplog.at_level(logging.WARNING, logger="midealan.device"),
-            patch.object(self.device, "connect", return_value=False),
-            patch("midealan.device.asyncio.sleep", side_effect=stop_mid_backoff),
+            caplog.at_level(logging.DEBUG, logger="midealan.device"),
+            patch("asyncio.open_connection", side_effect=dial),
+            patch.object(self.device, "authenticate"),
+            patch.object(
+                self.device,
+                "refresh_status",
+                side_effect=[TimeoutError] * probe_failures + [None],
+            ),
+            patch("midealan.device.asyncio.sleep", new=tick),
         ):
             await self.device._connect_loop()
 
-        backoff = [
-            int(match.group(1))
+        assert delays == [0, *expected]
+        retries = [
+            record.levelno
             for record in caplog.records
-            if (match := re.search(r"sleep (\d+) seconds and retry", record.message))
+            if "Unable to connect" in record.message
         ]
-        # Exponential until the cap, then flat: a device that comes back waits
-        # at most MAX_RECONNECT_SLEEP for the next attempt.
-        assert backoff == [5, 10, 20, 40, MAX_RECONNECT_SLEEP, MAX_RECONNECT_SLEEP]
+        assert retries == [
+            logging.DEBUG if index else logging.WARNING
+            for index in range(len(expected))
+        ]
+        restored = [
+            record.levelno
+            for record in caplog.records
+            if "Connection restored" in record.message
+        ]
+        assert restored == ([logging.INFO] if expected else [])
 
     @pytest.mark.asyncio
     async def test_run_breaks_when_stopped_during_connect_loop(self) -> None:
@@ -5072,7 +5096,7 @@ class TestMideaDeviceLegacy:
         with (
             patch("asyncio.open_connection", return_value=(reader, writer)),
             patch(
-                "midealan.discover.get_device_info",
+                "midealan.discover._request_device_info",
                 return_value=bytearray.fromhex("5a5a011108002000"),
             ),
         ):
@@ -5096,7 +5120,7 @@ class TestMideaDeviceLegacy:
         with (
             patch("asyncio.open_connection", return_value=(reader, writer)),
             patch(
-                "midealan.discover.get_device_info",
+                "midealan.discover._request_device_info",
                 return_value=bytearray(_login_reply(11)),
             ),
         ):

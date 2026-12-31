@@ -564,6 +564,21 @@ STALE_A0_SCREEN_DISPLAY_MODELS = frozenset(
 # https://github.com/wuwentao/midea_ac_lan/issues/1294
 # https://github.com/wuwentao/midea-lan/issues/382
 # https://github.com/wuwentao/midea_ac_lan/issues/1324
+# Q18 C1/0x44 energy and realtime-power fields are not usable. Independent
+# captures show implausible/resetting energy counters and a permanent 0 W
+# reading while C1/0x47 reports substantial compressor power:
+# https://github.com/midea-lan/midea-local/issues/1118
+# https://github.com/midea-lan/midea-local/pull/1130
+# https://github.com/midea-lan/midea-local/pull/1170
+Q18_UNSUPPORTED_POWER_ATTRIBUTES = frozenset(
+    {
+        DeviceAttributes.total_energy_consumption,
+        DeviceAttributes.total_operating_consumption,
+        DeviceAttributes.current_energy_consumption,
+        DeviceAttributes.realtime_power,
+    },
+)
+
 POWER_ANALYSIS_METHOD_12_KEYS = frozenset(
     {
         ("00000Q16", 16),
@@ -768,6 +783,9 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.compressor_power: None,
             },
         )
+        if str(self.model) == "00000Q18":
+            for attr in Q18_UNSUPPORTED_POWER_ATTRIBUTES:
+                self._attributes.pop(attr, None)
         self._model_key = (str(self.model), int(self.subtype))
         # Raw air records keyed by tag, as last reported by the device, so a
         # set can echo them and rewrite only power/speed (see

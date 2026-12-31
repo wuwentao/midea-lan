@@ -30,6 +30,7 @@ from midealan.devices.ac.message import (
     GroupTwoQuery,
     GroupZeroQuery,
     HumidityQuery,
+    MessageACBase,
     MessageACResponse,
     MessageSubProtocolSet,
     PowerFormats,
@@ -2458,6 +2459,83 @@ class TestMideaACDevice:
             "full",
         ]
 
+    # Isolate BB commands from the shared AC message ID rollover counter.
+    @pytest.mark.parametrize(
+        ("model", "subtype", "length"),
+        [("24296529", 0, 51), ("24296529", 1, 51), ("24296693", 1, 66)],
+    )
+    @patch.object(MessageACBase, "_message_serial", 0)
+    def test_extended_bb_fresh_air(self, model: str, subtype: int, length: int) -> None:
+        """Use shared presets with an independent byte 4 power flag."""
+        device = self._make_device(model, subtype)
+        assert any(
+            isinstance(query, SubProtocolQuery11) for query in device.build_query()
+        )
+        body = bytearray(30)
+        body[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[10] = 0x10
+        body[21:23] = bytes((1, 100))
+        status = device.process_message(self._response(body))
+        assert status[DeviceAttributes.fresh_air_power] is False
+        assert status[DeviceAttributes.fresh_air_mode] == "off"
+        assert status[DeviceAttributes.fresh_air_fan_speed] == 100
+        with patch.object(MideaDevice, "build_send", autospec=True) as send:
+            device.set_attribute(DeviceAttributes.fresh_air_mode, "high")
+            enabled = send.call_args.args[1].body
+            assert len(enabled) == length + 8
+            assert enabled[5] == ListTypes.X20
+            assert enabled[10] == 0x18
+            assert enabled[21:23] == bytes((1, 80))
+            body[10] = 0x18
+            body[21:23] = bytes((6, 80))
+            status = device.process_message(self._response(body))
+            assert status[DeviceAttributes.fresh_air_power] is True
+            assert status[DeviceAttributes.fresh_air_mode] == "high"
+            device.set_attribute(DeviceAttributes.fresh_air_fan_speed, 60)
+            assert send.call_args.args[1].body[21:23] == bytes((6, 60))
+            device.set_attribute(DeviceAttributes.fresh_air_power, False)
+            disabled = send.call_args.args[1].body
+            assert disabled[10] == 0x10
+            assert disabled[21:23] == bytes((6, 80))
+
+    @pytest.mark.parametrize(
+        ("model", "length", "switches"),
+        [("24296529", 51, 0x18), ("24296693", 66, 0x98)],
+    )
+    @patch.object(MessageACBase, "_message_serial", 0)
+    def test_x20_temperature_preserves_extension(
+        self,
+        model: str,
+        length: int,
+        switches: int,
+    ) -> None:
+        """Keep timers across short X20 reports and mask capability bits."""
+        device = self._make_device(model, 1)
+        body = bytearray(6 + 66 + 1)
+        body[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[21:23] = bytes((1, 103))
+        body[43] = 0x10
+        body[51] = 0x98
+        body[54:57] = bytes((1, 2, 3))
+        body[61] = 0x90
+        body[68:70] = bytes((0x94, 0xBC))
+        device.process_message(self._response(body))
+        short = body[:52]
+        short[5] = ListTypes.X20
+        short[51] = 0xFF
+        device.process_message(self._response(short))
+        with patch.object(MideaDevice, "build_send", autospec=True) as send:
+            device.set_target_temperature(23, None)
+        payload = send.call_args.args[1].body[6:-2]
+        assert payload[16] == 103
+        assert payload[37] == 0x10
+        assert payload[45] == switches
+        assert payload[48:51] == bytes((1, 2, 3))
+        assert len(payload) == length
+        if length == 66:
+            assert payload[55] == 0x10
+            assert payload[62:64] == bytes((20, 60))
+
     def test_standard_bb_fresh_air_model_uses_regular_queries(self) -> None:
         """Use X11 status for the exact central fresh-air model, not X12."""
         device = self._make_device("22396713", 1)
@@ -3007,6 +3085,112 @@ class TestMideaACDevice:
         assert status[DeviceAttributes.fresh_air_power] is True
         assert device._pending_standard_fresh_air is None
 
+    @patch.object(MessageACBase, "_message_serial", 0)
+    def test_extended_bb_requires_status_before_fresh_air_write(self) -> None:
+        """Do not send constructor defaults in a full X20 control."""
+        device = self._make_device("24296529", 1)
+        with patch.object(MideaDevice, "build_send") as send:
+            with pytest.raises(MideaLanError, match="Fresh-air state is unknown"):
+                device.set_attribute(DeviceAttributes.fresh_air_power, True)
+            send.assert_not_called()
+
+    @patch.object(MessageACBase, "_message_serial", 0)
+    def test_bb_fresh_air_ventilation_modes(self) -> None:
+        """Round-trip the plugin modes while preserving power, speed and other flags."""
+        device = self._make_device("24296529", 1)
+        assert not self._make_device("test", 1).fresh_air_ventilation_modes
+        attr = DeviceAttributes.fresh_air_ventilation_mode
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(attr, "recirculation")
+            send.assert_not_called()
+        info = bytearray(96)
+        info[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X10])
+        info[93] = 0x10
+        device.process_message(self._response(info))
+        body = bytearray(30)
+        body[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[10] = 0x18
+        body[21:23] = bytes((0, 80))
+        device.process_message(self._response(body))
+        modes = {
+            "heat_exchange": (1, 0x18),
+            "rapid_intake": (2, 0x1C),
+            "rapid_exhaust": (3, 0x9C),
+            "gentle_intake": (2, 0x98),
+            "gentle_exhaust": (3, 0x18),
+            "recirculation": (5, 0x18),
+            "auto": (4, 0x18),
+        }
+        assert set(device.fresh_air_ventilation_modes) == set(modes)
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as send:
+            for name, (code, flags) in modes.items():
+                device.set_attribute(attr, name)
+                command = send.call_args.args[0].body
+                assert command[10] == flags
+                assert command[21:23] == bytes((code, 80))
+                device.process_message(self._response(body))
+                device.set_attribute(DeviceAttributes.fresh_air_fan_speed, 80)
+                assert send.call_args.args[0].body[21] == code
+                assert send.call_args.args[0].body[10] == flags
+                body[10] = flags
+                body[21] = code
+                assert device.process_message(self._response(body))[attr] == name
+
+    def test_fresh_air_ventilation_snapshot_across_expiry(self) -> None:
+        """An ignored status can refresh unrelated flags but not exhaust strength."""
+        device = self._make_device("24296529", 1)
+        body = bytearray(30)
+        body[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[10] = 0x88
+        body[21:23] = bytes((3, 80))
+        device.process_message(self._response(body))
+        device._pending_standard_fresh_air = (True, 60, 10, "heat_exchange")
+        body[10] = 0x18
+        body[21] = 2
+        with patch("midealan.devices.ac.time.monotonic", return_value=9):
+            device.process_message(self._response(body))
+        with patch("midealan.devices.ac.time.monotonic", side_effect=[9, 10]):
+            pending = device.make_standard_bb_fresh_air_set(
+                DeviceAttributes.fresh_air_power,
+                True,
+            )
+            expired = device.make_subprotocol_message_set()
+        assert pending.body[21:23] == bytes((1, 60))
+        assert expired.body[21:23] == bytes((3, 80))
+        assert expired.body[10] == 0x98
+
+    def test_extended_bb_pending_speed_survives_power_toggle(self) -> None:
+        """Queue speed and power before either command reaches the stream loop."""
+        device = self._make_device("24296693", 1)
+        device._writer = Mock()
+        loop = Mock()
+        device._stream_loop = loop
+        body = bytearray(30)
+        body[:6] = bytes([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        body[10] = 0x08
+        body[21:23] = bytes((6, 80))
+        device.process_message(self._response(body))
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as send:
+            device.set_attribute(DeviceAttributes.fresh_air_fan_speed, 60)
+            device.set_attribute(DeviceAttributes.fresh_air_power, False)
+            send.assert_not_called()
+            assert device._pending_standard_fresh_air is None
+            for queued in loop.call_soon_threadsafe.call_args_list:
+                callback, *args = queued.args
+                callback(*args)
+        first, second = (call.args[0].body for call in send.call_args_list)
+        assert first[10] == 0x08
+        assert second[10] == 0
+        assert first[21:23] == second[21:23] == bytes((6, 60))
+
     def test_failed_standard_bb_fresh_air_write_is_not_pending(self) -> None:
         """Commit pending fresh-air intent only after the transport writes."""
         device = self._make_device("22396713", 1)
@@ -3030,7 +3214,7 @@ class TestMideaACDevice:
         body[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
         body[21:23] = bytes((1, 80))
         device.process_message(self._response(body))
-        device._pending_standard_fresh_air = (False, 20, 0)
+        device._pending_standard_fresh_air = (False, 20, 0, None)
 
         with patch.object(MideaDevice, "build_send") as base_send:
             device.set_target_temperature(23, None)

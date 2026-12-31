@@ -17,16 +17,26 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from midealan.cli import (
+    _ERROR_HINTS,
     MideaCLI,
+    _failure_details,
+    _query_failure,
     get_config_file_path,
     main,
 )
 from midealan.cloud import MideaAirCloud, SmartHomeCloud, get_midea_cloud
 from midealan.const import ProtocolVersion
 from midealan.device import AuthException, NoSupportedProtocol
+from midealan.diagnostics import ConnectionErrorCode
 from midealan.discover import _extract_mac
 from midealan.exceptions import SocketException
 from midealan.message import encode_toshiba_frame
+from midealan.setup_diagnostics import (
+    CloudErrorCode,
+    SetupFailure,
+    SetupStage,
+    summarize_connection_errors,
+)
 
 
 class TestMideaCLI(IsolatedAsyncioTestCase):
@@ -1562,3 +1572,139 @@ class TestMideaCLI(IsolatedAsyncioTestCase):
             patch.object(mock_path, "exists", return_value=False),
         ):
             get_config_file_path()
+
+
+@pytest.mark.parametrize(
+    ("exc", "cloud", "code"),
+    [
+        (TimeoutError(), True, "cloud_query_timeout"),
+        (NoSupportedProtocol(), True, "cloud_query_failed"),
+        (TimeoutError(), False, "lan_query_timeout"),
+    ],
+)
+def test_query_failure(exc: Exception, *, cloud: bool, code: str) -> None:
+    """A cloud probe cannot fail LAN authentication."""
+    assert _query_failure(exc, cloud, None).code == code
+
+
+def test_summary_preserves_credential_source() -> None:
+    """Distinguish a missing cloud key from a rejected built-in fallback."""
+    missing = SetupFailure(
+        SetupStage.TOKEN_LOOKUP,
+        CloudErrorCode.TOKEN_UNAVAILABLE,
+        1,
+    )
+    fallback = SetupFailure(
+        "token_auth",
+        "token_auth_failed",
+        99,
+    )
+    service = SetupFailure(
+        SetupStage.TOKEN_LOOKUP,
+        CloudErrorCode.CLOUD_API_ERROR,
+        0,
+        9999,
+    )
+    assert summarize_connection_errors([missing, fallback]) == missing
+    assert summarize_connection_errors([missing, service, fallback]) == service
+    login = SetupFailure(SetupStage.CLOUD_LOGIN, CloudErrorCode.CLOUD_TIMEOUT)
+    cert = SetupFailure(SetupStage.TLS_CERT, CloudErrorCode.TLS_CERT_FAILED)
+    assert summarize_connection_errors([login, cert]) == login
+
+
+@pytest.mark.asyncio
+async def test_cli_probe_failure_is_not_overwritten(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A default credential rejection cannot replace a real credential's timeout."""
+    cli = MideaCLI()
+    cli.namespace = Namespace(
+        host="192.0.2.1",
+        cloud_name="SmartHome",
+        username="test",
+        password="test",
+    )
+    device = {
+        "device_id": 1,
+        "protocol": ProtocolVersion.V3,
+        "type": 0xAC,
+        "ip_address": "192.0.2.1",
+        "port": 6444,
+        "model": "AC",
+        "mac": "",
+        "sn": "",
+    }
+    cloud = AsyncMock(spec=SmartHomeCloud)
+    cloud.get_cloud_keys.return_value = {0: {"token": "00", "key": "11"}}
+    cloud.get_default_keys.return_value = {99: {"token": "22", "key": "33"}}
+    first = MagicMock(
+        connect=AsyncMock(return_value=False),
+        last_connection_error=SetupFailure("token_auth", "token_auth_timeout"),
+    )
+    fallback = MagicMock(
+        connect=AsyncMock(return_value=False),
+        last_connection_error=SetupFailure("token_auth", "token_auth_failed"),
+    )
+    with (
+        patch("midealan.cli.discover", return_value={1: device}),
+        patch.object(cli, "_get_cloud", return_value=cloud),
+        patch("midealan.cli.device_selector", side_effect=[first, fallback]),
+    ):
+        assert await cli.discover() == []
+    assert "error=token_auth_timeout method=0" in caplog.text
+    assert "--cloud-control" not in caplog.text
+
+
+def test_cli_error_hints_cover_lan_and_cloud() -> None:
+    """Every known code has a hint. Preserve unfamiliar codes verbatim."""
+    assert set(_ERROR_HINTS) == set(ConnectionErrorCode) | set(CloudErrorCode)
+    assert "error=future_code" in _failure_details(SetupFailure("stage", "future_code"))
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        ("token_unavailable", "No matching"),
+        ("token_invalid", "malformed"),
+        ("token_input_invalid", "format"),
+        ("token_auth_failed", "rejected"),
+        ("token_auth_timeout", "timed out"),
+        ("token_auth_invalid_response", "Invalid"),
+        ("token_auth_verification_failed", "verify the signature"),
+    ],
+)
+def test_cli_token_hints(code: str, reason: str) -> None:
+    """Name the token in the explanation as well as in the stable code."""
+    hint = _ERROR_HINTS[code]
+    assert "token" in hint.lower()
+    assert reason in hint
+    assert ("--cloud-control" in hint) == (
+        code in {"token_unavailable", "token_auth_failed"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_cli_cloud_login_api_code(caplog: pytest.LogCaptureFixture) -> None:
+    """Show the service code even when login aborts before the device loop."""
+    cli = MideaCLI()
+    cli.namespace = Namespace(
+        cloud_control=True,
+        cloud_name="SmartHome",
+        username="test",
+        password="secret-marker",
+    )
+    cloud = AsyncMock(spec=SmartHomeCloud)
+    cloud.login.return_value = False
+    cloud.login_failure = SetupFailure(
+        SetupStage.CLOUD_LOGIN,
+        CloudErrorCode.CLOUD_API_ERROR,
+        cloud_error_code=4321,
+    )
+    with patch.object(cli, "_get_cloud", return_value=cloud):
+        assert not await cli._ensure_cloud_for_control()
+    assert (
+        "stage=cloud_login error=cloud_api_error method=None api_code=4321"
+        in caplog.text
+    )
+    assert "The cloud API returned an error." in caplog.text
+    assert "secret-marker" not in caplog.text

@@ -12,6 +12,12 @@ from typing import Any, ClassVar, NotRequired, TypedDict, Unpack
 from typing_extensions import deprecated
 
 from .const import DeviceType, ProtocolVersion
+from .diagnostics import (
+    ConnectionErrorCode,
+    ConnectionErrorInfo,
+    ConnectionStage,
+    lan_error_code,
+)
 from .discover import probe_legacy_login
 from .exceptions import MessageWrongFormat, MideaLanError, SocketException
 from .legacy import (
@@ -210,6 +216,10 @@ class NoSupportedProtocol(Exception):
     """Query device failed exception."""
 
 
+class QueryTimeout(NoSupportedProtocol):
+    """No status query received a reply during a checked pass."""
+
+
 class DeviceAttributes(StrEnum):
     """Device attributes."""
 
@@ -313,6 +323,8 @@ class MideaDevice:
         self._unsupported_protocol: list[str] = []
         self._is_run: bool = False
         self._available = False
+        self._last_connection_error: ConnectionErrorInfo | None = None
+        self._connect_attempt = 0
         self._appliance_query = True
         self._probe_answered = False
         self._refresh_interval = 30
@@ -621,14 +633,23 @@ class MideaDevice:
             if self._reader is not reader or self._writer is not writer:
                 raise SocketException("connection changed during setup")
 
+    @property
+    def last_connection_error(self) -> ConnectionErrorInfo | None:
+        """Return the latest LAN setup failure, cleared by a successful connect."""
+        return self._last_connection_error
+
     async def connect(self, check_protocol: bool = False) -> bool:
         """Connect to device."""
+        stage = ConnectionStage.TCP_CONNECT
+        failure = None
         connected = False
         stream_writer: asyncio.StreamWriter | None = None
         try:
             # The probe and control stream must target the same endpoint.
             with self._stream_state_lock:
                 endpoint = self._ip_address, self._port
+                self._connect_attempt += 1
+                attempt = self._connect_attempt
             _LOGGER.debug("[%s] Connecting to %s:%s", self._device_id, *endpoint)
             legacy_login = await self._needs_legacy_login(endpoint)
             reader, writer = await asyncio.wait_for(
@@ -639,50 +660,47 @@ class MideaDevice:
             self._install_stream(endpoint, reader, writer, legacy_login=legacy_login)
             _LOGGER.debug("[%s] Connected", self._device_id)
             if self._tls_enabled:
+                stage = ConnectionStage.TLS_HANDSHAKE
                 await self.authenticate_tls()
             elif self._device_protocol_version == ProtocolVersion.V3:
                 # Classic V3 authenticates the 8370 transport with token and key.
+                stage = ConnectionStage.TOKEN_AUTH
                 await self.authenticate()
             elif legacy_login:
+                stage = ConnectionStage.LEGACY_LOGIN
                 await self.authenticate_legacy()
             # A superseded login must never probe the replacement stream.
             self._require_current_stream(reader, writer)
             if check_protocol:
+                stage = ConnectionStage.STATUS_QUERY
                 await self.refresh_status(check_protocol=check_protocol)
             # Authentication and protocol probing may overlap an off-thread
             # close. Report success only if this exact stream is still the
             # active connection at the success linearization point.
             self._require_current_stream(reader, writer)
             connected = True
-        except TimeoutError:
-            _LOGGER.debug("[%s] Connection timed out", self._device_id)
-        except OSError:  # refresh_status exception
-            _LOGGER.debug("[%s] Connection error", self._device_id)
-        except AuthException:  # authenticate exception
-            _LOGGER.warning("[%s] Authentication failed", self._device_id)
-        except SocketException:  # refresh_status exception
-            _LOGGER.debug("[%s] Connect socket exception", self._device_id)
-        except NoSupportedProtocol:  # refresh_status exception
-            # A power-save sleeper returns from refresh_status without raising
-            # (see _power_save_silence_expected), so only a genuine missing
-            # protocol reaches here.
-            _LOGGER.warning("[%s] No supported query protocol", self._device_id)
-        except Exception as e:
-            _LOGGER.exception(
-                "[%s] Unknown error during connect device",
-                self._device_id,
-                exc_info=e,
-            )
+        except Exception as exc:  # noqa: BLE001 - preserve the boolean connect API
+            if isinstance(exc, QueryTimeout):
+                code = ConnectionErrorCode.LAN_QUERY_TIMEOUT
+            elif isinstance(exc, NoSupportedProtocol):
+                code = ConnectionErrorCode.LAN_PROTOCOL_UNSUPPORTED
+            else:
+                code = lan_error_code(stage, exc)
+            failure = ConnectionErrorInfo(stage, code)
+            _LOGGER.debug("LAN setup failed stage=%s error=%s", stage, code)
         finally:
             # Failed logins stay pending until detachment, never briefly plain.
             if not connected:
                 self._close_failed_connection(stream_writer)
-        if check_protocol:
-            # A superseded login must not mark its successor unavailable.
-            with self._stream_state_lock:
-                current = self._writer is (stream_writer if connected else None)
+        # A late failed attempt must not overwrite a newer connection's result.
+        with self._stream_state_lock:
+            current = self._connect_attempt == attempt and self._writer is (
+                stream_writer if connected else None
+            )
             if current:
-                self.set_available(connected)
+                self._last_connection_error = failure
+        if check_protocol and current:
+            self.set_available(connected)
         return connected
 
     def _install_stream(
@@ -765,24 +783,8 @@ class MideaDevice:
                     self._key,
                 )
         except (asyncio.IncompleteReadError, MideaLanError) as exc:
-            failed_response = (
-                exc.partial
-                if isinstance(exc, asyncio.IncompleteReadError)
-                else response
-            )
-            _LOGGER.warning(
-                "[%s] Received auth response len %d error, bytes: %s",
-                self._device_id,
-                len(failed_response),
-                failed_response.hex(),
-            )
+            # Authentication frames can contain session material.
             raise AuthException from exc
-        _LOGGER.debug(
-            "[%s] Received auth response with %d bytes: %s",
-            self._device_id,
-            len(response),
-            response.hex(),
-        )
         _LOGGER.debug("[%s] Authentication success", self._device_id)
 
     async def _needs_legacy_login(self, endpoint: tuple[str, int]) -> bool:
@@ -927,27 +929,25 @@ class MideaDevice:
             await writer.drain()
             reply = await self._recv_tls_frame()
             _LOGGER.debug(
-                "[%s] TLS handshake: cert response %d bytes: %s",
+                "[%s] TLS handshake: cert response %d bytes",
                 self._device_id,
                 len(reply),
-                reply.hex(),
             )
             session.process_cert_response(reply)
             writer.write(session.build_finish())
             await writer.drain()
             finish_reply = await self._recv_tls_frame()
             _LOGGER.debug(
-                "[%s] TLS handshake: finish response %d bytes: %s",
+                "[%s] TLS handshake: finish response %d bytes",
                 self._device_id,
                 len(finish_reply),
-                finish_reply.hex(),
             )
             session.process_finish(finish_reply)
         except MideaLanError as e:
             _LOGGER.warning(
                 "[%s] TLS handshake failed: %s",
                 self._device_id,
-                repr(e),
+                type(e).__name__,
             )
             raise AuthException from e
         codec = MSDatagram(
@@ -2012,23 +2012,26 @@ class MideaDevice:
                 # query; an ERROR/invalid reply is a fault counted in error_count
                 # but not timeout_count (issue #307).
                 all_timed_out = timeout_count == len(real_cmds)
-                self._log_all_queries_failed(cmds, all_timed_out=all_timed_out)
-                # Standby is only meaningful on a live LAN socket we can hold open;
-                # without one (cloud-only, or a socketless cloud fallback) a None
-                # reply is not proof of reachability (issue #307).
-                live_lan_session = self._reader is not None and self._writer is not None
-                if (
-                    all_timed_out
-                    and live_lan_session
-                    and self._power_save_silence_expected()
-                ):
-                    # Power-save standby (issue #307): the appliance keeps TCP +
-                    # auth up but answers no query while asleep. Return without
-                    # raising so connect() reports success and keeps the socket,
-                    # and the periodic refresh keeps probing; heartbeats hold the
-                    # read loop open and the first reply after wake recovers status.
-                    return
-                raise NoSupportedProtocol
+                self._finish_failed_queries(cmds, all_timed_out=all_timed_out)
+                return
+
+    def _finish_failed_queries(self, cmds: list, *, all_timed_out: bool) -> None:
+        """Distinguish a silent standby from a failed status probe."""
+        self._log_all_queries_failed(cmds, all_timed_out=all_timed_out)
+        # Standby is only meaningful on a live LAN socket we can hold open;
+        # without one (cloud-only, or a socketless cloud fallback) a None
+        # reply is not proof of reachability (issue #307).
+        live_lan_session = self._reader is not None and self._writer is not None
+        if all_timed_out and live_lan_session and self._power_save_silence_expected():
+            # Power-save standby (issue #307): the appliance keeps TCP +
+            # auth up but answers no query while asleep. Return without
+            # raising so connect() reports success and keeps the socket,
+            # and the periodic refresh keeps probing; heartbeats hold the
+            # read loop open and the first reply after wake recovers status.
+            return
+        if all_timed_out:
+            raise QueryTimeout
+        raise NoSupportedProtocol
 
     def _log_all_queries_failed(self, cmds: list, *, all_timed_out: bool) -> None:
         """Log why every query went unanswered before raising NoSupportedProtocol.

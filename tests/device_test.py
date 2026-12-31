@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import errno
 import logging
 import re
 import threading
@@ -25,7 +26,9 @@ from midealan.device import (
     MessageResult,
     MideaDevice,
     NoSupportedProtocol,
+    QueryTimeout,
 )
+from midealan.diagnostics import ConnectionStage, lan_error_code
 from midealan.exceptions import MessageWrongFormat, SocketException
 from midealan.legacy import LEGACY_QUERY_TIMEOUT, LegacySession
 from midealan.message import (
@@ -522,6 +525,7 @@ class TestMideaDevice:
             (None, None, OSError, False),
             (None, None, SocketException, False),
             (None, None, NoSupportedProtocol, False),
+            (None, None, QueryTimeout, False),
             # Full success keeps the stream open.
             (None, None, None, True),
         ],
@@ -573,6 +577,83 @@ class TestMideaDevice:
                 # The stream was installed before the later stage failed, so
                 # close_socket() must have closed it.
                 writer.close.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("reply", "code"),
+        [
+            (_AUTH_ERROR_RESPONSE, "token_auth_failed"),
+            (_AUTH_RESPONSE[:40], "token_auth_invalid_response"),
+            (
+                _AUTH_RESPONSE[:-1] + bytes([_AUTH_RESPONSE[-1] ^ 1]),
+                "token_auth_verification_failed",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_connection_diagnostics(
+        self,
+        reply: bytes,
+        code: str,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Keep the handshake reason without retaining frame contents."""
+        caplog.set_level(logging.DEBUG)
+        for response in (reply, _AUTH_RESPONSE):
+            reader = asyncio.StreamReader()
+            reader.feed_data(response)
+            reader.feed_eof()
+            with patch(
+                "asyncio.open_connection",
+                return_value=(reader, self._stream_mocks()[1]),
+            ):
+                connected = await self.device.connect()
+            error = self.device.last_connection_error
+            assert response.hex() not in caplog.text
+            if response == reply:
+                assert not connected
+                assert error is not None
+                assert error.code == code
+                assert error.stage == ConnectionStage.TOKEN_AUTH
+            else:
+                assert connected
+                assert error is None
+
+    @pytest.mark.parametrize(
+        ("stage", "exception", "code"),
+        [
+            (
+                ConnectionStage.TCP_CONNECT,
+                ConnectionRefusedError(),
+                "lan_connection_refused",
+            ),
+            (
+                ConnectionStage.TOKEN_AUTH,
+                ConnectionResetError(),
+                "lan_connection_reset",
+            ),
+            (
+                ConnectionStage.TCP_CONNECT,
+                OSError(errno.ENETUNREACH, "unreachable"),
+                "lan_unreachable",
+            ),
+            (ConnectionStage.TLS_HANDSHAKE, TimeoutError(), "tls_handshake_timeout"),
+            (
+                ConnectionStage.TLS_HANDSHAKE,
+                MessageWrongFormat(),
+                "tls_handshake_failed",
+            ),
+            (ConnectionStage.TOKEN_AUTH, TimeoutError(), "token_auth_timeout"),
+            (ConnectionStage.STATUS_QUERY, TimeoutError(), "lan_query_timeout"),
+        ],
+    )
+    def test_connection_error_stage(
+        self,
+        stage: ConnectionStage,
+        exception: Exception,
+        code: str,
+    ) -> None:
+        """Distinguish timeouts and socket failures by stage."""
+        assert lan_error_code(stage, exception) == code
 
     @pytest.mark.asyncio
     async def test_connect_generic_exception(self) -> None:

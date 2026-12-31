@@ -34,6 +34,7 @@ from midealan.devices.ac.message import (
     MessageSubProtocolSet,
     PowerFormats,
     PowerQuery,
+    PropertiesAirQualityQuery,
     PropertiesAirQuery,
     PropertiesCapsQuery,
     PropertiesCapsQuery1,
@@ -266,6 +267,8 @@ class TestMideaACDevice:
                 "3502070150002d2d4639011730",
             ),
         )
+        # Current CO2 (0x022a), not the start/stop thresholds 600 and 650.
+        assert status["indoor_co2"] == 554
         assert status["humidify"] is False
         assert status["purify"] is False
         assert status["fresh_air_power"] is True
@@ -3915,6 +3918,98 @@ class TestMideaACDevice:
         assert "indoor_tvoc" not in device.attributes
         body[34:36] = bytes.fromhex("ffff")
         assert device.process_message(self._response(body))["indoor_co2"] is None
+
+    @pytest.mark.parametrize(
+        ("message_type", "body"),
+        [
+            (2, "b0020b02000301020173000002d902"),
+            (3, "b1020b02000301020173000002d902"),
+            (5, "b5020b0203010201730002d902"),
+        ],
+    )
+    def test_split_air_quality(self, message_type: int, body: str) -> None:
+        """Decode dedicated properties independently of the model or subtype."""
+        device = self._make_device("UNKNOWN", 9)
+        status = device.process_message(
+            self._response(bytearray.fromhex(body), message_type),
+        )
+        assert status["indoor_pm25"] == 258
+        assert status["indoor_co2"] == 729
+        assert "indoor_tvoc" not in device.attributes
+        with patch.object(device, "build_send") as send:
+            device.set_attribute("indoor_co2", 500)
+            device.set_attribute("indoor_pm25", 10)
+            send.assert_not_called()
+
+    def test_split_air_quality_invalid_records(self) -> None:
+        """Ignore malformed values and preserve zero as a valid dedicated reading."""
+        device = self._make_device("UNKNOWN", 9)
+        for body in (
+            "b1020b02000201027300000101",
+            "b10173000002d9",
+            "b10173000002ffff",
+        ):
+            device.process_message(self._response(bytearray.fromhex(body)))
+        assert "indoor_co2" not in device.attributes
+        assert "indoor_pm25" not in device.attributes
+        device.process_message(self._response(bytearray.fromhex("b1010b020003010000")))
+        assert device.attributes["indoor_pm25"] == 0
+        device.process_message(self._response(bytearray.fromhex("b1010b02000301ffff")))
+        assert device.attributes["indoor_pm25"] is None
+
+    @pytest.mark.parametrize("model", ["22013279", "22013303", "220F4047"])
+    def test_e0_air_quality(self, model: str) -> None:
+        """Decode E0 density, not the separate TVOC level or intake temperature."""
+        device = self._make_device("AC", 8, sn8=model)
+        body = (
+            bytearray.fromhex("b101e0000015")
+            + bytearray(17)
+            + bytearray.fromhex("1500a001")
+        )
+        status = device.process_message(self._response(body))
+        assert status["indoor_pm25"] == 21
+        assert status["indoor_tvoc"] == 416
+        body[1] = 2
+        body.extend(bytes.fromhex("0b020003011600"))
+        assert device.process_message(self._response(body))["indoor_pm25"] == 22
+        query = next(
+            q for q in device.build_query() if isinstance(q, PropertiesAirQualityQuery)
+        )
+        assert query.properties == (0xE0,)
+        device.set_customize('{"capabilities":{"e0_query":false}}')
+        assert not any(
+            isinstance(q, PropertiesAirQualityQuery) for q in device.build_query()
+        )
+
+    @pytest.mark.parametrize("model", ["22019061", "22040079"])
+    def test_e0_notify_only(self, model: str) -> None:
+        """Older E0 profiles only report TVOC on B5 notifications."""
+        device = self._make_device(model, 1)
+        data = bytearray(17) + bytearray.fromhex("1500a0012301")
+        reply = bytearray.fromhex("b101e0000017") + data
+        assert "indoor_tvoc" not in device.process_message(self._response(reply))
+        notify = bytearray.fromhex("b501e00017") + data
+        status = device.process_message(self._response(notify, 5))
+        assert status["indoor_tvoc"] == 291
+        assert "indoor_pm25" not in status
+        other = self._make_device("00000Q18", 1)
+        assert "indoor_tvoc" not in other.process_message(self._response(notify, 5))
+        assert "indoor_pm25" not in other.attributes
+
+    def test_air_quality_query_isolated(self) -> None:
+        """Do not treat B5 capability replies as readings or alter default B1."""
+        device = self._make_device("UNKNOWN", 1)
+        assert not any(
+            isinstance(q, PropertiesAirQualityQuery) for q in device.build_query()
+        )
+        device.process_message(self._b5_capability_response(0x020B, 0x0073, 0x00E0))
+        assert "indoor_pm25" not in device.attributes
+        assert "indoor_co2" not in device.attributes
+        queries = device.build_query()
+        air = next(q for q in queries if isinstance(q, PropertiesAirQualityQuery))
+        assert air.body[:6] == bytes.fromhex("b10273000b02")
+        default = next(q for q in queries if isinstance(q, PropertiesDefaultQuery))
+        assert set(default.properties).isdisjoint(air.properties)
 
     def test_set_swing(self) -> None:
         """Test set swing."""

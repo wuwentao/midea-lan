@@ -85,6 +85,16 @@ BB_FOLLOW_ME_CONTROL_MASK = 0x10
 BB_HUMIDIFY_INDEX = 4
 BB_HUMIDIFY_MASK = 0x01
 BB_TARGET_HUMIDITY_INDEX = 13
+# Zero-based offsets within the property value, after the B0/B1 or B5 header.
+PM25_VALUE_OFFSET = 1
+CURRENT_CO2_OFFSET = 8
+E0_PM25_OFFSET = 17
+E0_TVOC_OFFSET = 19
+E0_NOTIFY_TVOC_OFFSET = 21
+AIR_READING_SIZE = 2
+# E0 means iECO on other families. Only these Lua profiles define tvoc_density.
+E0_AIR_MODELS = frozenset({"22013279", "22013303", "220F4047"})
+E0_NOTIFY_AIR_MODELS = frozenset({"22019061", "22040079"})
 BB_INDOOR_PM25_INDEX = 24
 BB_INDOOR_TVOC_INDEX = 26
 BB_INDOOR_CO2_INDEX = 28
@@ -535,6 +545,7 @@ class CapabilityTag(IntEnum):
     rewarming_dry = 0x0068
     arom = 0x0069
     unknown_6d = 0x006D
+    indoor_co2 = 0x0073
     control_humidity = 0x007C
     cool_power_saving = 0x0089
     has_cool_heat_amount = 0x0090
@@ -552,6 +563,7 @@ class CapabilityTag(IntEnum):
     one_control = 0x00C2
     # AC outdoor silent mode (PortaSplit)
     out_silent = 0x00CD
+    e0_query = 0x00E0
     ieco = 0x00E3
     pre_cool_hot = 0x0201
     light_sensitive = 0x0208  # queryType == "light_sensitive"
@@ -1185,6 +1197,10 @@ class PropertiesCapsQuery(_PropertiesCapsQueryBase):
 
 class PropertiesCapsQuery1(_PropertiesCapsQueryBase):
     """Second dynamic capability properties query batch."""
+
+
+class PropertiesAirQualityQuery(_PropertiesCapsQueryBase):
+    """Isolate optional sensor tags from the default B1 property batch."""
 
 
 class PropertiesAirQuery(_PropertiesCapsQueryBase):
@@ -2056,8 +2072,46 @@ def encode_properties_timer(minutes: int) -> bytearray:
     return bytearray([PROPERTIES_TIMER_SWITCH_ON, hours, rest])
 
 
+def _air_reading(data: bytearray, offset: int) -> int | None:
+    """Decode a complete little-endian measurement, ignoring all-ones padding."""
+    value = int.from_bytes(data[offset : offset + AIR_READING_SIZE], "little")
+    return None if value == MAX_DOUBLE_BYTE_VALUE else value
+
+
 class PropertiesBody(NewProtocolMessageBody):
     """AC Bx message body. body[0] b0/b1, body[1] propertyNumber, cursor 2."""
+
+    def _parse_air_quality(self, params: dict[int, bytearray], model: str) -> None:
+        """Read measured values only. A0 and 0x7e also use CO2 bytes for filter time."""
+        e0 = params.get(CapabilityTag.e0_query)
+        if e0 is not None:
+            if model in E0_AIR_MODELS and len(e0) >= E0_TVOC_OFFSET + AIR_READING_SIZE:
+                self.indoor_pm25 = _air_reading(e0, E0_PM25_OFFSET)
+                self.indoor_tvoc = _air_reading(e0, E0_TVOC_OFFSET)
+            elif (
+                model in E0_NOTIFY_AIR_MODELS
+                and self.body_type == ListTypes.B5
+                and len(e0) >= E0_NOTIFY_TVOC_OFFSET + AIR_READING_SIZE
+            ):
+                self.indoor_tvoc = _air_reading(e0, E0_NOTIFY_TVOC_OFFSET)
+
+        # 22019023 fresh_air_current_co2 follows the on/off thresholds.
+        fresh = params.get(CapabilityTag.fresh_air_1)
+        if (
+            model == "22019023"
+            and fresh is not None
+            and len(fresh) == FRESH_AIR_1_RECORD_LENGTH
+            and fresh[0] in {AIR_RECORD_POWER_OFF, AIR_RECORD_POWER_ON}
+        ):
+            self.indoor_co2 = _air_reading(fresh, CURRENT_CO2_OFFSET)
+
+        # Dedicated Lua pm25_value and indoor_co2 records take precedence.
+        pm25 = params.get(CapabilityTag.pm25_value)
+        if pm25 is not None and len(pm25) == PM25_VALUE_OFFSET + AIR_READING_SIZE:
+            self.indoor_pm25 = _air_reading(pm25, PM25_VALUE_OFFSET)
+        co2 = params.get(CapabilityTag.indoor_co2)
+        if co2 is not None and len(co2) == AIR_READING_SIZE:
+            self.indoor_co2 = _air_reading(co2, 0)
 
     def _parse_cool_power_saving(self, params: dict[int, bytearray]) -> None:
         """Prefer direct B0/B1 state. B5 tag 0x0089 only advertises support."""
@@ -2141,6 +2195,7 @@ class PropertiesBody(NewProtocolMessageBody):
         self,
         body: bytearray,
         new_protocol_temperature: bool = False,
+        air_quality_model: str = "",
     ) -> None:
         """Initialize AC BX message body."""
         super().__init__(body)
@@ -2171,6 +2226,7 @@ class PropertiesBody(NewProtocolMessageBody):
             self.fresh_air_power = data[0] > 0
             self.fresh_air_fan_speed = data[1]
         self._parse_air_records(params)
+        self._parse_air_quality(params, air_quality_model)
         if CapabilityTag.wind_lr_angle in params:
             self.wind_lr_angle = params[CapabilityTag.wind_lr_angle][0]
         if CapabilityTag.wind_ud_angle in params:
@@ -3061,23 +3117,9 @@ class SubProtocolBody(MessageBody):
 
     def _parse_air_quality(self, payload: bytearray) -> None:
         """Decode BB X10 messageBytes[24..29] before indoor humidity."""
-        pm25 = int.from_bytes(
-            payload[BB_INDOOR_PM25_INDEX:BB_INDOOR_TVOC_INDEX],
-            "little",
-        )
-        tvoc = int.from_bytes(
-            payload[BB_INDOOR_TVOC_INDEX:BB_INDOOR_CO2_INDEX],
-            "little",
-        )
-        co2 = int.from_bytes(
-            payload[BB_INDOOR_CO2_INDEX:BB_INDOOR_HUMIDITY_INDEX],
-            "little",
-        )
-
-        # Treat all-ones padding as unavailable, never as 65535 ppm.
-        self.indoor_pm25 = None if pm25 == MAX_DOUBLE_BYTE_VALUE else pm25
-        self.indoor_tvoc = None if tvoc == MAX_DOUBLE_BYTE_VALUE else tvoc
-        self.indoor_co2 = None if co2 == MAX_DOUBLE_BYTE_VALUE else co2
+        self.indoor_pm25 = _air_reading(payload, BB_INDOOR_PM25_INDEX)
+        self.indoor_tvoc = _air_reading(payload, BB_INDOOR_TVOC_INDEX)
+        self.indoor_co2 = _air_reading(payload, BB_INDOOR_CO2_INDEX)
 
     def _parse_aux_flags(self, subprotocol_body: bytearray) -> None:
         """Decode bus-shared byte-4 flags and byte-36 remove-odor state."""
@@ -3214,6 +3256,7 @@ class MessageACResponse(MessageResponse):
         bb_airflow: bool = False,
         standard_controls: bool = True,
         bb_settings_known: bool = False,
+        air_quality_model: str = "",
         standard_fresh_air: bool = False,
     ) -> None:
         """Initialize AC message response."""
@@ -3268,7 +3311,11 @@ class MessageACResponse(MessageResponse):
             MessageType.notify2,
         ] and self.body_type in [ListTypes.B0, ListTypes.B1, ListTypes.B5]:
             self.set_body(
-                PropertiesBody(super().body, new_protocol_temperature),
+                PropertiesBody(
+                    super().body,
+                    new_protocol_temperature,
+                    air_quality_model,
+                ),
             )
         # dataType 0x02 and messageBytes[0] 0xC0
         # dataType 0x03 and messageBytes[0] 0xC0

@@ -35,6 +35,8 @@ from .message import (
     BB_SWITCHES,
     BB_WIND,
     BB_WIRED_FOLLOW_ME_MASK,
+    E0_AIR_MODELS,
+    E0_NOTIFY_AIR_MODELS,
     FRESH_AIR_1_RECORD_LENGTH,
     FRESH_AIR_LENGTH,
     CapabilitiesAdditionalQuery,
@@ -52,6 +54,7 @@ from .message import (
     MessageSubProtocolSet,
     PowerFormats,
     PowerQuery,
+    PropertiesAirQualityQuery,
     PropertiesAirQuery,
     PropertiesCapsQuery,
     PropertiesCapsQuery1,
@@ -84,6 +87,7 @@ BB_STANDARD_FRESH_AIR_WRITE_GRACE_PERIOD = 5.0
 ACQuery = (
     SubProtocolQuery
     | StateQuery
+    | PropertiesAirQualityQuery
     | PropertiesDefaultQuery
     | PropertiesCapsQuery
     | PropertiesCapsQuery1
@@ -246,7 +250,8 @@ C0_TEMPERATURE_DIVISOR = 2
 C0_TEMPERATURE_DECIMAL_FACTOR = 0.1
 
 
-BB_AIR_QUALITY_ATTRIBUTES = (
+AIR_QUALITY_MODELS = E0_AIR_MODELS | E0_NOTIFY_AIR_MODELS | {"22019023"}
+AIR_QUALITY_ATTRIBUTES = (
     DeviceAttributes.indoor_pm25,
     DeviceAttributes.indoor_tvoc,
     DeviceAttributes.indoor_co2,
@@ -801,6 +806,9 @@ class MideaACDevice(MideaDevice):
         self._uses_new_protocol_temperature = self._matches_model_identifier(
             NEW_PROTOCOL_TEMPERATURE_MODELS,
         )
+        self._air_quality_model = (
+            self.sn8 if self.sn8 in AIR_QUALITY_MODELS else str(self.model)
+        )
         # Once 0x7e-derived temperatures are seen, ignore stale C0 temperature
         # fields to avoid brief UI flicker caused by query ordering.
         self._prefer_new_protocol_temperature: bool = False
@@ -1070,6 +1078,24 @@ class MideaACDevice(MideaDevice):
                 self._device_id,
             )
 
+        # Unsupported B1 tags can suppress the entire reply. Keep the optional
+        # sensor query separate, and never probe E0 on iECO controllers.
+        caps = self.capabilities
+        air_tags = [
+            int(tag)
+            for tag in (CapabilityTag.pm25_value, CapabilityTag.indoor_co2)
+            if caps.get(tag.name)
+        ]
+        if self._air_quality_model in E0_AIR_MODELS and caps.get("e0_query", True):
+            air_tags.append(CapabilityTag.e0_query)
+        if air_tags:
+            queries.append(
+                PropertiesAirQualityQuery(
+                    self._message_protocol_version,
+                    properties_subset=air_tags,
+                ),
+            )
+
         # Append the isolated purify/humidify air query for models that need
         # it, kept apart from the dynamic batches so an empty air reply cannot
         # poison the shared default properties (see PropertiesAirQuery and
@@ -1292,6 +1318,7 @@ class MideaACDevice(MideaDevice):
                 and not self._model_capabilities.has_standard_bb_fresh_air
             ),
             bb_settings_known=self._bb_settings is not None,
+            air_quality_model=self._air_quality_model,
             standard_fresh_air=(self._model_capabilities.has_standard_bb_fresh_air),
         )
         self._fix_c0_temperature(message)
@@ -1389,9 +1416,11 @@ class MideaACDevice(MideaDevice):
             )
         # Empty X10 slots are common on controllers without an air sensor.
         # Register each channel independently and retain later zero readings.
-        for channel in BB_AIR_QUALITY_ATTRIBUTES:
+        for channel in AIR_QUALITY_ATTRIBUTES:
             reading = getattr(message, channel, None)
-            if isinstance(reading, int) and reading:
+            if isinstance(reading, int) and (
+                reading or body_type in NEW_PROTOCOL_BODY_TYPES
+            ):
                 self._attributes.setdefault(channel, None)
         for attr in self._attributes:
             if hasattr(message, str(attr)):
@@ -2914,7 +2943,7 @@ class MideaACDevice(MideaDevice):
             DeviceAttributes.indoor_temperature,
             DeviceAttributes.outdoor_temperature,
             DeviceAttributes.indoor_humidity,
-            *BB_AIR_QUALITY_ATTRIBUTES,
+            *AIR_QUALITY_ATTRIBUTES,
             # humidify is read-only on plain ACs, but air-capable models toggle
             # the humidify record through the air dispatch below, so it is not
             # excluded here; _make_air_record_set is a no-op (returns None) when
